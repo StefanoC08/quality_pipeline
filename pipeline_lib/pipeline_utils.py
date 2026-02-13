@@ -688,6 +688,13 @@ def check_dataset_type(file_path, dataset_type):
 def convert_to_uqv2(df: pd.DataFrame, schema=UQ_V2_SCHEMA) -> pd.DataFrame:
     uqv2_df =df.copy()
 
+    # Extract mercury_project_id and segment from project_id if in format "<projectid>n<segment>"
+    s = uqv2_df["project_id"].astype("string").str.strip()
+    parsed = s.str.extract(r'^(.*)[n](\d)$')
+
+    uqv2_df["mercury_project_id"] = parsed[0].fillna(s)
+    uqv2_df["segment"] = parsed[1].fillna("1").astype(str)
+
     # Detect main methodology (rubric VS label)
     if "rubric" in uqv2_df.columns:
         main_methodology = "rubric"
@@ -695,6 +702,7 @@ def convert_to_uqv2(df: pd.DataFrame, schema=UQ_V2_SCHEMA) -> pd.DataFrame:
         main_methodology = "label"
 
     remapping = {
+        "project_id": "pipeline_project_id",
         # HALO
         "job_correct": "job_overall_correct",
         "overall_score": "job_manual_score",

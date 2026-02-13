@@ -14,6 +14,9 @@ RAWDATA_BASE_DIR = cfg.RAWDATA_ROOT_PATH
 PARQUET_BASE_DIR = os.path.join(cfg.DATA_TRANSFORMED_DIR_PATH)
 UQV2_BASE_DIR = os.path.join(cfg.UQV2_DIR_PATH)
 
+OUTPUT_LEGACY = cfg.OUTPUT_LEGACY
+OUTPUT_UQV2 = cfg.OUTPUT_UQV2
+
 # --- Setup queues
 TRANSFORMATION_QUEUE_FILE = cfg.QUEUE_TRANSFORMATION_FILE_PATH
 transformation_queue = TransformationQueueManager(TRANSFORMATION_QUEUE_FILE)
@@ -201,20 +204,26 @@ def process_file(raw_file_path, project_metadata, data_week):
             cw_str = pd.to_datetime(content_week, errors="coerce").strftime("%Y%m%d")
             
             # Legacy output
-            parquet_output_name = f"{project_id}_{data_week_str}_{name_label}_{base_code}_{cw_str}.parquet"
-            parquet_filenames.append(parquet_output_name)
-            mask = df_transformed["content_week"] == content_week
-            df_cw = df_transformed.loc[mask]
-            df_cw.to_parquet(os.path.join(parquet_output_folder, parquet_output_name), index=False)
+            if OUTPUT_LEGACY:
+                parquet_output_name = f"{project_id}_{data_week_str}_{name_label}_{base_code}_{cw_str}.parquet"
+                parquet_filenames.append(parquet_output_name)
+                mask = df_transformed["content_week"] == content_week
+                df_cw = df_transformed.loc[mask]
+                df_cw.to_parquet(os.path.join(parquet_output_folder, parquet_output_name), index=False)
 
             # UQv2 output
-            uqv2_output_name = f"{project_id}_{data_week_str}_{name_label}_{cw_str}_UQv2.parquet"
-            uqv2_filenames.append(uqv2_output_name)
-            mask_uqv2 = uqv2_df["content_week"] == content_week
-            uqv2_df_cw = uqv2_df.loc[mask_uqv2]
-            uqv2_df_cw.to_parquet(os.path.join(uqv2_output_folder, uqv2_output_name), index=False)
-            
-        process_file_dict["output_filenames"]   = parquet_filenames
+            if OUTPUT_UQV2:
+                uqv2_output_name = f"{project_id}_{data_week_str}_{name_label}_{cw_str}_UQv2.parquet"
+                uqv2_filenames.append(uqv2_output_name)
+                mask_uqv2 = uqv2_df["content_week"] == content_week
+                uqv2_df_cw = uqv2_df.loc[mask_uqv2]
+                uqv2_df_cw.to_parquet(os.path.join(uqv2_output_folder, uqv2_output_name), index=False)
+        
+        if OUTPUT_LEGACY:
+            process_file_dict["output_filenames"]   = parquet_filenames
+        elif OUTPUT_UQV2:
+            process_file_dict["output_filenames"]   = uqv2_filenames
+
         process_file_dict["content_weeks"]      = content_weeks_list
         return True, process_file_dict
 

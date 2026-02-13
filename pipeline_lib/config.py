@@ -103,9 +103,15 @@ DATASET_HEADER = {
 # Default Start Date for Data Processing (won't process data before this date)
 START_DATE_DEFAULT = "2025-07-01"
 
+# Output
+OUTPUT_LEGACY = 1
+OUTPUT_UQV2 = 1
+
 # Universal Quality V2 Schema
 UQ_V2_SCHEMA = [
-    "project_id",
+    "mercury_project_id",
+    "segment",
+    "pipeline_project_id",
     "reporting_week",
     "content_week",
     "workflow",
