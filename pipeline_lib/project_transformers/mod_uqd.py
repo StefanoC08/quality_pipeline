@@ -273,6 +273,7 @@ def uqd_transform(df, stats, mod_config):
     stats["skipped_invalid_datetime"] = int(df["job_date"].isnull().sum())
     df = df[df["job_date"].notnull()].copy()
 
+    
 
     # ID Format check
     df["job_id"] = df["job_id"].apply(tu.id_format_check)
@@ -311,6 +312,7 @@ def uqd_transform(df, stats, mod_config):
         df["auditor_parse_data"] = df["auditor_parse_data"].fillna("").apply(lambda x: x.replace(";", ","))
     
     
+    
     # Parse JSON
     logger.debug("Extracting labels")
     df['rater_labels'] = [uqd_extract_labels(x, use_extracted) for x in df["rater_parse_data"]]
@@ -320,6 +322,30 @@ def uqd_transform(df, stats, mod_config):
     #
     # Returns ['key::value', 'key::value', 'key::value']
     #
+
+
+    # USE_EXTRACTED FAILED > FALLBACK
+    # If use_extracted is True, checks if rater keys have been successfully extracted.
+    # If not, removes the rater_parse_data and auditor_parse_data, renames UQD_RATER_DECISION_DATA_COL_NAME to rater_parse_data and UQD_AUDITOR_DECISION_DATA_COL_NAME to auditor_parse_data,
+    # and re-applies the extraction function on the original decision_data columns.
+    if use_extracted:
+        mask_no_rater_labels = df["rater_labels"].apply(lambda x: len(x) == 0)
+        if mask_no_rater_labels.any():
+            logger.warning(f"{mask_no_rater_labels.sum()} rows have no rater labels extracted with use_extracted=True. Attempting fallback extraction.")
+            # Rimuovi le colonne estratte
+            df.drop(columns=["rater_labels","rater_parse_data"], inplace=True)
+            if needs_auditor:
+                df.drop(columns=["auditor_labels","auditor_parse_data"], inplace=True)
+            # Rinomina le colonne originali
+            df.rename(columns={
+                "rater_parse_data": UQD_RATER_DECISION_DATA_COL_NAME,
+                "auditor_parse_data": UQD_AUDITOR_DECISION_DATA_COL_NAME
+            }, inplace=True)
+            # Re-applica l'estrazione sui dati originali
+            df['rater_labels'] = [uqd_extract_labels(x, False) for x in df["rater_parse_data"]]
+            if needs_auditor:
+                df['auditor_labels'] = [uqd_extract_labels(x, False) for x in df["auditor_parse_data"]]
+            
 
 
 
@@ -412,6 +438,7 @@ def uqd_transform(df, stats, mod_config):
     result = result.drop(columns=["rater_labels", "auditor_labels"], errors="ignore")
 
     # [workflow, job_date, rater_id, auditor_id, job_id] [r_label1, r_label2, a_label1, a_label2]
+
 
     df_long = tu.to_long(result, base_cols, all_labels)
 
