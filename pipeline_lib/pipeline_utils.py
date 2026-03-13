@@ -818,7 +818,7 @@ def hash_directory_fast(folder_path, is_active):
         hasher.update(entry.encode("utf-8", errors="ignore"))
     
     # Log directory content
-    log_directory_contents(log_dir_content_df)
+    #log_directory_contents(log_dir_content_df)
 
     return hasher.hexdigest()
 
