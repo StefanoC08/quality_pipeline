@@ -101,6 +101,7 @@ class SnapshotManager:
 
             df = df[self.columns]
             df = df.astype(str)
+            df = df.apply(lambda col: col.str.replace('\x00', '', regex=False))
 
             with open(self.filepath, 'a', newline='') as f:
                 df.to_csv(f, header=not file_exists, index=False)
