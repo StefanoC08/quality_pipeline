@@ -97,9 +97,13 @@ def uqd_extract_labels(json_str, use_extracted):
         
         if use_extracted:
             logger.debug("Using Extracted Data {json_str}")
+            if isinstance(first_level_json, list):
+                if not first_level_json or not isinstance(first_level_json[0], dict):
+                    return []
+                first_level_json = first_level_json[0]
             if not isinstance(first_level_json, dict):
                 return []
-            
+
             extracted_list = []
             try:
                 extracted = [f"{key}::{uqd_format_value(value)}" for key, value in first_level_json.items()]
@@ -336,10 +340,10 @@ def uqd_transform(df, stats, mod_config):
             df.drop(columns=["rater_labels","rater_parse_data"], inplace=True)
             if needs_auditor:
                 df.drop(columns=["auditor_labels","auditor_parse_data"], inplace=True)
-            # Rinomina le colonne originali
+            # Rinomina le colonne originali (non estratte) a rater_parse_data
             df.rename(columns={
-                "rater_parse_data": UQD_RATER_DECISION_DATA_COL_NAME,
-                "auditor_parse_data": UQD_AUDITOR_DECISION_DATA_COL_NAME
+                UQD_RATER_DECISION_DATA_COL_NAME: "rater_parse_data",
+                UQD_AUDITOR_DECISION_DATA_COL_NAME: "auditor_parse_data"
             }, inplace=True)
             # Re-applica l'estrazione sui dati originali
             df['rater_labels'] = [uqd_extract_labels(x, False) for x in df["rater_parse_data"]]
