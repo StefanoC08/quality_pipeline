@@ -487,8 +487,7 @@ def uqd_transform(df, stats, mod_config):
     # Compile stats
     stats["rows_final"] = len(df)
 
-    df.to_csv("debug_uqd_transformed.csv", index=False)
-  
+    
     return df
 
 
