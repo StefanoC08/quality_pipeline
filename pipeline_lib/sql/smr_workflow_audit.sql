@@ -43,6 +43,7 @@ rater_correct_jobs_labels AS (
               SUM(CASE WHEN confusion_type = 'FN' THEN 1 ELSE 0 END) ) > 0 THEN 1 ELSE 0 END as is_audited_f1,
 
         COUNT(*) AS tot_labels,
+        AVG(job_correct) AS job_correct,
         SUM(CASE WHEN is_correct THEN 1 ELSE 0 END) as correct_labels,
         SUM(weight) AS weighted_tot_labels,
         SUM(CASE WHEN is_correct THEN weight ELSE 0 END) AS weighted_correct_labels,
@@ -70,6 +71,7 @@ rater_correct_jobs AS (
        
         --SUM(correct_labels) as correct_labels, 
         --SUM(tot_labels) as tot_labels,
+        AVG(job_correct) AS job_correct,
         SUM(weighted_correct_labels) as correct_labels,
         SUM(weighted_tot_labels) as tot_labels,
 
@@ -85,7 +87,13 @@ rater_score AS (
     SELECT
         *,
         {target}::FLOAT AS target_goal,
-        CASE WHEN tot_labels = 0 THEN NULL ELSE correct_labels/tot_labels::FLOAT END AS rater_score,
+
+        -- if AVG(job_correct) is not null: use that, otherwise fallback to correct_labels/tot_labels.
+        CASE
+            WHEN job_correct IS NOT NULL THEN job_correct
+            WHEN tot_labels = 0 THEN NULL
+            ELSE correct_labels/tot_labels::FLOAT
+        END AS rater_score,
 
         CASE WHEN tp_count+fp_count+fn_count = 0 THEN NULL ELSE (2 * tp_count)/((2 * tp_count) + fp_count + fn_count)::FLOAT END AS rater_f1score,
         CASE WHEN tp_count+fp_count = 0 THEN NULL ELSE tp_count/(tp_count + fp_count)::FLOAT END AS rater_precision,

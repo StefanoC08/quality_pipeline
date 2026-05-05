@@ -120,6 +120,7 @@ UQ_V2_SCHEMA = [
     "auditor_id",
     "job_id",
     "job_overall_correct",
+    "job_correct",
     "job_manual_score",
     "label",
     "rater_response",

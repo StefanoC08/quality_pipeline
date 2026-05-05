@@ -136,7 +136,8 @@ def halo_transform(df, stats, mod_config):
                 df["workflow"] = "default_workflow"
             else:
                 stats["manual_score"] = "no manual score column"
-                continue
+                df["manual_score"] = pd.NA
+                found = "manual_score"
 
         if found:
             info_columns_map[found] = std_name

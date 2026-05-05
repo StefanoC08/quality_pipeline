@@ -703,17 +703,17 @@ def convert_to_uqv2(df: pd.DataFrame, schema=UQ_V2_SCHEMA) -> pd.DataFrame:
 
     remapping = {
         "project_id": "pipeline_project_id",
-        # HALO
-        "job_correct": "job_overall_correct",
-        "overall_score": "job_manual_score",
-        "rubric": "label",
-        "rubric_score": "rubric_credit",
-        "factor": "weight",
         # AUDIT and MULTI
         "parent_label": "label",
     }
+    if main_methodology == "rubric":
+        # HALO
+        remapping["job_correct"] = "job_overall_correct"
+        remapping["overall_score"] = "job_manual_score"
+        remapping["rubric"] = "label"
+        remapping["rubric_score"] = "rubric_credit"
+        remapping["factor"] = "weight"
 
-        
     uqv2_df.rename(columns=remapping, inplace=True)
     uqv2_df = uqv2_df.reindex(columns=schema)
     uqv2_df["methodology"] = main_methodology
