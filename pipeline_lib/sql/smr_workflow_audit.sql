@@ -90,7 +90,7 @@ rater_score AS (
 
         -- if AVG(job_correct) is not null: use that, otherwise fallback to correct_labels/tot_labels.
         CASE
-            WHEN job_correct IS NOT NULL THEN job_correct
+            WHEN job_correct IS NOT NULL THEN job_correct::FLOAT
             WHEN tot_labels = 0 THEN NULL
             ELSE correct_labels/tot_labels::FLOAT
         END AS rater_score,
@@ -123,10 +123,15 @@ workflow_score AS (
         SUM(rater_is_above_target)::INT as raters_above_target,
         SUM(rater_is_above_target_f1)::INT as raters_above_target_f1,
 
+        AVG(job_correct)::FLOAT as workflow_job_correct,
         SUM(correct_labels) AS workflow_correct_labels,
         SUM(tot_labels) AS workflow_tot_labels,
-        CASE WHEN SUM(tot_labels) = 0 THEN NULL ELSE SUM(correct_labels)/SUM(tot_labels)::FLOAT END as workflow_score,
-        
+        CASE
+            WHEN AVG(job_correct) IS NOT NULL THEN AVG(job_correct)::FLOAT
+            WHEN SUM(tot_labels) = 0 THEN NULL
+            ELSE SUM(correct_labels)/SUM(tot_labels)::FLOAT
+        END as workflow_score,
+
         AVG(rater_f1score)::FLOAT as workflow_f1score,
         AVG(rater_precision)::FLOAT as workflow_precision,
         AVG(rater_recall)::FLOAT as workflow_recall

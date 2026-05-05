@@ -47,8 +47,12 @@ rater_label_score AS (
     SELECT
         *,
         {target}::FLOAT AS target_goal,
-        CASE WHEN tot_labels = 0 THEN NULL ELSE correct_labels/tot_labels::FLOAT END AS rater_label_score,
-        
+        CASE
+            WHEN job_correct IS NOT NULL THEN job_correct::FLOAT
+            WHEN tot_labels = 0 THEN NULL
+            ELSE correct_labels/tot_labels::FLOAT
+        END AS rater_label_score,
+
         CASE WHEN tp_count+fp_count+fn_count = 0 THEN NULL ELSE (2 * tp_count)/((2 * tp_count) + fp_count + fn_count)::FLOAT END AS rater_label_f1score,
         CASE WHEN tp_count+fp_count = 0 THEN NULL ELSE tp_count/(tp_count + fp_count)::FLOAT END AS rater_label_precision,
         CASE WHEN tp_count+fn_count = 0 THEN NULL ELSE tp_count/(tp_count + fn_count)::FLOAT END AS rater_label_recall
@@ -76,7 +80,7 @@ rater_info AS (
         rater_label_precision,
         rater_label_recall,
         
-        AVG(job_correct) OVER (PARTITION BY week_ending, project_id, workflow, rater_id) as rater_score,
+        AVG(rater_label_score) OVER (PARTITION BY week_ending, project_id, workflow, rater_id) as rater_score,
         AVG(rater_label_f1score) OVER (PARTITION BY week_ending, project_id, workflow, rater_id) as rater_f1score,
         AVG(rater_label_precision) OVER (PARTITION BY week_ending, project_id, workflow, rater_id) as rater_precision,
         AVG(rater_label_recall) OVER (PARTITION BY week_ending, project_id, workflow, rater_id) as rater_recall
