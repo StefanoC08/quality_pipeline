@@ -1,0 +1,828 @@
+# Project Config DSL — Reference
+
+## What is the DSL?
+
+Every project registered in `project_masterfile.xlsx` carries a `_project_config` column whose value is a **JSON string**. When the pipeline loads a project, it parses this string into a Python dictionary. That dictionary is the **Project Config DSL** — the single document that tells the pipeline:
+
+- which raw files belong to this project (file filter),
+- what dataset format to expect (dataset type),
+- which transformation module to invoke (module),
+- and exactly how that module should interpret and normalise the raw data (module config).
+
+The DSL intentionally has no separate schema file; it lives inline in the project registry so that adding or reconfiguring a project never requires a code change.
+
+---
+
+## Top-Level Structure
+
+```json
+{
+  "files_filter": { ... },
+  "dataset_type": "<TYPE>",
+  "module": "<MODULE>",
+  "module_config": { ... }
+}
+```
+
+| Key | Required | Description |
+|---|---|---|
+| `files_filter` | Yes | Filename pattern used to select relevant raw files from the week folder |
+| `dataset_type` | Yes | Expected dataset format — validated against the file's actual column headers |
+| `module` | Yes | Transformer module to invoke |
+| `module_config` | Yes | Module-specific transformation instructions |
+
+---
+
+## `files_filter`
+
+Controls which files inside a week folder are considered valid raw data for the project.
+
+```json
+"files_filter": {
+  "begins_with": "myproject_",
+  "contains": ["_audit_"],
+  "ends_with": ".csv"
+}
+```
+
+| Key | Required | Type | Description |
+|---|---|---|---|
+| `begins_with` | No | string | Filename must start with this literal string |
+| `contains` | No | string or array of strings | Filename must contain all listed substrings (in order) |
+| `ends_with` | No | string | Filename must end with this literal string |
+
+The three parts are combined into a single regex: `^<begins_with>.*<contains[0]>.*<contains[1]>...*<ends_with>$`. All matching is case-sensitive.
+
+**Examples:**
+
+```json
+{ "begins_with": "HALO_", "ends_with": ".csv" }
+```
+→ matches `HALO_week42.csv`, rejects `halo_week42.csv` or `HALO_week42.xlsx`
+
+```json
+{ "begins_with": "audit_", "contains": ["_en-us_"], "ends_with": ".xlsx" }
+```
+→ matches `audit_2025_en-us_w01.xlsx`
+
+If all three keys are omitted or empty, the filter matches every file in the folder (`.*`).
+
+---
+
+## `dataset_type`
+
+Declares the expected column layout of the raw files. The pipeline validates this at snapshot time by reading the file header and checking for the required columns listed in `config.DATASET_HEADER`.
+
+| Value | Required header columns |
+|---|---|
+| `"HALO"` | `SRT Annotator ID`, `Vendor Auditor ID`, `SRT Job ID`, `Time (PT)`, `Vendor Tag` |
+| `"GALA"` | `annotator_id`, `auditor_id`, `task_id`, `task_name`, `audit_status`, `rubric_answer`, `QA_score`, `original_submission_time` |
+| `"ADAP"` | `_unit_id`, `_created_at`, `_worker_id`, `_tainted`, `_channel` |
+| `"SPOTCHECK"` | `project_id`, `queue`, `job_id`, `actor_id`, `review_date`, `label`, `ground_truth`, `is_spotcheck` |
+| `"UQD"` | `actor_id`, `quality_actor_id`, `job_id`, `review_ds`, `queue_name`, `decision_data`, `quality_decision_data`, `extracted_label` |
+| `"CVS"` | `sample_ds`, `entity_id`, `rater_id`, `routing_name`, `rater_decision_data`, `auditor_decision_data`, `confusion_type`, `config` |
+| `"UQD-LIKE"` | `actor_id`, `decision_data`, `decision_id`, `job_final_derived_state`, `job_id`, `last_review_ds`, `queue_name` |
+| `"HALO-LIKE"` | `Annotator ID`, `Annotation Date And Time`, `Annotation Job ID`, `Annotation AHT s`, `Audit Date And Time`, `Is Job Successful?` |
+| `"MULTI-UNPIVOTED"` | `job_id`, `reviewer_id`, `question`, `answer` |
+
+A file that matches the filename filter but fails the dataset type check is flagged as `invalid:<TYPE>` in the snapshot and never enqueued.
+
+---
+
+## `module`
+
+Selects which Python transformer module processes this project's data.
+
+| Value | Module file | Description |
+|---|---|---|
+| `"HALO"` | `mod_halo.py` | Rubric-based audit data from the HALO admin tool |
+| `"GENERIC"` | `mod_generic.py` | Flexible handler for audit, multi-review, and outcome methodologies |
+| `"UQD"` | `mod_uqd.py` | UQD platform exports |
+| `"CVS"` | `mod_cvs.py` | Comparative Vote Survey exports |
+| `"GALA"` | `mod_gala.py` | GALA rubric audit exports |
+| `"SPOTCHECK"` | `mod_spotcheck.py` | Spotcheck QA exports |
+| `"ADHOC"` | `mod_<project_id>.py` | Per-project custom transformer (dynamically loaded) |
+
+For `"ADHOC"`, the pipeline imports `pipeline_lib.project_transformers.mod_<project_id>` at runtime, where `<project_id>` comes from the project registry row.
+
+---
+
+## `module_config`
+
+The body of `module_config` depends on the selected `module`. All modules share a common set of **pre-processing directives** that run before the module-specific logic. Module-specific keys are described in the sections that follow.
+
+---
+
+### Pre-processing Directives (all modules)
+
+These keys are evaluated in order — rename first, then string replace, then regex replace — before the dataframe is handed to the transformation function.
+
+#### `rename_columns`
+
+Renames columns before any other processing. Useful when a data source changes column names without changing the data structure.
+
+```json
+"rename_columns": [
+  { "from": "Annotator ID",  "to": "SRT Annotator ID" },
+  { "from": "Old Column",    "to": "New Column" }
+]
+```
+
+| Key | Required | Description |
+|---|---|---|
+| `from` | Yes | Exact current column name |
+| `to` | Yes | Replacement name |
+
+If the `from` column does not exist in the dataframe, the entry is silently skipped.
+
+#### `replace_strings`
+
+Performs a literal (non-regex) find-and-replace on the string values of specified columns.
+
+```json
+"replace_strings": [
+  {
+    "find": "Approved ",
+    "replace": "Approved",
+    "columns": ["vendor_tag", "Status"]
+  },
+  {
+    "find": "N/A",
+    "replace": "",
+    "columns": ["Notes"]
+  }
+]
+```
+
+| Key | Required | Description |
+|---|---|---|
+| `find` | Yes | Literal string to search for |
+| `replace` | Yes (default `""`) | Replacement string |
+| `columns` | Yes | List of column names to apply the replacement to |
+
+Columns not present in the dataframe are skipped.
+
+#### `replace_regex`
+
+Performs a regex-based find-and-replace on specified columns.
+
+```json
+"replace_regex": [
+  {
+    "pattern": "^\\d{4}-\\d{2}-\\d{2}T",
+    "replace": "",
+    "columns": ["submission_date"]
+  }
+]
+```
+
+| Key | Required | Description |
+|---|---|---|
+| `pattern` | Yes | Python regex pattern string (remember to double-escape backslashes in JSON) |
+| `replace` | Yes (default `""`) | Replacement string |
+| `columns` | Yes | List of column names |
+
+#### `workflow_map`
+
+Declares a **roster CSV file** expected in the same week folder as the raw data. The pipeline loads it and builds a dictionary of `rater_id → market_code`.
+
+After transformation, each row's `workflow` column is replaced with the market code from this map. Rows whose rater ID is not in the roster are dropped.
+
+```json
+"workflow_map": "roster.csv"
+```
+
+The roster file is auto-detected by column name heuristics:
+- The market column must contain strings matching `XX-XX` (e.g. `EN-US`); the column name must include the word "market".
+- The ID column must contain digit-only strings of 10+ characters; the column name must include `srt`, `id`, `contributor`, or `rater`.
+
+Leading `#` and `'` characters in the ID column are stripped automatically.
+
+#### `email_srt_map`
+
+Declares an **email-to-SRT-ID CSV file** expected in the same week folder. The pipeline maps the raw `Email` column to a numeric `srtid` before transformation. Rows with no match are dropped.
+
+```json
+"email_srt_map": "email_map.csv"
+```
+
+The file must contain one column of email addresses and one column of SRT IDs (10+ digits). Column names are detected heuristically.
+
+---
+
+### `info_columns`
+
+Shared by the HALO and GENERIC modules. Maps the actual column names in the raw file to the standardised internal names used by the transformer.
+
+```json
+"info_columns": {
+  "rater_id_column":        "SRT Annotator ID",
+  "auditor_id_column":      "Vendor Auditor ID",
+  "job_id_column":          "SRT Job ID",
+  "submission_date_column": "Time (PT)",
+  "vendor_tag_column":      "Vendor Tag",
+  "workflow_column":        "Queue Name",
+  "manual_score_column":    "Vendor Manual QA Score"
+}
+```
+
+Which keys are recognised depends on the module (see module-specific sections). If a key is omitted, the module tries a list of built-in fallback column names. If no fallback matches, the row is either skipped or a default value is synthesised.
+
+---
+
+## Module: HALO
+
+```json
+{
+  "files_filter":   { ... },
+  "dataset_type":   "HALO",
+  "module":         "HALO",
+  "module_config":  {
+    "info_columns": {
+      "rater_id_column":        "SRT Annotator ID",
+      "auditor_id_column":      "Vendor Auditor ID",
+      "job_id_column":          "SRT Job ID",
+      "submission_date_column": "Time (PT)",
+      "vendor_tag_column":      "Vendor Tag",
+      "workflow_column":        "Queue Name",
+      "manual_score_column":    "Vendor Manual QA Score"
+    },
+    "rubric": [
+      {
+        "rubric_extended": "Mentions the Advertiser",
+        "rubric_name":     "mentions_advertiser",
+        "rubric_penalty":  25
+      }
+    ],
+    "rename_columns": [ ... ],
+    "replace_strings": [ ... ]
+  }
+}
+```
+
+### `info_columns` (HALO)
+
+| Key | Default fallback column | Required |
+|---|---|---|
+| `rater_id_column` | `SRT Annotator ID` | Yes |
+| `auditor_id_column` | `Vendor Auditor ID` | Yes |
+| `job_id_column` | `SRT Job ID` | Yes |
+| `submission_date_column` | `Time (PT)` | Yes |
+| `vendor_tag_column` | `Vendor Tag` | Yes |
+| `workflow_column` | `Rubric Name`, then `Queue Name` | No (defaults to `"default_workflow"`) |
+| `manual_score_column` | `Vendor Manual QA Score` | No (defaults to `pd.NA`) |
+
+### `rubric`
+
+An optional array of rubric entry declarations. Each entry names a rubric column in the raw file and assigns a penalty.
+
+```json
+"rubric": [
+  {
+    "rubric_extended": "Mentions the Advertiser",
+    "rubric_name":     "mentions_advertiser",
+    "rubric_penalty":  25
+  },
+  {
+    "rubric_extended": "Incorrect Category",
+    "rubric_name":     "incorrect_category",
+    "rubric_penalty":  "50%"
+  }
+]
+```
+
+| Key | Required | Description |
+|---|---|---|
+| `rubric_extended` | Yes | Exact column name in the raw file |
+| `rubric_name` | Yes | Slug used in the output (alphanumeric + underscores) |
+| `rubric_penalty` | Yes | Numeric penalty per occurrence. Can be an integer (`25`), a decimal (`0.25`), or a percentage string (`"25%"`). Values ≥ 1 are treated as percentages and divided by 100 automatically. |
+
+**Auto-generation.** If `rubric` is empty or omitted, the transformer auto-generates the rubric by analysing rows where only a single rubric column is non-zero and back-computing the penalty as `deduction ÷ factor`. It then propagates through multi-column rows iteratively. Explicitly declared entries take priority and are never overwritten by auto-detection.
+
+**Job correctness.** A job is `job_correct = True` if `vendor_tag == "Approved"`. Jobs with an empty vendor tag are considered unaudited and are excluded entirely.
+
+**Output schema per row:**
+
+| Column | Description |
+|---|---|
+| `workflow` | Queue or market code |
+| `job_date` | Normalised ISO date |
+| `rater_id` | Contributor ID |
+| `auditor_id` | Auditor ID |
+| `job_id` | Task/job identifier |
+| `job_correct` | True if vendor tag is "Approved" |
+| `job_manual_score` | Manual QA score ÷ 100 (0–1) |
+| `rubric` | Rubric entry slug |
+| `factor` | Raw rubric factor value (integer, typically 0 or 1) |
+| `rubric_penalty` | Penalty fraction for this rubric entry |
+| `rubric_score` | `factor × (−penalty)` |
+
+---
+
+## Module: GENERIC
+
+The GENERIC module handles four distinct methodologies, all selected via the `quality_methodology` key.
+
+### Methodology: `"audit"` (pivoted)
+
+Compares rater answers against auditor answers across a set of label columns. Each label has a rater column and an auditor column. The transformer computes `is_correct` (and a `confusion_type`) for each label.
+
+```json
+{
+  "files_filter":  { ... },
+  "dataset_type":  "HALO-LIKE",
+  "module":        "GENERIC",
+  "module_config": {
+    "info_columns": {
+      "rater_id_column":   "Annotator ID",
+      "auditor_id_column": "Auditor ID",
+      "job_id_column":     "Annotation Job ID",
+      "job_date_column":   "Annotation Date And Time",
+      "workflow_column":   "Queue Name"
+    },
+    "quality_methodology": "audit",
+    "labels": [
+      {
+        "label_name":          "url_classification",
+        "rater_label_column":  "Annotation URL Classification",
+        "auditor_label_column":"Audit URL Classification",
+        "auditor_column_type": "answer",
+        "weight":              1.0
+      },
+      {
+        "label_name":          "url_classification_ok",
+        "auditor_label_column":"KPI: Is URL classified correctly?",
+        "auditor_column_type": "agreement",
+        "weight":              0
+      },
+      {
+        "label_name":          "title_incorrect",
+        "auditor_label_column":"KPI: Is Title annotated incorrectly?",
+        "auditor_column_type": "disagreement"
+      }
+    ]
+  }
+}
+```
+
+#### `info_columns` (GENERIC)
+
+| Key | Required | Description |
+|---|---|---|
+| `rater_id_column` | Yes | Column containing the rater/contributor ID |
+| `auditor_id_column` | Yes (audit/outcome) | Column containing the auditor ID |
+| `job_id_column` | Yes | Column containing the task/job ID |
+| `job_date_column` | No | Job submission date column. If omitted, the reporting week date is used for all rows. |
+| `workflow_column` | No | Workflow/queue column. If omitted, all rows get `"default_workflow"`. |
+
+#### `labels` (audit)
+
+An array of label definitions. The order determines the column order in the output.
+
+| Key | Required | Type | Description |
+|---|---|---|---|
+| `label_name` | Yes | string | Internal label identifier, used in the output `parent_label` column |
+| `rater_label_column` | Conditional | string | Column with the rater's answer. Required when `auditor_column_type = "answer"`. Omit for `"agreement"` or `"disagreement"` types. |
+| `auditor_label_column` | Yes | string | Column with the auditor's answer or verdict |
+| `auditor_column_type` | Yes | string | How to interpret the auditor column — see below |
+| `weight` | No | number | Contribution weight for this label in score calculations (default `1.0`) |
+
+**`auditor_column_type` values:**
+
+| Value | Behaviour |
+|---|---|
+| `"answer"` | Auditor column contains the correct answer for the label. `is_correct` = rater answer matches auditor answer (exact string match after strip). |
+| `"agreement"` | Auditor column is a boolean flag (`true`/`1`/`yes`/`agree`/…). When the auditor flags agreement (`True`), the rater's response is considered correct. |
+| `"disagreement"` | Inverse of `"agreement"`. When the auditor flags disagreement (`True`), the rater's response is considered **incorrect**. |
+
+For `"agreement"` and `"disagreement"` types, `rater_label_column` is automatically synthesised from the auditor column value rather than read from a raw column.
+
+**Truthiness tokens recognised by `"agreement"` / `"disagreement"`:**
+- True: `"1"`, `"true"`, `"yes"`, `"y"`, `"t"`, `"agree"`, `"correct"`
+- False: `"0"`, `"false"`, `"no"`, `"n"`, `"f"`, `"disagree"`, `"incorrect"`
+- Non-zero numerics are also treated as True.
+
+**Output schema per row:** `workflow`, `job_date`, `rater_id`, `auditor_id`, `job_id`, `parent_label`, `rater_response`, `auditor_response`, `is_correct`, `is_label_binary`, `confusion_type`, `weight`
+
+---
+
+### Methodology: `"multi"`, `data_structure: "pivoted"`
+
+No auditor — only rater responses across multiple label columns. Used for multi-annotator datasets where agreement is measured statistically rather than against an auditor.
+
+```json
+{
+  "files_filter":  { ... },
+  "dataset_type":  "ADAP",
+  "module":        "GENERIC",
+  "module_config": {
+    "info_columns": {
+      "rater_id_column": "actor_id",
+      "job_id_column":   "entity_id",
+      "job_date_column": "job_date"
+    },
+    "quality_methodology": "multi",
+    "data_structure":      "pivoted",
+    "labels": [
+      {
+        "label_name":         "url_classification",
+        "rater_label_column": "Annotation URL Classification",
+        "weight":             1.0
+      },
+      {
+        "label_name":         "url_ok",
+        "rater_label_column": "Annotation URL OK",
+        "weight":             0
+      }
+    ]
+  }
+}
+```
+
+#### `labels` (multi / pivoted)
+
+| Key | Required | Description |
+|---|---|---|
+| `label_name` | Yes | Internal label identifier |
+| `rater_label_column` | Yes | Column with the rater's answer |
+| `weight` | No | Label weight (default `1.0`) |
+
+The transformer unpivots the label columns to long format. Each output row represents one (job, rater, label) triple.
+
+**Output schema per row:** `workflow`, `job_date`, `rater_id`, `job_id`, `parent_label`, `rater_response`, `weight`
+
+---
+
+### Methodology: `"multi"`, `data_structure: "unpivoted"`
+
+For datasets already in long format, where each row contains a question/label name and the rater's answer.
+
+```json
+{
+  "files_filter":  { ... },
+  "dataset_type":  "MULTI-UNPIVOTED",
+  "module":        "GENERIC",
+  "module_config": {
+    "info_columns": {
+      "rater_id_column": "reviewer_id",
+      "job_id_column":   "job_id",
+      "job_date_column": "review_date"
+    },
+    "quality_methodology":   "multi",
+    "data_structure":        "unpivoted",
+    "label_column":          "question",
+    "rater_response_column": "answer",
+    "excluded_labels": ["metadata", "internal_comment"],
+    "label_weights": {
+      "fluency":    1.0,
+      "adequacy":   1.0,
+      "style":      0.5,
+      "formatting": 0.0
+    }
+  }
+}
+```
+
+| Key | Required | Description |
+|---|---|---|
+| `label_column` | Yes | Column whose values are the label/question names |
+| `rater_response_column` | Yes | Column whose values are the rater's answers |
+| `excluded_labels` | No | Array of label values to drop before processing |
+| `label_weights` | No | Dictionary mapping label names to weights. Labels not listed default to weight `1.0`. |
+
+**Output schema per row:** `workflow`, `job_date`, `rater_id`, `job_id`, `parent_label`, `rater_response`, `weight`
+
+---
+
+### Methodology: `"outcome"`
+
+A simplified pass/fail assessment where the raw data contains a single outcome column per job rather than granular label comparisons. Suitable for HALO-like data sources that are not in the native HALO format.
+
+```json
+{
+  "files_filter":  { ... },
+  "dataset_type":  "HALO-LIKE",
+  "module":        "GENERIC",
+  "module_config": {
+    "info_columns": {
+      "rater_id_column":   "Annotator ID",
+      "auditor_id_column": "Auditor ID",
+      "job_id_column":     "Annotation Job ID",
+      "job_date_column":   "Annotation Date And Time"
+    },
+    "quality_methodology":           "outcome",
+    "outcome_column":                "Is Job Successful?",
+    "discard_if_empty":              true,
+    "positive_outcome":              "TRUE",
+    "positive_outcome_case_sensitive": false
+  }
+}
+```
+
+| Key | Required | Default | Description |
+|---|---|---|---|
+| `outcome_column` | Yes | — | Column name containing the pass/fail verdict |
+| `discard_if_empty` | No | `true` | If `true`, rows where `outcome_column` is blank are dropped |
+| `positive_outcome` | No | `true` | The value in `outcome_column` that means "job is correct" |
+| `positive_outcome_case_sensitive` | No | `false` | Whether the comparison is case-sensitive |
+
+**Output schema per row:** `workflow`, `job_date`, `rater_id`, `auditor_id`, `job_id`, `job_correct`, `job_manual_score`, `rubric`, `factor`, `rubric_penalty`, `rubric_score`
+
+The output uses HALO's schema (with a synthetic `default_rubric` entry) so it can be processed by the same OLAP queries.
+
+---
+
+## Module: UQD
+
+Processes exports from the UQD platform. The `module_config` structure is specific to this module; consult `mod_uqd.py` for the full list of accepted keys. The `dataset_type` must be `"UQD"` or `"UQD-LIKE"`.
+
+```json
+{
+  "files_filter":  { "begins_with": "uqd_", "ends_with": ".csv" },
+  "dataset_type":  "UQD",
+  "module":        "UQD",
+  "module_config": { }
+}
+```
+
+---
+
+## Module: CVS
+
+Processes Comparative Vote Survey exports. The `dataset_type` must be `"CVS"`.
+
+```json
+{
+  "files_filter":  { "begins_with": "cvs_", "ends_with": ".csv" },
+  "dataset_type":  "CVS",
+  "module":        "CVS",
+  "module_config": { }
+}
+```
+
+---
+
+## Module: GALA
+
+Processes GALA rubric audit exports. The `dataset_type` must be `"GALA"`.
+
+```json
+{
+  "files_filter":  { "ends_with": ".csv" },
+  "dataset_type":  "GALA",
+  "module":        "GALA",
+  "module_config": { }
+}
+```
+
+---
+
+## Module: SPOTCHECK
+
+Processes spot-check QA exports. The `dataset_type` must be `"SPOTCHECK"`. Input is an Excel file with a `spotcheck_data` sheet; if that sheet is absent, the first sheet is used.
+
+```json
+{
+  "files_filter":  { "ends_with": ".xlsx" },
+  "dataset_type":  "SPOTCHECK",
+  "module":        "SPOTCHECK",
+  "module_config": { }
+}
+```
+
+---
+
+## Module: ADHOC
+
+Used when a project needs fully custom transformation logic that cannot be expressed in the standard DSL. The transformer is loaded at runtime from a file named `mod_<project_id>.py` in `pipeline_lib/project_transformers/`.
+
+```json
+{
+  "files_filter":  { ... },
+  "dataset_type":  "HALO",
+  "module":        "ADHOC",
+  "module_config": { }
+}
+```
+
+The custom file must expose a `transform(df, project_metadata)` function with the same signature as all other modules:
+
+```python
+def transform(df: pd.DataFrame, project_metadata: dict) -> tuple[pd.DataFrame, dict]:
+    stats = {}
+    # ... custom logic ...
+    return df_transformed, stats
+```
+
+---
+
+## Complete Examples
+
+### Example 1 — HALO project with explicit rubric
+
+```json
+{
+  "files_filter": {
+    "begins_with": "HALO_",
+    "ends_with": ".csv"
+  },
+  "dataset_type": "HALO",
+  "module": "HALO",
+  "module_config": {
+    "rename_columns": [
+      { "from": "Annotator ID", "to": "SRT Annotator ID" }
+    ],
+    "info_columns": {
+      "rater_id_column":        "SRT Annotator ID",
+      "auditor_id_column":      "Vendor Auditor ID",
+      "job_id_column":          "SRT Job ID",
+      "submission_date_column": "Time (PT)",
+      "vendor_tag_column":      "Vendor Tag",
+      "workflow_column":        "Queue Name",
+      "manual_score_column":    "Vendor Manual QA Score"
+    },
+    "rubric": [
+      {
+        "rubric_extended": "Mentions the Advertiser",
+        "rubric_name":     "mentions_advertiser",
+        "rubric_penalty":  25
+      },
+      {
+        "rubric_extended": "Incorrect Ad Category",
+        "rubric_name":     "incorrect_ad_category",
+        "rubric_penalty":  50
+      }
+    ]
+  }
+}
+```
+
+### Example 2 — GENERIC audit with mixed auditor column types
+
+```json
+{
+  "files_filter": {
+    "begins_with": "audit_export_",
+    "ends_with": ".csv"
+  },
+  "dataset_type": "HALO-LIKE",
+  "module": "GENERIC",
+  "module_config": {
+    "info_columns": {
+      "rater_id_column":   "Annotator ID",
+      "auditor_id_column": "Auditor ID",
+      "job_id_column":     "Annotation Job ID",
+      "job_date_column":   "Annotation Date And Time"
+    },
+    "quality_methodology": "audit",
+    "labels": [
+      {
+        "label_name":          "url_classification",
+        "rater_label_column":  "Annotation URL Classification",
+        "auditor_label_column":"Audit URL Classification",
+        "auditor_column_type": "answer",
+        "weight":              1.0
+      },
+      {
+        "label_name":          "is_correct_flag",
+        "auditor_label_column":"KPI: Is Classification Correct?",
+        "auditor_column_type": "agreement",
+        "weight":              1.0
+      },
+      {
+        "label_name":          "has_error_flag",
+        "auditor_label_column":"KPI: Has Annotation Error?",
+        "auditor_column_type": "disagreement",
+        "weight":              0.0
+      }
+    ]
+  }
+}
+```
+
+### Example 3 — GENERIC multi-review with roster remapping
+
+```json
+{
+  "files_filter": {
+    "begins_with": "multi_review_",
+    "ends_with":   ".csv"
+  },
+  "dataset_type": "ADAP",
+  "module":       "GENERIC",
+  "module_config": {
+    "workflow_map": "roster.csv",
+    "info_columns": {
+      "rater_id_column": "actor_id",
+      "job_id_column":   "entity_id",
+      "job_date_column": "submission_date"
+    },
+    "quality_methodology": "multi",
+    "data_structure":      "pivoted",
+    "labels": [
+      { "label_name": "sentiment",   "rater_label_column": "Sentiment Rating",  "weight": 1.0 },
+      { "label_name": "fluency",     "rater_label_column": "Fluency Rating",     "weight": 1.0 },
+      { "label_name": "metadata_ok", "rater_label_column": "Metadata OK",        "weight": 0.0 }
+    ]
+  }
+}
+```
+
+### Example 4 — GENERIC unpivoted multi-review with label weights
+
+```json
+{
+  "files_filter": {
+    "ends_with": ".csv"
+  },
+  "dataset_type": "MULTI-UNPIVOTED",
+  "module":       "GENERIC",
+  "module_config": {
+    "info_columns": {
+      "rater_id_column": "reviewer_id",
+      "job_id_column":   "job_id"
+    },
+    "quality_methodology":   "multi",
+    "data_structure":        "unpivoted",
+    "label_column":          "question",
+    "rater_response_column": "answer",
+    "excluded_labels":       ["internal_comment", "reviewer_note"],
+    "label_weights": {
+      "fluency":      1.0,
+      "adequacy":     1.0,
+      "terminology":  0.5,
+      "formatting":   0.0
+    }
+  }
+}
+```
+
+### Example 5 — GENERIC outcome (HALO-like data, pass/fail only)
+
+```json
+{
+  "files_filter": {
+    "begins_with": "qa_export_",
+    "ends_with":   ".csv"
+  },
+  "dataset_type": "HALO-LIKE",
+  "module":       "GENERIC",
+  "module_config": {
+    "info_columns": {
+      "rater_id_column":   "Annotator ID",
+      "auditor_id_column": "Auditor ID",
+      "job_id_column":     "Annotation Job ID",
+      "job_date_column":   "Annotation Date And Time"
+    },
+    "quality_methodology":             "outcome",
+    "outcome_column":                  "Is Job Successful?",
+    "discard_if_empty":                true,
+    "positive_outcome":                "TRUE",
+    "positive_outcome_case_sensitive": false
+  }
+}
+```
+
+---
+
+## Data Validation Behaviour
+
+Validation happens inside each transformer before the data is written to Parquet. Invalid rows are dropped and their counts are recorded in the ingestion report (`.txt` file next to the raw data).
+
+### Date Parsing (`convert_tricky_date`)
+
+Accepts dates in virtually any format:
+1. `dateutil.parser.parse` with `fuzzy=True` (handles most human-readable formats)
+2. `pd.to_datetime` with standard ISO / locale formats
+3. Excel serial number (float days since 1899-12-30)
+
+Returns `None` on failure → row is dropped.
+
+### ID Validation (`id_format_check`)
+
+Accepts a value as a valid contributor or job ID only if:
+- It is a digit-only string or integer.
+- It contains **more than 10 digits**.
+- It does not use exponential notation (`e`/`E`).
+
+This guards against Excel silently converting long numeric IDs to scientific notation (e.g. `1.23456789E+18`).
+
+Returns `pd.NA` on failure → row is dropped.
+
+---
+
+## Key Constraints and Gotchas
+
+- **JSON in Excel.** The `_project_config` cell must be valid JSON. Use double quotes for strings. Single quotes, trailing commas, and Python-style `True`/`False` will cause a parse error and the project will be processed with an empty config.
+
+- **Case sensitivity.** File filters are case-sensitive by default. `"begins_with": "HALO_"` will not match `halo_file.csv`.
+
+- **Rubric penalty normalisation.** HALO penalties can be written as integers (`25`), decimals (`0.25`), or percentage strings (`"25%"`). Values ≥ 1 are automatically divided by 100. Do not mix formats within the same rubric.
+
+- **Weight 0 labels.** Labels with `"weight": 0` are included in the output (they appear in per-label reports) but contribute zero to the weighted score calculation. Use this for informational labels that should not affect the quality score.
+
+- **Missing `job_date_column`.** If omitted in GENERIC `info_columns`, all rows in the file will be assigned the reporting week date as their job date. This means all data will appear in a single `content_week`.
+
+- **Roster file location.** `workflow_map` and `email_srt_map` filenames are resolved relative to the raw data week folder, not the project folder. Place the file in every week folder that needs it, or use a symlink/copy strategy.
+
+- **ID stripping.** HALO transformer strips leading `'` characters from ID columns (a common Excel artefact). GENERIC does not. If your GENERIC project has quoted IDs, add a `replace_strings` pre-processing step.
