@@ -31,7 +31,7 @@ rater_correct_jobs_labels AS (
 
         --COUNT(job_id) as tot_labels,
         --SUM(CASE WHEN is_correct THEN 1 ELSE 0 END) as correct_labels,
-        AVG(job_correct) AS job_correct,
+        AVG({job_correct_expr}) AS job_correct,
         SUM(weight) AS tot_labels,
         SUM(CASE WHEN is_correct THEN weight ELSE 0 END) AS correct_labels,
         

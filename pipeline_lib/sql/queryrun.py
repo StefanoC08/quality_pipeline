@@ -56,12 +56,19 @@ def olap_query_run(query_name, base, project_id, reporting_week, target):
 
     #print(f"Parquet Input Path: {input_path}")
     
+    try:
+        parquet_cols = duckdb.query(f"SELECT * FROM '{input_path}' LIMIT 0").columns
+        job_correct_expr = "job_correct" if "job_correct" in parquet_cols else "NULL::FLOAT"
+    except Exception:
+        job_correct_expr = "NULL::FLOAT"
+
     params = {
         "input_path": f"'{input_path}'",
         "project_id": f"'{project_id}'",
         "reporting_week": f"'{reporting_week_str}'",
         "target": target or '',
-        "base": f"'{base}'"
+        "base": f"'{base}'",
+        "job_correct_expr": job_correct_expr
     }
 
     # Rendered SQL

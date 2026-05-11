@@ -43,7 +43,7 @@ rater_correct_jobs_labels AS (
               SUM(CASE WHEN confusion_type = 'FN' THEN 1 ELSE 0 END) ) > 0 THEN 1 ELSE 0 END as is_audited_f1,
 
         COUNT(*) AS tot_labels,
-        AVG(job_correct) AS job_correct,
+        AVG({job_correct_expr}) AS job_correct,
         SUM(CASE WHEN is_correct THEN 1 ELSE 0 END) as correct_labels,
         SUM(weight) AS weighted_tot_labels,
         SUM(CASE WHEN is_correct THEN weight ELSE 0 END) AS weighted_correct_labels,
