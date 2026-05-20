@@ -170,7 +170,7 @@ def halo_transform(df, stats, mod_config):
     full_rubric.append({
         "rubric_extended": "default_rubric",
         "rubric_name": "default_rubric",
-        "rubric_penalty": -100.0,
+        "rubric_penalty": -1.0,
     })
 
     df["default_rubric"] = 1  # Default rubric column with value 1
