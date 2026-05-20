@@ -10,6 +10,8 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from pipeline_lib.config import DATASET_HEADER, DATA_LOG_DIR_PATH, START_DATE_DEFAULT
 from pipeline_lib.config import UQ_V2_SCHEMA
+from pipeline_lib.config import SNAPSHOT_FILE_PATH
+from pipeline_lib.queues import SnapshotManager
 
 # --- Logger
 import logging
@@ -774,6 +776,17 @@ def log_directory_contents(df):
         df.to_csv(dir_log_file, mode='a', header=False, index=False)
     else:
         df.to_csv(dir_log_file, mode='w', header=True, index=False)
+
+
+def cleanup_snapshot_queue(keep_last_n=10):
+    logger.debug(f"Cleaning up snapshot queue (keep_last_n={keep_last_n})")
+    manager = SnapshotManager(SNAPSHOT_FILE_PATH)
+    result = manager.prune(keep_last_n=keep_last_n)
+    logger.info(
+        f"Snapshot queue cleanup: kept {result['kept_ids']} snapshot_id(s), "
+        f"removed {result['removed_ids']} snapshot_id(s) / {result['removed_rows']} row(s)"
+    )
+    return result
 
 
 def hash_directory_fast(folder_path, is_active):

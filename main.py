@@ -5,6 +5,7 @@ from pipeline_lib.transform_rawdata import transform_enqueued_items
 from pipeline_lib.olap_sync import olap_sync
 from pipeline_lib.powerbi import powerbi_refresh
 from pipeline_lib.cqr import cqr
+from pipeline_lib.pipeline_utils import cleanup_snapshot_queue
 
 # --- Setup loggers
 setup_logging()
@@ -42,6 +43,7 @@ def main():
         success_count = olap_sync()
         powerbi_refresh() if success_count > 0 else print("Power BI refresh skipped due to no OLAP updates.")
         cqr() if success_count > 0 else print("CQR process skipped due to no OLAP updates.")
+        cleanup_snapshot_queue()
     elif args.snapshot:
         generate_rawdata_snapshot()
     elif args.enqueue:

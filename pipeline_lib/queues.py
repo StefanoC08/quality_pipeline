@@ -137,12 +137,49 @@ class SnapshotManager:
 
     def get_last_snapshot_no(self):
         return self._get_last_id()
-        
+
     def get_previous_snapshot_no(self):
         last_iter = self.get_last_snapshot_no()
         if last_iter is None or last_iter <= 1:
             return None
         return last_iter - 1
+
+    def prune(self, keep_last_n=10):
+        self.lock.acquire()
+        try:
+            if not os.path.exists(self.filepath):
+                return {"removed_ids": 0, "removed_rows": 0, "kept_ids": 0}
+
+            df = pd.read_csv(self.filepath, dtype=str, low_memory=False)
+            if "snapshot_id" not in df.columns or df.empty:
+                return {"removed_ids": 0, "removed_rows": 0, "kept_ids": 0}
+
+            df["_sid_num"] = pd.to_numeric(df["snapshot_id"], errors="coerce")
+            valid_ids = df["_sid_num"].dropna().unique()
+            total_ids = len(valid_ids)
+
+            if total_ids <= keep_last_n:
+                df.drop(columns=["_sid_num"], inplace=True)
+                return {"removed_ids": 0, "removed_rows": 0, "kept_ids": total_ids}
+
+            keep_ids = set(pd.Series(valid_ids).nlargest(keep_last_n).tolist())
+            kept_df = df[df["_sid_num"].isin(keep_ids)].copy()
+            kept_df.drop(columns=["_sid_num"], inplace=True)
+
+            removed_rows = len(df) - len(kept_df)
+            removed_ids = total_ids - len(keep_ids)
+
+            tmp_path = f"{self.filepath}.tmp"
+            kept_df.to_csv(tmp_path, index=False)
+            os.replace(tmp_path, self.filepath)
+
+            return {
+                "removed_ids": removed_ids,
+                "removed_rows": removed_rows,
+                "kept_ids": len(keep_ids),
+            }
+        finally:
+            self.lock.release()
 
 
 
