@@ -695,7 +695,7 @@ def convert_to_uqv2(df: pd.DataFrame, schema=UQ_V2_SCHEMA) -> pd.DataFrame:
     parsed = s.str.extract(r'^(.*)[n](\d)$')
 
     uqv2_df["mercury_project_id"] = parsed[0].fillna(s)
-    uqv2_df["segment"] = parsed[1].fillna("1").astype(str)
+    uqv2_df["segment"] = parsed[1].fillna("0").astype(str)
 
     # Detect main methodology (rubric VS label)
     if "rubric" in uqv2_df.columns:

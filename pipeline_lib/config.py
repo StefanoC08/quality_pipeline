@@ -97,6 +97,8 @@ DATASET_HEADER = {
     "HALO-LIKE":    ["Annotator ID", "Annotation Date And Time", "Annotation Job ID", "Annotation AHT s", "Audit Date And Time", "Is Job Successful?"],
     
     "MULTI-UNPIVOTED": ["job_id", "reviewer_id", "question", "answer"],
+
+    "MAHOGANY":      ["Email", "SRT ID", "Judgement", "Date", "Market", "Judgement Count"]
 }
 
 
@@ -106,6 +108,15 @@ START_DATE_DEFAULT = "2025-07-01"
 # Output
 OUTPUT_LEGACY = 1
 OUTPUT_UQV2 = 1
+
+# Base Code Map
+BASE_CODE_MAP = {
+    "Halo": "halo",
+    "Multi-review": "multi",
+    "Audit": "audit",
+    "Multi-review ordinal": "ordm"
+}
+
 
 # Universal Quality V2 Schema
 UQ_V2_SCHEMA = [

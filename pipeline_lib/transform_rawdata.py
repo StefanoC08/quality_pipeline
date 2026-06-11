@@ -118,7 +118,7 @@ def process_file(raw_file_path, project_metadata, data_week):
         project_config = project_metadata.get("project_config", {})
         
         project_base = project_metadata.get("project_base", None)
-        base_code = project_base.upper()[0] if isinstance(project_base, str) and project_base in ["halo", "multi", "audit"] else None
+        base_code = project_base.upper()[0] if isinstance(project_base, str) and project_base in list(cfg.BASE_CODE_MAP.values()) else None
         if not project_base or not base_code:
             logger.error(f"Project base not defined for project {project_id}")
             process_file_dict["transform_info"] = {"transform_error": "project_base_not_defined"}

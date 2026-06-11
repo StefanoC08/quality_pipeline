@@ -69,6 +69,7 @@ def generic_transform(df, stats, mod_config):
                     "job_id_column": "Annotation Job ID",
                     "job_date_column": "Annotation Date And Time"
                 },
+                "hash_job_id": False,  # Optional: whether to hash job_id when it's a non-numeric string
                 "quality_methodology": "audit",
                 "labels": [
                     {
@@ -103,6 +104,7 @@ def generic_transform(df, stats, mod_config):
                     "job_id_column": "entity_id",
                     "job_date_column": "job_date"
                 },
+                "hash_job_id": False,  # Optional: whether to hash job_id when it's a non-numeric string
                 "quality_methodology": "multi",
                 "data_structure": "pivoted",
                 "labels": [
@@ -129,6 +131,7 @@ def generic_transform(df, stats, mod_config):
                     "job_id_column": "entity_id",
                     "job_date_column": "job_date"
                 },
+                "hash_job_id": False,  # Optional: whether to hash job_id when it's a non-numeric string
                 "quality_methodology": "multi",
                 "data_structure": "unpivoted",
                 "label_column": "parent_label",
@@ -191,6 +194,8 @@ def generic_transform(df, stats, mod_config):
         df["workflow"] = "default_workflow"
         workflow_col = "workflow"
     info_cols_map[workflow_col] = "workflow"
+
+    
     
     # può mancare la colonna auditor_id se è un multireview
     if needs_auditor:
@@ -222,6 +227,15 @@ def generic_transform(df, stats, mod_config):
     df["job_date"] = df["job_date"].apply(tu.convert_tricky_date)
     stats["skipped_invalid_datetime"] = int(df["job_date"].isnull().sum())
     df = df[df["job_date"].notnull()].copy()
+
+
+    # Hash job_id when it's a non-numeric string (e.g. S3 path, URL)
+    if mod_config.get("hash_job_id", False):
+        import hashlib
+        df["job_id"] = df["job_id"].astype(str).apply(
+            lambda x: str(int(hashlib.md5(x.encode()).hexdigest(), 16) % 10**15)
+        )
+        stats["hash_job_id"] = True
 
 
     # ID Format check
