@@ -84,8 +84,6 @@ DATASET_HEADER = {
 
     "GALA":         ["annotator_id", "auditor_id", "task_id", "task_name", "audit_status", "rubric_answer", "QA_score", "original_submission_time"],
 
-    "ADAP":         ["_unit_id", "_created_at", "_worker_id", "_tainted", "_channel"],
-
     "SPOTCHECK":    ["project_id", "queue", "job_id", "actor_id", "review_date", "label", "ground_truth", "is_spotcheck"],
 
     "UQD":          ["actor_id", "quality_actor_id", "job_id", "review_ds", "queue_name", "decision_data", "quality_decision_data", "extracted_label"],
@@ -98,7 +96,11 @@ DATASET_HEADER = {
     
     "MULTI-UNPIVOTED": ["job_id", "reviewer_id", "question", "answer"],
 
-    "MAHOGANY":      ["Email", "SRT ID", "Judgement", "Date", "Market", "Judgement Count"]
+    "MAHOGANY":      ["Email", "SRT ID", "Judgement", "Date", "Market", "Judgement Count"],
+
+    "ADAP":         ["_unit_id", "_created_at", "_worker_id", "_tainted", "_channel"],
+
+    "QF":      ["unitId", "source.job_id", "source.rater_id"],
 }
 
 

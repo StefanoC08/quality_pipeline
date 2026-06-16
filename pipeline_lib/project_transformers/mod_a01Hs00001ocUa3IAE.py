@@ -158,7 +158,27 @@ LABELS = [
 def adhoc_transform(df, stats):
 
     # Rename columns to internal names
-    df.rename(columns=COLUMN_MAP, inplace=True)
+    df.rename(columns=COLUMN_MAP, inplace=True, errors="ignore")
+
+    # Rename workflow
+    def rename_workflow(workflow):
+        if pd.isna(workflow):
+            return "OOPS Ads Integrity Other"
+        workflow_lower = workflow.lower()
+        if "experiment" in workflow_lower:
+            return "OOPS Ads Integrity Experiment"
+        elif "ads" in workflow_lower:
+            return "OOPS Ads Integrity Main"
+        else:
+            return "OOPS Ads Integrity Other"
+    df["workflow"] = df["workflow"].apply(rename_workflow)
+
+    # TODO: implement Experiment Queue
+    # Keep only Main queue data for now
+    df = df[df["workflow"] == "OOPS Ads Integrity Main"].copy()
+    if df.empty:
+        logger.warning("No rows remain after filtering for 'OOPS Ads Integrity Main' workflow.")
+        return df
 
     # Parse `responses` JSON and add individual rating columns
     df = _extract_ratings(df)
