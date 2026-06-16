@@ -70,7 +70,8 @@ def id_format_check(val):
 """
 
 def id_format_check(val):
-    _int_re = re.compile(r'^\d+$')  # only digits
+    _int_re  = re.compile(r'^\d+$')
+    _uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)
 
     # NaN / None
     if val is None:
@@ -90,13 +91,15 @@ def id_format_check(val):
         s = val.strip()
         if not s:
             return pd.NA
+        # UUID format (e.g. CrowdGen workerId)
+        if _uuid_re.fullmatch(s):
+            return s
         # Refuse exponential notation 'e'/'E'
         if 'e' in s.lower():
             return pd.NA
-        # only digits
+        # only digits, over 10 digits
         if not _int_re.fullmatch(s):
             return pd.NA
-        # constraint: over 10 digits
         if len(s) <= 10:
             return pd.NA
         return s
