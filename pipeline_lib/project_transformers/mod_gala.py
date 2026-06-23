@@ -321,7 +321,7 @@ def gala_transform(df, stats, mod_config):
     df = df[df["job_audited"] == True].copy()
 
     # if job is audited, check if vendor tag is "AUDIT_APPROVED" then True else False
-    df["job_correct"] = df["audit_status"].eq("AUDIT_APPROVED").where(df["job_audited"], pd.NA)
+    df["job_overall_correct"] = df["audit_status"].eq("AUDIT_APPROVED").where(df["job_audited"], pd.NA)
 
     # if job has manual score, include it
     if "manual_score" in df.columns:
@@ -331,17 +331,17 @@ def gala_transform(df, stats, mod_config):
 
 
     # Keep only relevant columns
-    col_list_keep = ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_correct', 'job_manual_score'] + list(valid_rubric_map.values()) + ["raw_data_pretransform_json"]
+    col_list_keep = ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] + list(valid_rubric_map.values()) + ["raw_data_pretransform_json"]
     df = df[col_list_keep]
 
-    # OUTPUT: ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_correct', 'job_manual_score'] [r_rubric1, r_rubric2, ... r_default_rubric]
+    # OUTPUT: ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [r_rubric1, r_rubric2, ... r_default_rubric]
 
 
 
     # Unpivot rubric
     df_long = (
         df.melt(
-            id_vars=["workflow", "job_date", "rater_id", "auditor_id", "job_id", "job_correct", "job_manual_score"] + ["raw_data_pretransform_json"],
+            id_vars=["workflow", "job_date", "rater_id", "auditor_id", "job_id", "job_overall_correct", "job_manual_score"] + ["raw_data_pretransform_json"],
             value_vars=list(valid_rubric_map.values()),
             var_name="rubric",
             value_name="factor"
@@ -368,7 +368,7 @@ def gala_transform(df, stats, mod_config):
     df = df_long.copy()
 
     # OUTPUT
-    # ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_correct', 'job_manual_score'] [rubric, factor, rubric_penalty, rubric_score] [raw_data_pretransform_json]
+    # ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [rubric, factor, rubric_penalty, rubric_score] [raw_data_pretransform_json]
 
     return df
 

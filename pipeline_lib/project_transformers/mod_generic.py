@@ -292,11 +292,11 @@ def generic_transform(df, stats, mod_config):
             df = df[mask].copy()
         
         if positive_outcome_case_sensitive:
-            df["job_correct"] = df[outcome_col].astype(str).str.strip() == str(positive_outcome)
+            df["job_overall_correct"] = df[outcome_col].astype(str).str.strip() == str(positive_outcome)
         else:
-            df["job_correct"] = df[outcome_col].astype(str).str.strip().str.lower() == str(positive_outcome).lower()
+            df["job_overall_correct"] = df[outcome_col].astype(str).str.strip().str.lower() == str(positive_outcome).lower()
 
-        df = df[base_cols + ["job_correct"]]
+        df = df[base_cols + ["job_overall_correct"]]
 
 
         # Add additional Halo columns

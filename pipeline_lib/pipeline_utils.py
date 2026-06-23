@@ -737,6 +737,7 @@ def convert_to_uqv2(df: pd.DataFrame, schema=list(UQ_V2_DTYPES.keys())) -> pd.Da
         "project_id": "pipeline_project_id",
         # AUDIT and MULTI
         "parent_label": "label",
+        "is_correct": "is_label_correct",
     }
     if scoring_methodology == "rubric_penalty":
         # HALO

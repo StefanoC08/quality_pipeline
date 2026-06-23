@@ -143,7 +143,7 @@ UQ_V2_DTYPES = {
     "auditor_id": "string",
     "job_id": "string",
     "job_overall_correct": "boolean",
-    "job_correct": "float64",
+    "job_override_score": "float64",
     "job_manual_score": "float64",
     "label": "string",
     "rater_response": "string",

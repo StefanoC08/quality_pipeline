@@ -24,7 +24,7 @@ UQD_RATER_DECISION_DATA_COL_NAME = "decision_data"
 UQD_RATER_EXTRACTED_DECISION_DATA_COL_NAME = "extracted_label"
 UQD_AUDITOR_DECISION_DATA_COL_NAME = "quality_decision_data"
 UQD_AUDITOR_EXTRACTED_DECISION_DATA_COL_NAME = "quality_extracted_label"
-UQD_JOB_CORRECT_COL_NAME = "is_correct"
+UQD_JOB_SCORE_OVERRIDE_COL_NAME = "is_correct"
 UQD_QUEUE_ID_COL_NAME = "queue_id"
 UQD_QUEUE_NAME_COL_NAME = "queue_name"
 
@@ -273,18 +273,18 @@ def uqd_transform(df, stats, mod_config):
         UQD_SUBMISSION_DATE_COL_NAME        : "job_date",
         UQD_WORKFLOW_COL_NAME               : "workflow",
         uqd_rater_decision_column           : "rater_parse_data",
-        uqd_auditor_decision_column         : "auditor_parse_data"
+        uqd_auditor_decision_column         : "auditor_parse_data",
     }
 
-    if use_provided_job_score and UQD_JOB_CORRECT_COL_NAME in df.columns:
-        column_map[UQD_JOB_CORRECT_COL_NAME] = "job_correct"
+    if use_provided_job_score and UQD_JOB_SCORE_OVERRIDE_COL_NAME in df.columns:
+        column_map[UQD_JOB_SCORE_OVERRIDE_COL_NAME] = "job_override_score"
     else:
-        df["job_correct"] = pd.NA
+        df["job_override_score"] = pd.NA
    
     df.rename(columns=column_map, inplace=True)
 
-    if use_provided_job_score and "job_correct" in df.columns:
-        df["job_correct"] = pd.to_numeric(df["job_correct"], errors="coerce")
+    if use_provided_job_score and "job_override_score" in df.columns:
+        df["job_override_score"] = pd.to_numeric(df["job_override_score"], errors="coerce")
 
     # Fix date format and remove rows with incorrect dates
     df["job_date"] = df["job_date"].apply(tu.convert_tricky_date)
@@ -316,9 +316,9 @@ def uqd_transform(df, stats, mod_config):
     if needs_auditor:
         df = df[df["auditor_parse_data"].notna() & (df["auditor_parse_data"] != '')]
     
-    # Remove not-scored rows if job_correct column is used and values are empty or null
+    # Remove not-scored rows if job_override_score column is used and values are empty or null
     if use_provided_job_score:
-        df = df[df["job_correct"].notna()]
+        df = df[df["job_override_score"].notna()]
     
     # Remove excluded queues
     if excluded_queues:
@@ -384,7 +384,7 @@ def uqd_transform(df, stats, mod_config):
 
     
     # Keep only relevant columns
-    cols = ["job_date", "workflow", "job_id", "job_correct", "rater_id", "rater_labels"] + ["raw_data_pretransform_json"]
+    cols = ["job_date", "workflow", "job_id", "job_override_score", "rater_id", "rater_labels"] + ["raw_data_pretransform_json"]
     if needs_auditor:
         cols += ["auditor_id", "auditor_labels"]
     df = df[cols]
@@ -445,7 +445,7 @@ def uqd_transform(df, stats, mod_config):
     
     
     # Rebuild df
-    base_cols = ["workflow", "job_date", "rater_id", "job_id", "job_correct"]  + ["raw_data_pretransform_json"]  # base columns always present
+    base_cols = ["workflow", "job_date", "rater_id", "job_id", "job_override_score"]  + ["raw_data_pretransform_json"]  # base columns always present
     if needs_auditor:
         base_cols.insert(2, "auditor_id")  # order: date, rater_id, auditor_id, job_id
 
@@ -459,31 +459,31 @@ def uqd_transform(df, stats, mod_config):
     result = pd.concat(to_concat, axis=1)
     result = result.drop(columns=["rater_labels", "auditor_labels"], errors="ignore")
 
-    # [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [r_label1, r_label2, a_label1, a_label2] [raw_data_pretransform_json]
+    # [workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [r_label1, r_label2, a_label1, a_label2] [raw_data_pretransform_json]
 
 
     df_long = tu.to_long(result, base_cols, all_labels)
 
-    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [raw_data_pretransform_json]
-    #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response] [raw_data_pretransform_json]
+    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response, auditor_response] [raw_data_pretransform_json]
+    #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response] [raw_data_pretransform_json]
 
     df = df_long
 
     # Add binary flags
     if needs_auditor:
         df = tu.add_binary_flags(df, binary_labels)
-        #[workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [raw_data_pretransform_json]
+        #[workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [raw_data_pretransform_json]
 
         df = tu.add_responses_match(df, col_name="is_correct", case_sensitive=False, strip=True)
-        #[workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [raw_data_pretransform_json]
+        #[workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [raw_data_pretransform_json]
 
-    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [raw_data_pretransform_json]
-    #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response] [raw_data_pretransform_json]
+    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [raw_data_pretransform_json]
+    #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response] [raw_data_pretransform_json]
 
     df["weight"] = df["parent_label"].map(label_weights).fillna(1).astype(float)
 
-    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [weight] [raw_data_pretransform_json]
-    #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response] [weight] [raw_data_pretransform_json]
+    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [weight] [raw_data_pretransform_json]
+    #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response] [weight] [raw_data_pretransform_json]
 
     # Compile stats
     stats["rows_final"] = len(df)
