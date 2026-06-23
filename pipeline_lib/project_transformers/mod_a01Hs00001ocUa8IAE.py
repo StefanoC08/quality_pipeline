@@ -54,9 +54,6 @@ def adhoc_transform(df, stats):
     }
     df.rename(columns=label_column_map, inplace=True)
 
-    ## Keep only relevant columns
-    #columns_to_keep = list(info_column_map.values()) + list(label_column_map.values())
-    #df = df[columns_to_keep].copy()
 
     # Fix date format and remove rows with incorrect dates
     df["job_date"] = df["job_date"].apply(tu.convert_tricky_date)
@@ -150,7 +147,7 @@ def adhoc_transform(df, stats):
     keep_cols = ["workflow", "job_date", "job_id", "rater_id", "auditor_id",
                  "contributor_relevance", "contributor_cannot_decide_reason", #"feedback",
                  "auditor_relevance", "auditor_cannot_decide_reason",
-                 ]
+                 ] + ["raw_data_pretransform_json"]
     df = df[keep_cols].copy()
 
     label_rename_map = {
@@ -162,21 +159,21 @@ def adhoc_transform(df, stats):
     df.rename(columns=label_rename_map, inplace=True)
 
     
-    # [workflow, job_date, job_id, rater_id, auditor_id] [contributor_label1, contributor_label2, auditor_label1, auditor_label2]
+    # [workflow, job_date, job_id, rater_id, auditor_id] [contributor_label1, contributor_label2, auditor_label1, auditor_label2] [raw_data_pretransform_json]
 
-    base_cols = ["workflow", "job_date", "job_id", "rater_id", "auditor_id"]
+    base_cols = ["workflow", "job_date", "job_id", "rater_id", "auditor_id"] + ["raw_data_pretransform_json"]
     all_labels = ["relevance", "cannot_decide_reason"]
 
     df_long = tu.to_long(df, base_cols, all_labels)
    
-    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [parent_label] [rater_response, auditor_response]
+    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [parent_label] [rater_response, auditor_response] [raw_data_pretransform_json]
 
     df = df_long
 
     df["is_label_binary"] = False
     df["confusion_type"] = pd.NA
 
-    #[workflow, job_date, rater_id, auditor_id, job_id] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type]
+    #[workflow, job_date, rater_id, auditor_id, job_id] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [raw_data_pretransform_json]
 
     df["is_correct"] = np.where(
         df["parent_label"] == "relevance",
@@ -194,7 +191,7 @@ def adhoc_transform(df, stats):
 
     df["weight"] = np.where(df["parent_label"] == "cannot_decide_reason", 0, 1)
 
-    #[workflow, job_date, rater_id, auditor_id, job_id] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [weight]
+    #[workflow, job_date, rater_id, auditor_id, job_id] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [weight] [raw_data_pretransform_json]
 
     # Compile stats
     stats["rows_final"] = len(df)

@@ -17,6 +17,14 @@ UQV2_BASE_DIR = os.path.join(cfg.UQV2_DIR_PATH)
 OUTPUT_LEGACY = cfg.OUTPUT_LEGACY
 OUTPUT_UQV2 = cfg.OUTPUT_UQV2
 
+
+def write_parquet_atomic(df, output_path):
+    """Write to a temp file then rename onto output_path, so concurrent readers
+    (e.g. OLAP queries) never observe a partially-written/truncated Parquet file."""
+    tmp_path = output_path + ".tmp"
+    df.to_parquet(tmp_path, index=False)
+    os.replace(tmp_path, output_path)
+
 # --- Setup queues
 TRANSFORMATION_QUEUE_FILE = cfg.QUEUE_TRANSFORMATION_FILE_PATH
 transformation_queue = TransformationQueueManager(TRANSFORMATION_QUEUE_FILE)
@@ -209,7 +217,7 @@ def process_file(raw_file_path, project_metadata, data_week):
                 parquet_filenames.append(parquet_output_name)
                 mask = df_transformed["content_week"] == content_week
                 df_cw = df_transformed.loc[mask]
-                df_cw.to_parquet(os.path.join(parquet_output_folder, parquet_output_name), index=False)
+                write_parquet_atomic(df_cw, os.path.join(parquet_output_folder, parquet_output_name))
 
             # UQv2 output
             if OUTPUT_UQV2:
@@ -217,7 +225,7 @@ def process_file(raw_file_path, project_metadata, data_week):
                 uqv2_filenames.append(uqv2_output_name)
                 mask_uqv2 = uqv2_df["content_week"] == content_week
                 uqv2_df_cw = uqv2_df.loc[mask_uqv2]
-                uqv2_df_cw.to_parquet(os.path.join(uqv2_output_folder, uqv2_output_name), index=False)
+                write_parquet_atomic(uqv2_df_cw, os.path.join(uqv2_output_folder, uqv2_output_name))
         
         if OUTPUT_LEGACY:
             process_file_dict["output_filenames"]   = parquet_filenames

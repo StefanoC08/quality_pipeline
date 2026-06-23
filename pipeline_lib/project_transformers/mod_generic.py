@@ -67,7 +67,9 @@ def generic_transform(df, stats, mod_config):
                     "rater_id_column": "Annotator ID",
                     "auditor_id_column": "Auditor ID",
                     "job_id_column": "Annotation Job ID",
-                    "job_date_column": "Annotation Date And Time"
+                    "job_date_column": "Annotation Date And Time",
+                    "queue_id_column": "Queue ID"  # Optional: only if queue_id is present in the data
+                    "queue_name_column": "Queue Name"  # Optional: only if queue_name is present in the data
                 },
                 "hash_job_id": False,  # Optional: whether to hash job_id when it's a non-numeric string
                 "quality_methodology": "audit",
@@ -102,7 +104,9 @@ def generic_transform(df, stats, mod_config):
                "info_columns": {
                     "rater_id_column": "actor_id",
                     "job_id_column": "entity_id",
-                    "job_date_column": "job_date"
+                    "job_date_column": "job_date",
+                    "queue_id_column": "Queue ID"  # Optional: only if queue_id is present in the data
+                    "queue_name_column": "Queue Name"  # Optional: only if queue_name is present in the data
                 },
                 "hash_job_id": False,  # Optional: whether to hash job_id when it's a non-numeric string
                 "quality_methodology": "multi",
@@ -129,7 +133,9 @@ def generic_transform(df, stats, mod_config):
                "info_columns": {
                     "rater_id_column": "actor_id",
                     "job_id_column": "entity_id",
-                    "job_date_column": "job_date"
+                    "job_date_column": "job_date",
+                    "queue_id_column": "Queue ID"  # Optional: only if queue_id is present in the data
+                    "queue_name_column": "Queue Name"  # Optional: only if queue_name is present in the data
                 },
                 "hash_job_id": False,  # Optional: whether to hash job_id when it's a non-numeric string
                 "quality_methodology": "multi",
@@ -154,7 +160,9 @@ def generic_transform(df, stats, mod_config):
                     "rater_id_column": "Annotator ID",
                     "auditor_id_column": "Auditor ID",
                     "job_id_column": "Annotation Job ID",
-                    "job_date_column": "Annotation Date And Time"
+                    "job_date_column": "Annotation Date And Time",
+                    "queue_id_column": "Queue ID"  # Optional: only if queue_id is present in the data
+                    "queue_name_column": "Queue Name"  # Optional: only if queue_name is present in the data
                 },
                 "quality_methodology": "outcome",
                 "outcome_column": "Is Job Successful?",
@@ -218,8 +226,22 @@ def generic_transform(df, stats, mod_config):
     #    df[job_date_col] = df[job_date_col].apply(tu.convert_tricky_date)
     info_cols_map[job_date_col] = "job_date"
 
+    # può mancare la colonna queue_id e in tal caso uso valori di default
+    #se queue_id è presente nei metadata, lo uso: definisce il nome della colonna queue_id che esiste nel dataframe
+    # altrimenti si crea una colonna queue_name con valori NA
+    queue_id_col = info_columns.get('queue_id_column', None)
+    if not queue_id_col:
+        df["queue_id"] = pd.NA
+    
+    # può mancare la colonna queue_name e in tal caso uso valori di default
+    # see queue_name è presente nei metadata, lo uso: definisce il nome della colonna queue_name che esiste nel dataframe
+    # altrimenti si crea una colonna queue_name con valori NA
+    queue_name_col = info_columns.get('queue_name_column', None)
+    if not queue_name_col:
+        df["queue_name"] = pd.NA
+
     df.rename(columns=info_cols_map, inplace=True)
-    base_cols = list(info_cols_map.values())
+    base_cols = list(info_cols_map.values()) + ["raw_data_pretransform_json"]
 
 
 

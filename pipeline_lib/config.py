@@ -73,6 +73,9 @@ SNAPSHOT_FILE_PATH = os.path.join(PIPELINE_ROOT_PATH, OLAP_DIR, SNAPSHOT_FILE)
 QUEUE_TRANSFORMATION_FILE = "transformation_queue.csv"
 QUEUE_TRANSFORMATION_FILE_PATH = os.path.join(PIPELINE_ROOT_PATH, DATA_PROCESS_DIR, QUEUE_TRANSFORMATION_FILE)
 
+QUEUE_LOOKUP_CACHE_FILE = "queue_lookup_cache.csv"
+QUEUE_LOOKUP_CACHE_FILE_PATH = os.path.join(PIPELINE_ROOT_PATH, OLAP_DIR, QUEUE_LOOKUP_CACHE_FILE)
+
 
 # PowerBI Refresh Webhook
 PBI_REFRESH_WEBHOOK = os.getenv("PBI_REFRESH_WEBHOOK_URL")
@@ -121,26 +124,35 @@ BASE_CODE_MAP = {
 
 
 # Universal Quality V2 Schema
-UQ_V2_SCHEMA = [
-    "mercury_project_id",
-    "segment",
-    "pipeline_project_id",
-    "reporting_week",
-    "content_week",
-    "workflow",
-    "job_date",
-    "rater_id",
-    "auditor_id",
-    "job_id",
-    "job_overall_correct",
-    "job_correct",
-    "job_manual_score",
-    "label",
-    "rater_response",
-    "auditor_response",
-    "is_correct",
-    "is_label_binary",
-    "confusion_type",
-    "weight",
-    "rubric_credit"
-]
+# Column order and fixed dtype, enforced after reindexing so every UQv2 Parquet
+# file shares the same physical schema (otherwise columns that are absent for one
+# module - e.g. HALO has no rater_response/confusion_type - get inferred as
+# float64-all-NaN, which conflicts with the string/bool dtype other modules produce
+# for the same column and breaks multi-file reads in DuckDB).
+UQ_V2_DTYPES = {
+    "mercury_project_id": "string",
+    "segment": "string",
+    "pipeline_project_id": "string",
+    "reporting_week": "string",
+    "content_week": "string",
+    "queue_id": "string",
+    "queue_name": "string",
+    "workflow": "string",
+    "job_date": "string",
+    "rater_id": "string",
+    "auditor_id": "string",
+    "job_id": "string",
+    "job_overall_correct": "boolean",
+    "job_correct": "float64",
+    "job_manual_score": "float64",
+    "label": "string",
+    "rater_response": "string",
+    "auditor_response": "string",
+    "is_correct": "boolean",
+    "is_label_binary": "boolean",
+    "confusion_type": "string",
+    "weight": "float64",
+    "rubric_credit": "float64",
+    "raw_data_pretransform_json": "string",
+    "scoring_methodology": "string",
+}

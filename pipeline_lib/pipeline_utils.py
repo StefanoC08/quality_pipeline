@@ -9,9 +9,10 @@ import ast
 import hashlib
 from datetime import datetime, timedelta, timezone
 from pipeline_lib.config import DATASET_HEADER, DATA_LOG_DIR_PATH, START_DATE_DEFAULT
-from pipeline_lib.config import UQ_V2_SCHEMA
+from pipeline_lib.config import UQ_V2_DTYPES
 from pipeline_lib.config import SNAPSHOT_FILE_PATH
 from pipeline_lib.queues import SnapshotManager
+from pipeline_lib.queue_lookup import lookup_queue_names, lookup_queue_ids
 
 # --- Logger
 import logging
@@ -687,7 +688,7 @@ def check_dataset_type(file_path, dataset_type):
 
 
 
-def convert_to_uqv2(df: pd.DataFrame, schema=UQ_V2_SCHEMA) -> pd.DataFrame:
+def convert_to_uqv2(df: pd.DataFrame, schema=list(UQ_V2_DTYPES.keys())) -> pd.DataFrame:
     uqv2_df =df.copy()
 
     # Extract mercury_project_id and segment from project_id if in format "<projectid>n<segment>"
@@ -697,18 +698,47 @@ def convert_to_uqv2(df: pd.DataFrame, schema=UQ_V2_SCHEMA) -> pd.DataFrame:
     uqv2_df["mercury_project_id"] = parsed[0].fillna(s)
     uqv2_df["segment"] = parsed[1].fillna("0").astype(str)
 
-    # Detect main methodology (rubric VS label)
-    if "rubric" in uqv2_df.columns:
-        main_methodology = "rubric"
+    # Verifica se esiste colonna "queue_id" e "queue_name" e se non esistono, le aggiunge con valori NaN
+    if "queue_id" not in uqv2_df.columns:
+        uqv2_df["queue_id"] = pd.NA
     else:
-        main_methodology = "label"
+        uqv2_df["queue_id"] = uqv2_df["queue_id"].astype("string")
+        # rimuovo spazi, apici ed estraggo solo la parte numerica (es. " 1234 " -> "1234", "'5678'" -> "5678")
+        uqv2_df["queue_id"] = uqv2_df["queue_id"].str.strip().str.replace(r"[^0-9]", "", regex=True).replace("", pd.NA)
+
+    if  "queue_name" not in uqv2_df.columns:
+        uqv2_df["queue_name"] = pd.NA
+    
+    # Seleziona le righe che hanno queue_id valorizzato ma queue_name = NaN e popola queue_name
+    # facendo un lookup massivo sui soli queue_id distinti (no lookup per riga)
+    missing_queue_name = uqv2_df["queue_name"].isna() & uqv2_df["queue_id"].notna()
+    if missing_queue_name.any():
+        id_to_name = lookup_queue_names(uqv2_df.loc[missing_queue_name, "queue_id"].unique())
+        uqv2_df.loc[missing_queue_name, "queue_name"] = uqv2_df.loc[missing_queue_name, "queue_id"].astype(str).map(id_to_name)
+
+    # Seleziona le righe che hanno queue_name valorizzato ma queue_id = NaN e popola queue_id
+    # facendo un lookup massivo sui soli queue_name distinti (no lookup per riga)
+    missing_queue_id = uqv2_df["queue_id"].isna() & uqv2_df["queue_name"].notna()
+    if missing_queue_id.any():
+        name_to_id = lookup_queue_ids(uqv2_df.loc[missing_queue_id, "queue_name"].unique())
+        uqv2_df.loc[missing_queue_id, "queue_id"] = uqv2_df.loc[missing_queue_id, "queue_name"].astype(str).map(name_to_id)
+
+    # normalizza a stringa prima di salvare per evitare colonne a tipo misto e parquet incoerenti
+    uqv2_df["queue_id"] = uqv2_df["queue_id"].astype("string")
+
+
+    # Detect scoring methodology (rubric_penalties VS weighted_labels)
+    if "rubric" in uqv2_df.columns:
+        scoring_methodology = "rubric_penalty"
+    else:
+        scoring_methodology = "weighted_labels"
 
     remapping = {
         "project_id": "pipeline_project_id",
         # AUDIT and MULTI
         "parent_label": "label",
     }
-    if main_methodology == "rubric":
+    if scoring_methodology == "rubric_penalty":
         # HALO
         remapping["job_correct"] = "job_overall_correct"
         remapping["overall_score"] = "job_manual_score"
@@ -717,8 +747,25 @@ def convert_to_uqv2(df: pd.DataFrame, schema=UQ_V2_SCHEMA) -> pd.DataFrame:
         remapping["factor"] = "weight"
 
     uqv2_df.rename(columns=remapping, inplace=True)
+    uqv2_df["scoring_methodology"] = scoring_methodology
     uqv2_df = uqv2_df.reindex(columns=schema)
-    uqv2_df["methodology"] = main_methodology
+
+    # Dates/weeks are datetime64 at this point (broadcast from a single Timestamp)
+    # format to a clean ISO date string before the generic dtype cast below, otherwise
+    # astype("string") on a datetime64 column yields "YYYY-MM-DD 00:00:00".
+    for col in ("reporting_week", "content_week", "job_date"):
+        if col in uqv2_df.columns and pd.api.types.is_datetime64_any_dtype(uqv2_df[col]):
+            uqv2_df[col] = uqv2_df[col].dt.strftime("%Y-%m-%d")
+
+    # Enforce a fixed dtype per column so every UQv2 Parquet file shares the same
+    # physical schema, regardless of which columns the source module populated.
+    for col, dtype in UQ_V2_DTYPES.items():
+        if col in uqv2_df.columns:
+            try:
+                uqv2_df[col] = uqv2_df[col].astype(dtype)
+            except (TypeError, ValueError):
+                logger.error(f"Failed to cast UQv2 column '{col}' to dtype '{dtype}'")
+                raise
 
     return uqv2_df
 

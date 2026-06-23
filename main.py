@@ -6,6 +6,7 @@ from pipeline_lib.olap_sync import olap_sync
 from pipeline_lib.powerbi import powerbi_refresh
 from pipeline_lib.cqr import cqr
 from pipeline_lib.pipeline_utils import cleanup_snapshot_queue
+from pipeline_lib.queue_lookup import refresh_queue_lookup_cache
 
 # --- Setup loggers
 setup_logging()
@@ -35,6 +36,8 @@ def main():
         parser.error("--week can only be used together with --cqr")
 
     print("QUALITY PIPELINE - Iteration Started")
+
+    refresh_queue_lookup_cache()
 
     if args.auto:
         generate_rawdata_snapshot()

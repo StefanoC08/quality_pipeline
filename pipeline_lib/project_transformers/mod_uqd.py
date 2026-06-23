@@ -25,6 +25,8 @@ UQD_RATER_EXTRACTED_DECISION_DATA_COL_NAME = "extracted_label"
 UQD_AUDITOR_DECISION_DATA_COL_NAME = "quality_decision_data"
 UQD_AUDITOR_EXTRACTED_DECISION_DATA_COL_NAME = "quality_extracted_label"
 UQD_JOB_CORRECT_COL_NAME = "is_correct"
+UQD_QUEUE_ID_COL_NAME = "queue_id"
+UQD_QUEUE_NAME_COL_NAME = "queue_name"
 
 
 
@@ -382,7 +384,7 @@ def uqd_transform(df, stats, mod_config):
 
     
     # Keep only relevant columns
-    cols = ["job_date", "workflow", "job_id", "job_correct", "rater_id", "rater_labels"]
+    cols = ["job_date", "workflow", "job_id", "job_correct", "rater_id", "rater_labels"] + ["raw_data_pretransform_json"]
     if needs_auditor:
         cols += ["auditor_id", "auditor_labels"]
     df = df[cols]
@@ -443,7 +445,7 @@ def uqd_transform(df, stats, mod_config):
     
     
     # Rebuild df
-    base_cols = ["workflow", "job_date", "rater_id", "job_id", "job_correct"]  # base columns always present
+    base_cols = ["workflow", "job_date", "rater_id", "job_id", "job_correct"]  + ["raw_data_pretransform_json"]  # base columns always present
     if needs_auditor:
         base_cols.insert(2, "auditor_id")  # order: date, rater_id, auditor_id, job_id
 
@@ -457,32 +459,31 @@ def uqd_transform(df, stats, mod_config):
     result = pd.concat(to_concat, axis=1)
     result = result.drop(columns=["rater_labels", "auditor_labels"], errors="ignore")
 
-    # [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [r_label1, r_label2, a_label1, a_label2]
+    # [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [r_label1, r_label2, a_label1, a_label2] [raw_data_pretransform_json]
 
 
     df_long = tu.to_long(result, base_cols, all_labels)
 
-    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response]
-    #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response]
+    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [raw_data_pretransform_json]
+    #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response] [raw_data_pretransform_json]
 
     df = df_long
 
     # Add binary flags
     if needs_auditor:
         df = tu.add_binary_flags(df, binary_labels)
-        #[workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type]
+        #[workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [raw_data_pretransform_json]
 
         df = tu.add_responses_match(df, col_name="is_correct", case_sensitive=False, strip=True)
-        #[workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct]
+        #[workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [raw_data_pretransform_json]
 
-
-    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct]
-    #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response]
+    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [raw_data_pretransform_json]
+    #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response] [raw_data_pretransform_json]
 
     df["weight"] = df["parent_label"].map(label_weights).fillna(1).astype(float)
 
-    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [weight]
-    #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response] [weight]
+    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [weight] [raw_data_pretransform_json]
+    #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_correct] [parent_label] [rater_response] [weight] [raw_data_pretransform_json]
 
     # Compile stats
     stats["rows_final"] = len(df)

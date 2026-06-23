@@ -84,6 +84,9 @@ def process_dataframe(df, project_metadata):
     
 
     # Transform
+    # Create a column that holds a json of all columns values
+    df["raw_data_pretransform_json"] = df.apply(lambda row: row.to_json(), axis=1)
+
     df_transformed, etl_stats = transform_function(df, project_metadata)
 
 

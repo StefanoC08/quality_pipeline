@@ -14,7 +14,7 @@
 ## 0. Mental Model — Read This First
 
 The pipeline ingests one or more weekly raw files per project, validates them,
-transforms them into a canonical schema (`UQ_V2_SCHEMA`), and exports OLAP CSVs.
+transforms them into a canonical schema (`UQ_V2_DTYPES`), and exports OLAP CSVs.
 Every project gets exactly one `_project_config` JSON object. That object tells the
 pipeline:
 

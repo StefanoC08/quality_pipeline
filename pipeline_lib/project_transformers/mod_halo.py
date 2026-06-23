@@ -4,6 +4,8 @@
 
 import pandas as pd
 import numpy as np
+import re
+import unicodedata
 from pipeline_lib.project_transformers import transformer_utils as tu
 
 # --- Logger
@@ -21,6 +23,27 @@ HALO_VENDOR_TAG_COL_NAME = "Vendor Tag"
 HALO_WORKFLOW_COL_NAME = "Rubric Name"
 HALO_WORKFLOW_COL_NAME_FALLBACK = "Queue Name"
 HALO_MANUAL_SCORE_COL_NAME = "Vendor Manual QA Score"
+HALO_AUDITOR_COMMENT_COL_NAME = "Vendor Comment"
+HALO_SRT_QUEUE_ID_COL_NAME = "SRT Queue ID"
+
+
+def _sanitize(s: object) -> str:
+    if pd.isna(s):
+        return ""
+    s = str(s)
+    # Unicode NFC per evitare caratteri composti "strani"
+    s = unicodedata.normalize("NFC", s)
+    # rimuovi null bytes che corrompono CSV/JSON
+    s = s.replace("\x00", "")
+    # normalizza newline
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    # escape backslash prima di tutto, altrimenti raddoppia gli escape successivi
+    s = s.replace("\\", "\\\\")
+    # apici dritti -> apici tipografici (evita di rompere il JSON)
+    s = s.replace("'", "’").replace('"', "”")
+    # rimuovi i restanti caratteri di controllo non stampabili (eccetto \n e \t)
+    s = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]", "", s)
+    return s
 
 HALO_INFO_ALL_DEFAULT_COLUMN_NAMES = [
     'Annotator ID',
@@ -79,6 +102,16 @@ INFO_COLUMN_RULES = {
         "fallbacks": [HALO_MANUAL_SCORE_COL_NAME],
         "required": False,   # can be completely missing
     },
+    "auditor_comment": {
+        "config_key": "auditor_comment_column",
+        "fallbacks": [HALO_AUDITOR_COMMENT_COL_NAME],
+        "required": False,   # can be completely missing
+    },
+    "queue_id": {
+        "config_key": "srt_queue_id_column",
+        "fallbacks": [HALO_SRT_QUEUE_ID_COL_NAME],
+        "required": True, 
+    },
 }
 
 
@@ -97,6 +130,7 @@ def halo_transform(df, stats, mod_config):
                 "workflow_column": "Queue Name",
                 "vendor_tag_column": "Vendor Tag"
                 "manual_score_column": "Vendor Manual QA Score",
+                "queue_id_column": "SRT Queue ID",
 
             },
 
@@ -114,6 +148,7 @@ def halo_transform(df, stats, mod_config):
     # INFO COLUMNS
     info = mod_config.get("info_columns", {})
     info_columns_map = {}
+
 
     for std_name, rule in INFO_COLUMN_RULES.items():
         col_name = info.get(rule["config_key"])
@@ -142,15 +177,21 @@ def halo_transform(df, stats, mod_config):
         if found:
             info_columns_map[found] = std_name
 
-    df.rename(columns=info_columns_map, inplace=True)
+    df.rename(columns=info_columns_map, inplace=True, errors="ignore")
 
+
+    # Se esiste la colonna auditor_comment_column, la rimuoviamo dalle colonne info e la usiamo come rubric
+    auditor_comment_present = False
+    if "auditor_comment" in df.columns:
+        info_columns_map = {k: v for k, v in info_columns_map.items() if v != "auditor_comment"}
+        auditor_comment_present = True
 
 
     # RUBRIC COLUMNS
     rubric_list = mod_config.get("rubric", [])
 
     # Potential rubric columns
-    halo_info_all_column_names = set(HALO_INFO_ALL_DEFAULT_COLUMN_NAMES+list(info_columns_map.values()))
+    halo_info_all_column_names = set(HALO_INFO_ALL_DEFAULT_COLUMN_NAMES+list(info_columns_map.values())+["raw_data_pretransform_json"])
     rubric_cols_candidates = [col for col in df.columns if col not in halo_info_all_column_names]
 
     # Euristic to determine rubric entries and penalties
@@ -172,8 +213,19 @@ def halo_transform(df, stats, mod_config):
         "rubric_name": "default_rubric",
         "rubric_penalty": -1.0,
     })
-
     df["default_rubric"] = 1  # Default rubric column with value 1
+
+    # Add Freetext column if auditor_comment was present
+    if auditor_comment_present:
+        stats["freetext_auditor_comment"] = "present"
+        full_rubric.append({
+            "rubric_extended": "freetext_auditor_comment",
+            "rubric_name": "freetext_auditor_comment",
+            "rubric_penalty": 0,
+        })
+        df["freetext_auditor_comment"] = df["auditor_comment"].apply(_sanitize)
+    else:
+        stats["freetext_auditor_comment"] = "not present"
 
     # Making sure all rubric_extended exist; if missing, creates an empty column
     for item in full_rubric:
@@ -193,8 +245,12 @@ def halo_transform(df, stats, mod_config):
 
 
     # Remove other columns
-    keep_cols_list = list(info_columns_map.values()) + list(valid_rubric_map.values())
+    keep_cols_list = list(info_columns_map.values()) + list(valid_rubric_map.values()) + ["raw_data_pretransform_json"]
     df = df[keep_cols_list].copy()
+
+
+    # Remove quotes from queue_ids
+    df["queue_id"] = df["queue_id"].astype("string").str.strip("'")
 
 
     # Fix date format and remove rows with incorrect dates
@@ -248,7 +304,7 @@ def halo_transform(df, stats, mod_config):
 
 
     # Keep only relevant columns
-    col_list_keep = ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_correct', 'job_manual_score'] + list(valid_rubric_map.values())
+    col_list_keep = ['workflow', 'queue_id', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_correct', 'job_manual_score'] + list(valid_rubric_map.values()) + ["raw_data_pretransform_json"]
     df = df[col_list_keep]
 
     # OUTPUT: ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_correct', 'job_manual_score'] [r_rubric1, r_rubric2, ... r_default_rubric]
@@ -256,7 +312,7 @@ def halo_transform(df, stats, mod_config):
     # Unpivot rubric
     df_long = (
         df.melt(
-            id_vars=["workflow", "job_date", "rater_id", "auditor_id", "job_id", "job_correct", "job_manual_score"],
+            id_vars=["workflow", "queue_id","job_date", "rater_id", "auditor_id", "job_id", "job_correct", "job_manual_score"] + ["raw_data_pretransform_json"],
             value_vars=list(valid_rubric_map.values()),
             var_name="rubric",
             value_name="factor"
@@ -283,7 +339,7 @@ def halo_transform(df, stats, mod_config):
     df = df_long.copy()
 
     # OUTPUT
-    # ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_correct', 'job_manual_score'] [rubric, factor, rubric_penalty, rubric_score]
+    # ['workflow', 'queue_id', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_correct', 'job_manual_score'] [rubric, factor, rubric_penalty, rubric_score] [raw_data_pretransform_json]
 
     return df
 

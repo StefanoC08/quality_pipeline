@@ -241,7 +241,7 @@ PBI_REFRESH_WEBHOOK_URL=https://...
 | `OUTPUT_LEGACY` | `1` = write legacy Parquet; `0` = skip |
 | `OUTPUT_UQV2` | `1` = write UQv2 Parquet; `0` = skip |
 | `DATASET_HEADER` | Maps dataset type names to their required column sets |
-| `UQ_V2_SCHEMA` | Column order for Universal Quality V2 Parquet output |
+| `UQ_V2_DTYPES` | Column order and fixed dtype for Universal Quality V2 Parquet output |
 | `PBI_REFRESH_WEBHOOK` | Power BI dataset refresh webhook URL (loaded from env) |
 
 ---
@@ -348,6 +348,7 @@ All transformed data is mapped to the following canonical schema before being wr
 | `confusion_type` | `TP`, `FP`, `TN`, `FN`, or empty |
 | `weight` | Label weight (default 1.0) |
 | `rubric_credit` | Rubric score contribution (HALO only) |
+| `scoring_methodology` | `weighted_labels` or `rubric_penalty`, set after schema reindexing |
 
 ---
 
