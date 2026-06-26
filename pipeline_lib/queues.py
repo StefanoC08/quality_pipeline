@@ -190,17 +190,29 @@ class TransformationQueueManager:
         self.lock = FileLock(filepath)
         self.columns = [
             'item_id',
-            'timestamp',    
-            'snapshot_id', 
-            'project_id', 
-            'project_name', 
+            'timestamp',
+            'snapshot_id',
+            'project_id',
+            'project_name',
             'data_week',
             'filename',
             'transform_status',
+            'transform_info',
             'output_filenames',
             'content_weeks',
             'olap_sync'
         ]
+
+    def _clean_columns(self, df):
+        """Reindex to the canonical column set/order before writing the queue
+        back to disk. Drops any stray column (e.g. pandas-assigned "Unnamed: N"
+        for a blank trailing header — these get baked into the file as literal
+        text the moment any read-then-write cycle runs) and adds any canonical
+        column missing from an older file as an empty string."""
+        for col in self.columns:
+            if col not in df.columns:
+                df[col] = ""
+        return df[self.columns]
 
     def _get_last_id(self):
         if not os.path.exists(self.filepath):
@@ -272,12 +284,12 @@ class TransformationQueueManager:
                 olap_sync_series = df["olap_sync"].fillna("").str.strip().str.lower()
                 condition = (transformed_series == "transformed") & (olap_sync_series == "")
                 return condition.sum()
-            
+
             else:
                 raise ValueError(f"Unsupported status: {status}")
         finally:
             self.lock.release()
-    
+
     def pop(self, mode="enqueued"):
         self.lock.acquire()
         try:
@@ -309,9 +321,11 @@ class TransformationQueueManager:
             if mode == "transform":
                 df.loc[df["item_id"] == record_id, "transform_status"] = "processing"
 
+            result_row = df[df["item_id"] == record_id].iloc[0].to_dict()
+            df = self._clean_columns(df)
             df.to_csv(self.filepath, index=False)
 
-            return df[df["item_id"] == record_id].iloc[0].to_dict()
+            return result_row
 
         finally:
             self.lock.release()
@@ -336,11 +350,12 @@ class TransformationQueueManager:
                         raise ValueError(f"Column '{key}' not found in the table.")
                     df.loc[df["item_id"] == record_id, key] = str(value)
 
+            df = self._clean_columns(df)
             df.to_csv(self.filepath, index=False)
         finally:
             self.lock.release()
 
-    
+
     def mark_olap_synced(self, record_id):
         self.lock.acquire()
         try:
@@ -352,8 +367,28 @@ class TransformationQueueManager:
                 return False
 
             df.loc[df["item_id"] == record_id, "olap_sync"] = 'true'
+            df = self._clean_columns(df)
             df.to_csv(self.filepath, index=False)
             return True
         finally:
             self.lock.release()
-    
+
+    def reset_olap_sync(self, item_ids=None):
+        """Clear "olap_sync" back to NULL so olap_sync_ready picks the affected
+        rows up again and regenerates their report CSVs from scratch. Goes
+        through the same lock as every other write so it's safe to call while
+        the pipeline is running. item_ids=None resets every row."""
+        self.lock.acquire()
+        try:
+            if not os.path.exists(self.filepath):
+                return 0
+
+            df = pd.read_csv(self.filepath, dtype=str)
+            mask = df["item_id"].isin(item_ids) if item_ids is not None else pd.Series(True, index=df.index)
+            df.loc[mask, "olap_sync"] = ""
+            df = self._clean_columns(df)
+            df.to_csv(self.filepath, index=False)
+            return int(mask.sum())
+        finally:
+            self.lock.release()
+

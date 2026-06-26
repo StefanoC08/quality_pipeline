@@ -28,6 +28,7 @@ pydeck==0.9.1
 python-dateutil==2.9.0.post0
 python-dotenv==1.1.1
 pytz==2025.2
+pywin32==312
 referencing==0.36.2
 requests==2.32.3
 rpds-py==0.27.0

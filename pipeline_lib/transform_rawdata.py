@@ -9,6 +9,7 @@ import pipeline_lib.pipeline_utils as pu
 import pipeline_lib.config as cfg
 from pipeline_lib.project_transformers.dispatcher import process_dataframe
 from pipeline_lib.queues import TransformationQueueManager
+from pipeline_lib.queue_lookup import refresh_queue_lookup_cache
 
 RAWDATA_BASE_DIR = cfg.RAWDATA_ROOT_PATH
 PARQUET_BASE_DIR = os.path.join(cfg.DATA_TRANSFORMED_DIR_PATH)
@@ -188,7 +189,13 @@ def process_file(raw_file_path, project_metadata, data_week):
 
         # Transform dataframe to Universal Quality V2 schema
         if df_transformed is not None and not df_transformed.empty:
-            uqv2_df = pu.convert_to_uqv2(df_transformed.copy())
+            uqv2_df = pu.convert_to_uqv2(
+                df_transformed.copy(),
+                project_base=project_base,
+                project_methodology=project_metadata.get("project_methodology", None),
+                project_metric=project_metadata.get("project_metric", None),
+                project_target=project_metadata.get("project_target", None),
+            )
         
 
         # Generate output paths
@@ -239,7 +246,7 @@ def process_file(raw_file_path, project_metadata, data_week):
         logger.error(f"Error transforming {raw_file_path}: {e} - Traceback: {traceback.format_exc()}")
         print(f"Error transforming {raw_file_path}: {e} - Traceback: {traceback.format_exc()}")
         #print(traceback.format_exc())
-        return False, {"transform_error": f"{e}"}, None
+        return False, {"transform_error": f"{e}"}
     
 
 # Process enqueued item to trasform
@@ -299,6 +306,10 @@ def transform_enqueued_items():
     total_enqueued = transformation_queue.count(status="enqueued")
     print(f"[INFO] Transforming enqueued files ({total_enqueued} files)")
     logger.info(f"Transforming enqueued files ({total_enqueued} files)")
+
+    if total_enqueued > 0:
+        refresh_queue_lookup_cache()
+        print("Queue lookup cache refreshed.")
 
     for i in range(total_enqueued):
         enqueued_item = transformation_queue.pop()

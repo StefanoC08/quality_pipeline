@@ -79,42 +79,46 @@ def _patch_query(report_token: str, query_token: str, sql: str) -> None:
 
 def _trigger_run() -> str:
     url = f"{_HOST}/api/{_WORKSPACE}/reports/{_REPORT_TOKEN}/runs"
-    resp = requests.post(url, auth=(_USERNAME, _PASSWORD), json={"parameters": {}})
+    resp = requests.post(url, auth=(_USERNAME, _PASSWORD), json={"parameters": {}}, timeout=30)
     resp.raise_for_status()
     run_token = resp.json()["token"]
     logger.info("Mode run started: %s", run_token)
     return run_token
 
 
-def _poll_until_complete(run_token: str) -> None:
-    """Block until the report run reaches a terminal state.
-
-    The report may contain other, unrelated queries; their failure can mark
-    the overall report run as 'failed' even though our query succeeded, so
-    the caller must check the individual query_run state separately.
-    """
-    url = f"{_HOST}/api/{_WORKSPACE}/reports/{_REPORT_TOKEN}/runs/{run_token}"
-    deadline = time.time() + _POLL_TIMEOUT
-    while time.time() < deadline:
-        resp = requests.get(url, auth=(_USERNAME, _PASSWORD))
-        resp.raise_for_status()
-        state = resp.json().get("state", "")
-        logger.debug("Mode run state: %s", state)
-        if state in ("succeeded", "failed", "cancelled"):
-            return
-        time.sleep(_POLL_INTERVAL)
-    raise TimeoutError(f"Mode run did not complete within {_POLL_TIMEOUT}s")
-
-
 def _fetch_query_runs(run_token: str) -> list[dict]:
     url = f"{_HOST}/api/{_WORKSPACE}/reports/{_REPORT_TOKEN}/runs/{run_token}/query_runs"
-    resp = requests.get(url, auth=(_USERNAME, _PASSWORD))
+    resp = requests.get(url, auth=(_USERNAME, _PASSWORD), timeout=30)
     resp.raise_for_status()
     return resp.json()["_embedded"]["query_runs"]
 
 
+def _poll_until_query_complete(run_token: str, query_token: str, log_prefix: str = "[mode]", t0: float | None = None) -> dict:
+    """Poll the individual query_run state, not the overall report run state.
+
+    Triggering a run executes every query in the report, and the report-level
+    run state only turns 'succeeded' once all of them finish — including
+    queries unrelated to this lookup. Each query_run carries its own state, so
+    polling that lets us return as soon as *our* query is done."""
+    t0 = t0 if t0 is not None else time.time()
+    deadline = time.time() + _POLL_TIMEOUT
+    while time.time() < deadline:
+        query_runs = _fetch_query_runs(run_token)
+        matched = next((qr for qr in query_runs if qr.get("query_token") == query_token), None)
+        state = matched.get("state", "<not found>") if matched is not None else "<no query_run yet>"
+        print(f"{log_prefix} {time.time() - t0:5.1f}s poll: query_run state = {state}")
+        logger.debug("Mode query_run state: %s", state)
+        if matched is not None:
+            if state == "succeeded":
+                return matched
+            if state in ("failed", "cancelled"):
+                raise RuntimeError(f"Queue lookup query run ended with state '{state}': {matched.get('error_message')}")
+        time.sleep(_POLL_INTERVAL)
+    raise TimeoutError(f"Query run did not complete within {_POLL_TIMEOUT}s")
+
+
 def _download_csv(csv_path: str) -> pd.DataFrame:
-    resp = requests.get(f"{_HOST}{csv_path}/content.csv", auth=(_USERNAME, _PASSWORD))
+    resp = requests.get(f"{_HOST}{csv_path}/content.csv", auth=(_USERNAME, _PASSWORD), timeout=30)
     resp.raise_for_status()
     df = pd.read_csv(io.BytesIO(resp.content), dtype=str)
     df.columns = df.columns.str.strip().str.lower()
@@ -125,33 +129,36 @@ def _run_queue_lookup_query() -> pd.DataFrame | None:
     """Patch the queue_lookup.sql query into Mode, run it, and return the result."""
     if not _REPORT_TOKEN:
         logger.error("MODE_REPORT_TOKEN is not set in environment")
+        print("[queue_lookup] MODE_REPORT_TOKEN is not set in environment")
         return None
 
+    t0 = time.time()
+    def _elapsed():
+        return f"{time.time() - t0:5.1f}s"
+
     try:
+        print(f"[queue_lookup] {_elapsed()} listing query tokens for report {_REPORT_TOKEN}...")
         tokens = _list_query_tokens(_REPORT_TOKEN)
         if not tokens:
             raise ValueError(f"No queries found in Mode report {_REPORT_TOKEN}")
         query_token = tokens[0]
+        print(f"[queue_lookup] {_elapsed()} got {len(tokens)} query token(s), using {query_token}")
 
         _patch_query(_REPORT_TOKEN, query_token, _QUEUE_LOOKUP_SQL)
-        run_token = _trigger_run()
-        _poll_until_complete(run_token)
+        print(f"[queue_lookup] {_elapsed()} patched query, triggering run...")
 
-        query_runs = _fetch_query_runs(run_token)
-        matched = next(
-            (qr for qr in query_runs if qr.get("query_token") == query_token),
-            None,
-        )
-        if matched is None:
-            raise ValueError("No query run found for our query token in report run")
-        if matched.get("state") != "succeeded":
-            raise RuntimeError(
-                f"Queue lookup query run ended with state '{matched.get('state')}': "
-                f"{matched.get('error_message')}"
-            )
-        return _download_csv(matched["_links"]["result"]["href"])
+        run_token = _trigger_run()
+        print(f"[queue_lookup] {_elapsed()} run triggered (run_token={run_token}), polling query_run state...")
+
+        matched = _poll_until_query_complete(run_token, query_token, log_prefix="[queue_lookup]", t0=t0)
+        print(f"[queue_lookup] {_elapsed()} query succeeded, downloading CSV...")
+
+        df = _download_csv(matched["_links"]["result"]["href"])
+        print(f"[queue_lookup] {_elapsed()} downloaded {len(df)} rows")
+        return df
     except Exception as exc:
-        logger.error("Mode run failed for queue lookup: %s", exc)
+        print(f"[queue_lookup] {_elapsed()} FAILED: {exc!r}")
+        logger.exception("Mode run failed for queue lookup")
         return None
 
 

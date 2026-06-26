@@ -1,5 +1,11 @@
 -- Dedupe
-WITH alldata AS (
+WITH renamed AS (
+    SELECT *,
+        pipeline_project_id AS project_id,
+        label AS parent_label
+    FROM {input_path}
+),
+alldata AS (
     SELECT
         *,
         reporting_week AS week_ending
@@ -8,12 +14,18 @@ WITH alldata AS (
                ROW_NUMBER() OVER (
                    PARTITION BY project_id, job_id, rater_id, parent_label
                ) AS row_num
-        FROM {input_path}
+        FROM renamed
         WHERE parent_label IS NOT NULL
           AND parent_label <> ''
           AND parent_label <> 'pipeline_error'
     ) t
     WHERE row_num = 1
+)
+,
+project_target AS (
+    SELECT week_ending, project_id, workflow, AVG(pipeline_project_target)::FLOAT AS target_goal
+    FROM alldata
+    GROUP BY week_ending, project_id, workflow
 )
 ,
 label_occurrences AS (
@@ -161,8 +173,8 @@ rater_correct_jobs AS (
 ,
 rater_score AS (
     SELECT
-        *,
-        {target}::FLOAT AS target_goal,
+        rater_correct_jobs.*,
+        project_target.target_goal,
         CASE WHEN tot_labels = 0 THEN NULL ELSE correct_labels / tot_labels::FLOAT END AS rater_score,
         CASE WHEN tot_labels = 0 THEN NULL ELSE exact_labels / tot_labels::FLOAT END AS rater_exact_score,
         CASE WHEN tot_labels = 0 THEN NULL ELSE relative_labels / tot_labels::FLOAT END AS rater_relative_score,
@@ -170,12 +182,13 @@ rater_score AS (
         CASE WHEN tp_count+fp_count = 0 THEN NULL ELSE tp_count/(tp_count + fp_count)::FLOAT END AS rater_precision,
         CASE WHEN tp_count+fn_count = 0 THEN NULL ELSE tp_count/(tp_count + fn_count)::FLOAT END AS rater_recall
     FROM rater_correct_jobs
+    LEFT JOIN project_target USING (week_ending, project_id, workflow)
 )
 ,
 raters_above_target AS (
     SELECT *,
-        CASE WHEN rater_score >= {target}::FLOAT THEN 1 ELSE 0 END AS rater_is_above_target,
-        CASE WHEN rater_f1score >= {target}::FLOAT THEN 1 ELSE 0 END AS rater_is_above_target_f1
+        CASE WHEN target_goal IS NULL THEN NULL WHEN rater_score >= target_goal THEN 1 ELSE 0 END AS rater_is_above_target,
+        CASE WHEN target_goal IS NULL THEN NULL WHEN rater_f1score >= target_goal THEN 1 ELSE 0 END AS rater_is_above_target_f1
     FROM rater_score
 )
 ,

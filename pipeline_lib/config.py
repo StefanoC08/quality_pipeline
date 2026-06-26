@@ -103,7 +103,9 @@ DATASET_HEADER = {
 
     "ADAP":         ["_unit_id", "_created_at", "_worker_id", "_tainted", "_channel"],
 
-    "QF":      ["unitId", "source.job_id", "source.rater_id"],
+    "QF":           ["jobAlias", "jobStatus", "unitId", "source.job_id"],
+
+    "FALCON_NOTES": ["job_id", "actor_id", "decision_data", "queue_name", "For Accuracy_apply all"],
 }
 
 
@@ -142,17 +144,20 @@ UQ_V2_DTYPES = {
     "rater_id": "string",
     "auditor_id": "string",
     "job_id": "string",
-    "job_overall_correct": "boolean",
     "job_override_score": "float64",
     "job_manual_score": "float64",
     "label": "string",
     "rater_response": "string",
     "auditor_response": "string",
-    "is_correct": "boolean",
+    "is_label_correct": "boolean",
     "is_label_binary": "boolean",
     "confusion_type": "string",
     "weight": "float64",
     "rubric_credit": "float64",
     "raw_data_pretransform_json": "string",
     "scoring_methodology": "string",
+    "pipeline_base": "string",
+    "pipeline_methodology": "string",
+    "pipeline_metric": "string",
+    "pipeline_project_target": "float64",
 }

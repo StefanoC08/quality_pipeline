@@ -337,8 +337,7 @@ All transformed data is mapped to the following canonical schema before being wr
 | `rater_id` | Contributor ID |
 | `auditor_id` | Auditor/QA reviewer ID |
 | `job_id` | Task/job identifier |
-| `job_overall_correct` | Binary job-level correctness (HALO: from `vendor_tag`) |
-| `job_correct` | Job correctness for this label/rubric entry |
+| `job_override_score` | Job-level score that overrides the label-derived score when present (HALO/GALA: 1.0/0.0 from job outcome; AUDIT/MULTI/ORDM: rare manual override) |
 | `job_manual_score` | Manual QA score normalised to 0–1 |
 | `label` | Label name or rubric entry name |
 | `rater_response` | Rater's answer for this label |

@@ -7,12 +7,11 @@ import pandas as pd
 import sqlparse
 import traceback
 
-DATA_PARQUET_BASE_PATH = cfg.DATA_PARQUET_DIR_PATH
+DATA_PARQUET_BASE_PATH = cfg.UQV2_DIR_PATH
 
 # --- Logger
 import logging
 logger = logging.getLogger(__name__)
-
 
 
 class SafeDict(dict):
@@ -22,15 +21,16 @@ class SafeDict(dict):
 def olap_query_run(query_name, base, project_id, reporting_week, target):
     base_dir = Path(__file__).parent
 
-    if isinstance(base, str) and len(base)>0:
-        base_code = base[0].upper()
-    else:
+    if not (isinstance(base, str) and len(base) > 0):
         print(f"Olap generate: Invalid base code")
         return None
     
     query_map = {
             'smr-workflow':             f'smr_workflow_{base}.sql',
             'smr-rater-label':          f'smr_rater_label_{base}.sql',
+            'uqv2-quality-rater-job':   f'uqv2_quality_rater_job_{base}.sql',
+            'uqv2-quality-rater':       f'uqv2_quality_rater_{base}.sql',
+            'uqv2-quality':             'uqv2_quality.sql',
             'smr-job-label':            f'smr_job_label_{base}.sql',
             'smr-rubric-analysis':      f'smr_rubric_analysis_{base}.sql',
             'smr-error-contribution':   f'smr_error_contribution_{base}.sql',
@@ -50,17 +50,10 @@ def olap_query_run(query_name, base, project_id, reporting_week, target):
     #week_str = reporting_week.strftime("%Y%m%d") if hasattr(reporting_week, "strftime") else str(reporting_week).replace("-", "")
     reporting_week_str = pd.to_datetime(reporting_week, errors="coerce").strftime("%Y-%m-%d")
     #print(f"\nParsed Report Week to ISO: {reporting_week_str}")
-    #parquet_pattern = f"{project_id}/*/{project_id}_{reporting_week_str}_*_{base_code}_*.parquet"
-    parquet_pattern = f"{project_id}/{reporting_week_str}/{project_id}_{reporting_week_str}_*_{base_code}_*.parquet"
+    parquet_pattern = f"{project_id}/{reporting_week_str}/{project_id}_{reporting_week_str}_*_UQv2.parquet"
     input_path = os.path.join(DATA_PARQUET_BASE_PATH, parquet_pattern)
 
     #print(f"Parquet Input Path: {input_path}")
-    
-    try:
-        parquet_cols = duckdb.query(f"SELECT * FROM '{input_path}' LIMIT 0").columns
-        job_correct_expr = "job_correct" if "job_correct" in parquet_cols else "NULL::FLOAT"
-    except Exception:
-        job_correct_expr = "NULL::FLOAT"
 
     params = {
         "input_path": f"'{input_path}'",
@@ -68,7 +61,6 @@ def olap_query_run(query_name, base, project_id, reporting_week, target):
         "reporting_week": f"'{reporting_week_str}'",
         "target": target or '',
         "base": f"'{base}'",
-        "job_correct_expr": job_correct_expr
     }
 
     # Rendered SQL

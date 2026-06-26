@@ -13,8 +13,8 @@ logger = logging.getLogger(__name__)
 
 
 
-TRUE_TOKENS  = {"1", "true", "yes", "y", "t", "agree", "correct"}
-FALSE_TOKENS = {"0", "false", "no", "n", "f", "disagree", "incorrect"}
+TRUE_TOKENS  = {"1", "true", "yes", "y", "t", "agree", "correct", "with"}
+FALSE_TOKENS = {"0", "false", "no", "n", "f", "disagree", "incorrect", "against"}
 
 def as_boolish_series(s: pd.Series, na_as=np.nan) -> pd.Series:
     """
@@ -176,9 +176,23 @@ def generic_transform(df, stats, mod_config):
     quality_methodology = mod_config.get("quality_methodology", None)
     stats["quality_methodology"] = quality_methodology
     needs_auditor = quality_methodology in ["audit", "outcome"]
-    
+
     excluded_labels = mod_config.get("excluded_labels", [])
     stats["excluded_labels"] = excluded_labels
+
+    # Optional row pre-filter: drop rows whose column value is in an exclusion list,
+    # e.g. excluding "not audited" / "cannot be determined" verdicts that carry no
+    # signal, before any methodology-specific logic runs.
+    exclude_if = mod_config.get("exclude_if", [])
+    rows_before_exclude_if = len(df)
+    for rule in exclude_if:
+        excl_col = rule.get("column")
+        excl_values = rule.get("values", [])
+        if excl_col in df.columns:
+            excl_values_lower = {str(v).strip().lower() for v in excl_values}
+            mask = ~df[excl_col].astype(str).str.strip().str.lower().isin(excl_values_lower)
+            df = df[mask].copy()
+    stats["discarded_exclude_if"] = rows_before_exclude_if - len(df)
 
     
 
@@ -192,8 +206,19 @@ def generic_transform(df, stats, mod_config):
     
 
     # MAP INFO COLUMNS
+
+    # If rater_id and auditor_id are configured to come from the same source
+    # column (e.g. a client-side audit with no distinct human auditor), the
+    # rename dict below can only map that column name once. Duplicate it so
+    # both renames apply independently.
+    rater_id_src = info_columns.get('rater_id_column', None)
+    auditor_id_src = info_columns.get('auditor_id_column', None)
+    if needs_auditor and rater_id_src and auditor_id_src and rater_id_src == auditor_id_src and rater_id_src in df.columns:
+        auditor_id_src = f"__auditor_id_src_{auditor_id_src}"
+        df[auditor_id_src] = df[info_columns.get('rater_id_column')]
+
     info_cols_map = {
-        info_columns.get('rater_id_column',None)  : "rater_id",
+        rater_id_src  : "rater_id",
         info_columns.get('job_id_column', None)   : "job_id"
     }
 
@@ -211,8 +236,7 @@ def generic_transform(df, stats, mod_config):
             stats["transform_error"] = "auditor_id_column_missing"
             return pd.DataFrame()
         else:
-            auditor_col = info_columns.get('auditor_id_column')
-            info_cols_map[auditor_col] = "auditor_id"
+            info_cols_map[auditor_id_src] = "auditor_id"
     
     # può mancare la colonna job_date e in tal caso uso la reporting_week dai metadata
     job_date_col = info_columns.get('job_date_column', None)
@@ -229,19 +253,37 @@ def generic_transform(df, stats, mod_config):
     # può mancare la colonna queue_id e in tal caso uso valori di default
     #se queue_id è presente nei metadata, lo uso: definisce il nome della colonna queue_id che esiste nel dataframe
     # altrimenti si crea una colonna queue_name con valori NA
+    # (skip the NA default if "queue_id" is already a rename source for something
+    # else, e.g. workflow_column pointing at a column literally named "queue_id" —
+    # otherwise we'd clobber that source column before the rename below runs)
     queue_id_col = info_columns.get('queue_id_column', None)
     if not queue_id_col:
-        df["queue_id"] = pd.NA
-    
+        if "queue_id" not in info_cols_map:
+            df["queue_id"] = pd.NA
+    else:
+        info_cols_map[queue_id_col] = "queue_id"
+
     # può mancare la colonna queue_name e in tal caso uso valori di default
     # see queue_name è presente nei metadata, lo uso: definisce il nome della colonna queue_name che esiste nel dataframe
     # altrimenti si crea una colonna queue_name con valori NA
+    # (same guard as queue_id above — e.g. workflow_column == "queue_name")
     queue_name_col = info_columns.get('queue_name_column', None)
     if not queue_name_col:
-        df["queue_name"] = pd.NA
+        if "queue_name" not in info_cols_map:
+            df["queue_name"] = pd.NA
+    else:
+        info_cols_map[queue_name_col] = "queue_name"
 
     df.rename(columns=info_cols_map, inplace=True)
     base_cols = list(info_cols_map.values()) + ["raw_data_pretransform_json"]
+    # queue_id/queue_name should always end up present on df (either renamed from
+    # a source column above, or defaulted to NA), but aren't necessarily keys in
+    # info_cols_map, so make sure they survive the base_cols selections below.
+    for _col in ("queue_id", "queue_name"):
+        if _col not in df.columns:
+            df[_col] = pd.NA
+        if _col not in base_cols:
+            base_cols.append(_col)
 
 
 
@@ -292,15 +334,18 @@ def generic_transform(df, stats, mod_config):
             df = df[mask].copy()
         
         if positive_outcome_case_sensitive:
-            df["job_overall_correct"] = df[outcome_col].astype(str).str.strip() == str(positive_outcome)
+            df["job_overall_correct"] = (df[outcome_col].astype(str).str.strip() == str(positive_outcome)).astype(float)
         else:
-            df["job_overall_correct"] = df[outcome_col].astype(str).str.strip().str.lower() == str(positive_outcome).lower()
+            df["job_overall_correct"] = (df[outcome_col].astype(str).str.strip().str.lower() == str(positive_outcome).lower()).astype(float)
 
         df = df[base_cols + ["job_overall_correct"]]
 
 
         # Add additional Halo columns
         df["job_manual_score"] = pd.NA
+
+        if mod_config.get("use_manual_score_as_override", False):
+            df["job_overall_correct"] = df["job_manual_score"]
         df["rubric"] = "default_rubric"
         df["factor"] = 1.0
         df["rubric_penalty"] = -1.0
@@ -358,6 +403,20 @@ def generic_transform(df, stats, mod_config):
 
 
     # HANDLE PIVOTED (MULTI OR AUDIT)
+
+    # Optional job-level override: lets a project supply an explicit per-job
+    # correctness verdict (e.g. a client-applied audit column) that takes
+    # precedence over the per-label aggregation downstream — smr_job_label_audit.sql
+    # already falls back to the per-label score when job_override_score is absent.
+    job_override_column = mod_config.get("job_override_column", None)
+    if job_override_column and job_override_column in df.columns:
+        positive_value = mod_config.get("job_override_positive_value", True)
+        case_sensitive = mod_config.get("job_override_case_sensitive", False)
+        if case_sensitive:
+            df["job_overall_correct"] = df[job_override_column].astype(str).str.strip() == str(positive_value)
+        else:
+            df["job_overall_correct"] = df[job_override_column].astype(str).str.strip().str.lower() == str(positive_value).lower()
+        base_cols = base_cols + ["job_overall_correct"]
 
     # Map label columns
     label_dicts = mod_config.get("labels", [])

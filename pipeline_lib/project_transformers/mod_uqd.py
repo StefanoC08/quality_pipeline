@@ -237,6 +237,9 @@ def uqd_transform(df, stats, mod_config):
 
     stats["rows_initial"] = len(df)
 
+    if UQD_QUEUE_ID_COL_NAME not in df.columns:
+        df[UQD_QUEUE_ID_COL_NAME] = pd.NA
+
     quality_methodology = mod_config.get("quality_methodology", None)
     use_extracted = mod_config.get("use_extracted", False)
     ignore_missing_auditor_id = mod_config.get("ignore_missing_auditor_id", False)
@@ -384,7 +387,7 @@ def uqd_transform(df, stats, mod_config):
 
     
     # Keep only relevant columns
-    cols = ["job_date", "workflow", "job_id", "job_override_score", "rater_id", "rater_labels"] + ["raw_data_pretransform_json"]
+    cols = ["job_date", "workflow", "job_id", "job_override_score", UQD_QUEUE_ID_COL_NAME, "rater_id", "rater_labels"] + ["raw_data_pretransform_json"]
     if needs_auditor:
         cols += ["auditor_id", "auditor_labels"]
     df = df[cols]
@@ -445,7 +448,7 @@ def uqd_transform(df, stats, mod_config):
     
     
     # Rebuild df
-    base_cols = ["workflow", "job_date", "rater_id", "job_id", "job_override_score"]  + ["raw_data_pretransform_json"]  # base columns always present
+    base_cols = ["workflow", "job_date", "rater_id", "job_id", "job_override_score", UQD_QUEUE_ID_COL_NAME]  + ["raw_data_pretransform_json"]  # base columns always present
     if needs_auditor:
         base_cols.insert(2, "auditor_id")  # order: date, rater_id, auditor_id, job_id
 

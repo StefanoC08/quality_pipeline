@@ -688,7 +688,7 @@ def check_dataset_type(file_path, dataset_type):
 
 
 
-def convert_to_uqv2(df: pd.DataFrame, schema=list(UQ_V2_DTYPES.keys())) -> pd.DataFrame:
+def convert_to_uqv2(df: pd.DataFrame, project_base=None, project_methodology=None, project_metric=None, project_target=None, schema=list(UQ_V2_DTYPES.keys())) -> pd.DataFrame:
     uqv2_df =df.copy()
 
     # Extract mercury_project_id and segment from project_id if in format "<projectid>n<segment>"
@@ -741,14 +741,26 @@ def convert_to_uqv2(df: pd.DataFrame, schema=list(UQ_V2_DTYPES.keys())) -> pd.Da
     }
     if scoring_methodology == "rubric_penalty":
         # HALO
-        remapping["job_correct"] = "job_overall_correct"
         remapping["overall_score"] = "job_manual_score"
         remapping["rubric"] = "label"
         remapping["rubric_score"] = "rubric_credit"
         remapping["factor"] = "weight"
 
     uqv2_df.rename(columns=remapping, inplace=True)
+
+    # HALO/GALA and the "outcome" branch of mod_generic produce a float
+    # job_overall_correct (1.0/0.0, or a continuous manual score when
+    # use_manual_score_as_override is set); fold it into job_override_score
+    # so every module reports the job-level override through a single numeric column.
+    if "job_overall_correct" in uqv2_df.columns:
+        uqv2_df["job_override_score"] = pd.to_numeric(uqv2_df["job_overall_correct"], errors="coerce")
+        uqv2_df.drop(columns=["job_overall_correct"], inplace=True)
+
     uqv2_df["scoring_methodology"] = scoring_methodology
+    uqv2_df["pipeline_base"] = project_base
+    uqv2_df["pipeline_methodology"] = project_methodology
+    uqv2_df["pipeline_metric"] = project_metric
+    uqv2_df["pipeline_project_target"] = project_target
     uqv2_df = uqv2_df.reindex(columns=schema)
 
     # Dates/weeks are datetime64 at this point (broadcast from a single Timestamp)
@@ -763,6 +775,10 @@ def convert_to_uqv2(df: pd.DataFrame, schema=list(UQ_V2_DTYPES.keys())) -> pd.Da
     for col, dtype in UQ_V2_DTYPES.items():
         if col in uqv2_df.columns:
             try:
+                if dtype in ("float64", "int64"):
+                    # pd.NA (e.g. inherited from a nullable boolean/string column)
+                    # can't be cast directly to numpy float64/int64; coerce first.
+                    uqv2_df[col] = pd.to_numeric(uqv2_df[col], errors="coerce")
                 uqv2_df[col] = uqv2_df[col].astype(dtype)
             except (TypeError, ValueError):
                 logger.error(f"Failed to cast UQv2 column '{col}' to dtype '{dtype}'")

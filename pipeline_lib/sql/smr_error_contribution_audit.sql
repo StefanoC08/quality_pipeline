@@ -1,16 +1,23 @@
 -- Dedupe
-WITH alldata AS (
-    SELECT 
-        *, 
+WITH renamed AS (
+    SELECT *,
+        pipeline_project_id AS project_id,
+        label AS parent_label,
+        is_label_correct AS is_correct
+    FROM {input_path}
+),
+alldata AS (
+    SELECT
+        *,
         reporting_week as week_ending
     FROM (
-        SELECT *, 
+        SELECT *,
                ROW_NUMBER() OVER (
                    PARTITION BY project_id, job_id, rater_id, parent_label
                ) AS row_num
-        FROM {input_path}
-        WHERE parent_label IS NOT NULL 
-          AND parent_label <> '' 
+        FROM renamed
+        WHERE parent_label IS NOT NULL
+          AND parent_label <> ''
           AND parent_label <> 'pipeline_error'
           AND auditor_id <> ''
     ) t

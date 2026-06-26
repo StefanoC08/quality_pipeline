@@ -1,14 +1,20 @@
 -- Dedupe
-WITH alldata AS (
-    SELECT 
-        *, 
+WITH renamed AS (
+    SELECT *,
+        pipeline_project_id AS project_id,
+        job_override_score AS job_correct
+    FROM {input_path}
+),
+alldata AS (
+    SELECT
+        *,
         reporting_week as week_ending
     FROM (
-        SELECT *, 
+        SELECT *,
                ROW_NUMBER() OVER (
                    PARTITION BY project_id, job_id, rater_id, auditor_id, job_correct
                ) AS row_num
-        FROM {input_path}
+        FROM renamed
         WHERE 1
         AND job_correct IS NOT NULL
     ) t
@@ -26,8 +32,8 @@ job_label_correctness AS (
         'default_label' as parent_label,
         
         COUNT(*) as total_rater_count,
-        SUM(CASE WHEN job_correct IS TRUE THEN 1 ELSE 0 END) AS correct_rater_count,
-        SUM(CASE WHEN job_correct IS FALSE THEN 1 ELSE 0 END) AS incorrect_rater_count,
+        SUM(CASE WHEN job_correct = 1 THEN 1 ELSE 0 END) AS correct_rater_count,
+        SUM(CASE WHEN job_correct = 0 THEN 1 ELSE 0 END) AS incorrect_rater_count,
         
         0::INT AS tp_count,
         0::INT AS tn_count,
@@ -55,9 +61,9 @@ job_label_score AS (
         fn_count,
         
         CASE WHEN total_rater_count > 0 THEN (correct_rater_count::FLOAT / total_rater_count) ELSE NULL END AS job_label_score,
-        0::FLOAT AS job_label_f1score,
-        0::FLOAT AS job_label_precision,
-        0::FLOAT AS job_label_recall
+        NULL::FLOAT AS job_label_f1score,
+        NULL::FLOAT AS job_label_precision,
+        NULL::FLOAT AS job_label_recall
     FROM job_label_correctness
 ),
 
@@ -79,9 +85,9 @@ job_score AS (
         fn_count,
         
         AVG(job_label_score) OVER (PARTITION BY week_ending, project_id, workflow, job_id) AS job_score,
-        0::FLOAT AS job_f1score,
-        0::FLOAT AS job_precision,
-        0::FLOAT AS job_recall
+        NULL::FLOAT AS job_f1score,
+        NULL::FLOAT AS job_precision,
+        NULL::FLOAT AS job_recall
     FROM job_label_score
 )
 

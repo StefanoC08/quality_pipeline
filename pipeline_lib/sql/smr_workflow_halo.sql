@@ -1,14 +1,20 @@
 -- Dedupe
-WITH alldata AS (
-    SELECT 
-        *, 
+WITH renamed AS (
+    SELECT *,
+        pipeline_project_id AS project_id,
+        job_override_score AS job_correct
+    FROM {input_path}
+),
+alldata AS (
+    SELECT
+        *,
         reporting_week as week_ending
     FROM (
-        SELECT *, 
+        SELECT *,
                ROW_NUMBER() OVER (
                    PARTITION BY project_id, job_id, rater_id, auditor_id, job_correct
                ) AS row_num
-        FROM {input_path}
+        FROM renamed
         WHERE 1
         AND job_correct IS NOT NULL
     ) t
@@ -16,37 +22,43 @@ WITH alldata AS (
 )
 ,
 
--- Count auditors 
+-- Count auditors
 auditor_count AS (
     SELECT week_ending, project_id, workflow, COUNT(DISTINCT auditor_id) as auditor_count
     FROM alldata
     GROUP BY project_id, week_ending, workflow
 )
 ,
+project_target AS (
+    SELECT week_ending, project_id, workflow, AVG(pipeline_project_target)::FLOAT AS target_goal
+    FROM alldata
+    GROUP BY week_ending, project_id, workflow
+)
+,
 
 rater_correct_jobs_labels AS (
-    SELECT 
-        week_ending, 
-        project_id, 
-        workflow, 
+    SELECT
+        week_ending,
+        project_id,
+        workflow,
         rater_id,
         job_id,
         1::INT as is_rated,
         1::INT as is_audited,
-        CASE WHEN job_correct IS TRUE THEN 1 ELSE 0 END as is_correct,
-        CASE WHEN job_correct IS FALSE THEN 1 ELSE 0 END as is_incorrect
+        CASE WHEN job_correct = 1 THEN 1 ELSE 0 END as is_correct,
+        CASE WHEN job_correct = 0 THEN 1 ELSE 0 END as is_incorrect
     FROM alldata
 )
 ,
 rater_correct_jobs AS (
-    SELECT 
-        week_ending, 
-        project_id, 
-        workflow, 
-        rater_id, 
-        SUM(is_rated) as rated_jobs, 
+    SELECT
+        week_ending,
+        project_id,
+        workflow,
+        rater_id,
+        SUM(is_rated) as rated_jobs,
         SUM(is_audited) as audited_jobs,
-        SUM(is_correct) as correct_jobs, 
+        SUM(is_correct) as correct_jobs,
         SUM(is_incorrect) as incorrect_jobs,
         SUM(is_audited) as tot_jobs,
         0::INT as tp_count,
@@ -59,19 +71,20 @@ rater_correct_jobs AS (
 ,
 rater_score AS (
     SELECT
-        *,
-        {target}::FLOAT AS target_goal,
+        rater_correct_jobs.*,
+        project_target.target_goal,
         CASE WHEN tot_jobs > 0 THEN (correct_jobs::FLOAT / tot_jobs) ELSE NULL END AS rater_score,
-        0::FLOAT AS rater_f1score,
-        0::FLOAT AS rater_precision,
-        0::FLOAT AS rater_recall
+        NULL::FLOAT AS rater_f1score,
+        NULL::FLOAT AS rater_precision,
+        NULL::FLOAT AS rater_recall
     FROM rater_correct_jobs
+    LEFT JOIN project_target USING (week_ending, project_id, workflow)
 ),
 raters_above_target AS (
     SELECT
         *,
-        CASE WHEN rater_score >= target_goal THEN 1 ELSE 0 END rater_is_above_target,
-        CASE WHEN rater_f1score >= target_goal THEN 1 ELSE 0 END rater_is_above_target_f1
+        CASE WHEN target_goal IS NULL THEN NULL WHEN rater_score >= target_goal THEN 1 ELSE 0 END rater_is_above_target,
+        CASE WHEN target_goal IS NULL THEN NULL WHEN rater_f1score >= target_goal THEN 1 ELSE 0 END rater_is_above_target_f1
     FROM rater_score
 )
 
@@ -90,9 +103,9 @@ workflow_score AS (
         SUM(rater_is_above_target_f1)::INT as raters_above_target_f1,
 
         CASE WHEN SUM(tot_jobs) > 0 THEN (SUM(correct_jobs)::FLOAT / SUM(tot_jobs)) ELSE NULL END AS workflow_score,
-        0::FLOAT as workflow_f1score,
-        0::FLOAT as workflow_precision,
-        0::FLOAT as workflow_recall
+        NULL::FLOAT as workflow_f1score,
+        NULL::FLOAT as workflow_precision,
+        NULL::FLOAT as workflow_recall
     FROM raters_above_target
     GROUP BY week_ending, project_id, workflow
 )

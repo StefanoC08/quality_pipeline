@@ -1,5 +1,11 @@
 -- Dedupe
-WITH alldata AS (
+WITH renamed AS (
+    SELECT *,
+        pipeline_project_id AS project_id,
+        label AS parent_label
+    FROM {input_path}
+),
+alldata AS (
     SELECT
         *,
         reporting_week AS week_ending
@@ -8,7 +14,7 @@ WITH alldata AS (
                ROW_NUMBER() OVER (
                    PARTITION BY project_id, job_id, rater_id, parent_label
                ) AS row_num
-        FROM {input_path}
+        FROM renamed
         WHERE parent_label IS NOT NULL
           AND parent_label <> ''
           AND parent_label <> 'pipeline_error'
@@ -68,6 +74,7 @@ compare_response AS (
         M.rater_id,
         M.job_id,
         M.parent_label,
+        M.job_override_score,
         M.weight AS label_weight,
         M.rater_response,
         L.consensus_response,
@@ -103,6 +110,7 @@ ordinal_jobs_labels AS (
         rater_id,
         job_id,
         parent_label,
+        job_override_score,
         label_weight,
         rater_response,
         consensus_response AS ground_truth_consensus,
@@ -123,6 +131,7 @@ job_label_correctness AS (
         workflow,
         job_id,
         parent_label,
+        ANY_VALUE(job_override_score) AS job_override_score,
         SUM(CASE WHEN has_ground_truth_consensus = 1 THEN 1 ELSE 0 END) AS rater_count,
         SUM(CASE WHEN has_ground_truth_consensus = 1 AND is_label_correct = 1 THEN label_weight ELSE 0 END) AS correct_rater_count,
         SUM(CASE WHEN has_ground_truth_consensus = 1 AND is_label_exact = 1 THEN label_weight ELSE 0 END) AS exact_rater_count,
@@ -143,6 +152,7 @@ job_label_score AS (
         workflow,
         job_id,
         parent_label,
+        job_override_score,
         rater_count,
         correct_rater_count,
         exact_rater_count,
@@ -187,7 +197,7 @@ SELECT
     tn_count,
     fp_count,
     fn_count,
-    job_score,
+    CASE WHEN job_override_score IS NOT NULL THEN job_override_score ELSE job_score END AS job_score,
     job_label_score,
     job_label_exact_score,
     job_label_relative_score,

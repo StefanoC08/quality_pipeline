@@ -86,6 +86,7 @@ def gala_transform(df, stats, mod_config):
                 "manual_score_column": "QA_score",
                 "rubric_column": "rubric_answer",
             },
+            use_manual_score_as_override: True, # Optional
 
             "rubric": [ # Optional
                 {
@@ -320,14 +321,17 @@ def gala_transform(df, stats, mod_config):
     # Keep audited only
     df = df[df["job_audited"] == True].copy()
 
-    # if job is audited, check if vendor tag is "AUDIT_APPROVED" then True else False
-    df["job_overall_correct"] = df["audit_status"].eq("AUDIT_APPROVED").where(df["job_audited"], pd.NA)
+    # if job is audited, check if vendor tag is "AUDIT_APPROVED" then 1.0 else 0.0
+    df["job_overall_correct"] = np.where(df["job_audited"], df["audit_status"].eq("AUDIT_APPROVED").astype(float), np.nan)
 
     # if job has manual score, include it
     if "manual_score" in df.columns:
         df["job_manual_score"] = pd.to_numeric(df["manual_score"], errors="coerce") / 100
     else:
         df["job_manual_score"] = pd.NA
+
+    if mod_config.get("use_manual_score_as_override", False):
+        df["job_overall_correct"] = df["job_manual_score"]
 
 
     # Keep only relevant columns
