@@ -30,7 +30,7 @@ COLUMN_MAP = {
 }
 
 # Columns carried into the long-format output
-BASE_COLS = ["workflow", "job_date", "job_id", "rater_id", "auditor_id"]
+BASE_COLS = ["workflow", "job_date", "job_id", "rater_id", "auditor_id", "raw_data_pretransform_json"]
 
 # JSON keys inside the `responses` column and their target column names
 RATING_KEYS = [
@@ -173,6 +173,10 @@ def adhoc_transform(df, stats):
             return "OOPS Ads Integrity Other"
     df["workflow"] = df["workflow"].apply(rename_workflow)
 
+    # Keep only finalized jobs: column latest.jobStatus (lowercase) == "finalized"
+    df = df[df["latest.jobStatus"].str.lower() == "finalized"].copy()
+
+    
     # TODO: implement Experiment Queue
     # Keep only Main queue data for now
     df = df[df["workflow"] == "OOPS Ads Integrity Main"].copy()

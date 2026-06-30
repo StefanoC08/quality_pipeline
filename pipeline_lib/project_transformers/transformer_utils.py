@@ -88,7 +88,7 @@ def id_format_check(val):
 
     # Strings
     if isinstance(val, str):
-        s = val.strip()
+        s = val.strip().strip("'\"")
         if not s:
             return pd.NA
         # UUID format (e.g. CrowdGen workerId)

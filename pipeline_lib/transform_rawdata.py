@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 # --- Generate report/log info
 def generate_report(folder, rawfile, ingestion_result, project_id, data_week, project_metadata, log):
     logger.info(f"Generating report for file: {rawfile} | Project: {project_id} | WE: {data_week}")
+    #print(f"Generating ingest report for file: {rawfile} | Project: {project_id} | WE: {data_week}")
     
     text = f"Report for file: {rawfile}\n"
 
@@ -95,6 +96,8 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
 
     report_file_path = os.path.join(folder, f"{rawfilename}_report_{timestamp_file}.txt")
 
+    #print(f"Writing report to: {report_file_path}")
+    
     with open(report_file_path, "w") as report_file:
         report_file.write(str(text))
 
@@ -282,7 +285,7 @@ def process_item(item):
     # Process the file
     result, process_file_dict = process_file(raw_file_path, project_metadata, data_week)
 
-    # Generate report
+    # Generate ingest report
     generate_report(
             folder=raw_file_folder, 
             rawfile=raw_filename, 
