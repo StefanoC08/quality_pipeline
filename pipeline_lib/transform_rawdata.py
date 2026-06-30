@@ -246,7 +246,7 @@ def process_file(raw_file_path, project_metadata, data_week):
         logger.error(f"Error transforming {raw_file_path}: {e} - Traceback: {traceback.format_exc()}")
         print(f"Error transforming {raw_file_path}: {e} - Traceback: {traceback.format_exc()}")
         #print(traceback.format_exc())
-        return False, {"transform_error": f"{e}"}
+        return False, {"transform_info": {"transform_error": f"{e}"}}
     
 
 # Process enqueued item to trasform
