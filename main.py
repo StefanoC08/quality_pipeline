@@ -30,9 +30,9 @@ def main():
     if args.auto:
         generate_rawdata_snapshot()
         compare_rawdata_snapshots()
-        transform_enqueued_items()
+        transform_success_count = transform_enqueued_items()
         success_count = olap_sync()
-        powerbi_refresh() if success_count > 0 else print("Power BI refresh skipped due to no OLAP updates.")
+        powerbi_refresh() if success_count > 0 or transform_success_count > 0 else print("Power BI refresh skipped due to no OLAP updates.")
         cleanup_snapshot_queue()
     elif args.snapshot:
         generate_rawdata_snapshot()

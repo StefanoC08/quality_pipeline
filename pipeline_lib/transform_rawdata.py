@@ -10,6 +10,7 @@ import pipeline_lib.config as cfg
 from pipeline_lib.project_transformers.dispatcher import process_dataframe
 from pipeline_lib.queues import TransformationQueueManager
 from pipeline_lib.queue_lookup import refresh_queue_lookup_cache
+from pipeline_lib.aggregate_engine import process_aggregate_item
 
 RAWDATA_BASE_DIR = cfg.RAWDATA_ROOT_PATH
 PARQUET_BASE_DIR = os.path.join(cfg.DATA_TRANSFORMED_DIR_PATH)
@@ -265,10 +266,35 @@ def process_item(item):
     process_item_dict = {}
     # Check if metadata is provided
     if not project_metadata or not isinstance(project_metadata, dict):
-        logger.error(f"Invalid metadata provided for file: {raw_file_path}")
-        print(f"[ERROR] Invalid metadata provided for file: {raw_file_path}")
+        logger.error(f"Invalid metadata provided for file: {raw_filename}")
+        print(f"[ERROR] Invalid metadata provided for file: {raw_filename}")
         process_item_dict["transform_info"] = {"transform_error": "no_metadata_provided"}
         return False, process_item_dict
+
+    # AGGREGATE projects have no granular data and never produce UQv2 parquet - they're
+    # handled entirely by aggregate_engine, which re-globs the weekly raw folder for whatever
+    # source files currently exist and writes OLAP CSVs directly.
+    project_config = project_metadata.get("project_config", {}) or {}
+    module = project_config.get("module", None)
+    if module == "AGGREGATE":
+        result, process_item_dict = process_aggregate_item(item, project_metadata)
+
+        generate_report(
+            folder=pu.get_week_folder(data_week, project_id, RAWDATA_BASE_DIR)["path"],
+            rawfile=raw_filename,
+            ingestion_result=result,
+            project_id=item["project_id"],
+            data_week=item["data_week"],
+            project_metadata=project_metadata,
+            log=process_item_dict.get("transform_info")
+        )
+
+        return result, {
+            "transform_info": process_item_dict.get("transform_info"),
+            "content_weeks": process_item_dict.get("content_weeks", ""),
+            "output_filenames": process_item_dict.get("output_filenames", ""),
+            "olap_sync": "true",
+        }
 
     # Acquire file path
     raw_file_folder = pu.get_week_folder(data_week, project_id, RAWDATA_BASE_DIR)["path"]
@@ -314,6 +340,8 @@ def transform_enqueued_items():
         refresh_queue_lookup_cache()
         print("Queue lookup cache refreshed.")
 
+    success_count = 0
+
     for i in range(total_enqueued):
         enqueued_item = transformation_queue.pop()
         if not enqueued_item:
@@ -321,36 +349,43 @@ def transform_enqueued_items():
             break
         enqueued_item_id = enqueued_item['item_id']
         logger.debug(f"[{i+1}/{total_enqueued}] Processing Item ID {enqueued_item_id}: {enqueued_item}")
-        
+
         print(f"[{i+1}/{total_enqueued}] Processing ItemID {enqueued_item_id} | {enqueued_item['project_id']} | {enqueued_item['project_name']} | WE {enqueued_item['data_week']}")
-        
+
         # START PROCESSING ENQUEUED ITEM
         result, process_dict = process_item(enqueued_item)
 
         output_filenames    = process_dict.get("output_filenames", "")
         content_weeks       = process_dict.get("content_weeks", "")
+        olap_sync           = process_dict.get("olap_sync", None)
 
         transform_info      = process_dict.get("transform_info", {})
         transform_error     = transform_info.get("transform_error", {})
-        
+
 
         # Validate processing output
         if result:
             transform_result = "transformed"
+            success_count += 1
             logger.info(f"Processed and saved: {output_filenames} - Content Weeks: {content_weeks}")
         else:
             transform_result = "failed"
             print(f"Transformation failed: {transform_error}")
             logger.error(f"Failed to process: {enqueued_item['filename']}")
-        
+
         # Enqueue
-        transformation_queue.complete_transform(enqueued_item_id, transform_result, {
+        updates = {
             "output_filenames": json.dumps(output_filenames),
             "content_weeks": json.dumps(content_weeks),
             "transform_info": json.dumps(transform_info)
-        })
+        }
+        if olap_sync:
+            updates["olap_sync"] = olap_sync
+        transformation_queue.complete_transform(enqueued_item_id, transform_result, updates)
 
         # END PROCESSING ENQUEUED ITEM
 
     #print(f"[INFO] Transformation complete")
     logger.info(f"Transformation complete")
+
+    return success_count

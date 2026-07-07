@@ -102,8 +102,9 @@ Selects which Python transformer module processes this project's data.
 | `"GALA"` | `mod_gala.py` | GALA rubric audit exports |
 | `"SPOTCHECK"` | `mod_spotcheck.py` | Spotcheck QA exports |
 | `"ADHOC"` | `mod_<project_id>.py` | Per-project custom transformer (dynamically loaded) |
+| `"AGGREGATE"` | `aggregate_transformers/mod_<project_id>.py` | Per-project reshape of externally pre-aggregated metrics (no granular data, bypasses UQv2 entirely) |
 
-For `"ADHOC"`, the pipeline imports `pipeline_lib.project_transformers.mod_<project_id>` at runtime, where `<project_id>` comes from the project registry row.
+For `"ADHOC"`, the pipeline imports `pipeline_lib.project_transformers.mod_<project_id>` at runtime, where `<project_id>` comes from the project registry row. For `"AGGREGATE"`, see the dedicated section below — it imports from a different package (`pipeline_lib.aggregate_transformers`) and follows a different contract.
 
 ---
 
@@ -613,6 +614,66 @@ def transform(df: pd.DataFrame, project_metadata: dict) -> tuple[pd.DataFrame, d
     # ... custom logic ...
     return df_transformed, stats
 ```
+
+---
+
+## Module: AGGREGATE
+
+Used for projects that receive **no granular data** — only metrics already pre-aggregated externally (e.g. accuracy/F1 computed per rater per day, or per workflow per day) — and therefore can never produce UQv2 rows. Unlike every other module, `AGGREGATE` projects skip UQv2/Parquet/DuckDB entirely: the transform stage writes the OLAP report CSVs directly.
+
+`files_filter`/`dataset_type` are still populated normally — they're what `rawdata_fetch.py` uses to detect new/changed source files and enqueue them, exactly like any other project. `dataset_type` can be any value already accepted elsewhere (it isn't header-validated for this module) as long as it matches the shape of the source files closely enough for the filename filter to pick them up.
+
+```json
+{
+  "files_filter":  { "contains": "structured_description_appen", "ends_with": ".csv" },
+  "dataset_type":  "CVS",
+  "module":        "AGGREGATE",
+  "module_config": {
+    "aggregation_levels": {
+      "smr-workflow": {
+        "file_pattern": "structured_description_appen_overall_stats_prod_daily_*.csv"
+      },
+      "smr-rater-label": {
+        "file_pattern": "structured_description_appen_rater_stats_prod_daily_*.csv"
+      }
+    }
+  }
+}
+```
+
+| Key | Required | Description |
+|---|---|---|
+| `aggregation_levels` | Yes | Dict keyed by OLAP report name (`smr-workflow`, `smr-rater-label`, `smr-job-label`, `smr-error-contribution`, `smr-rubric-analysis`, `dmp-job-incorrect`, `uqv2-quality-rater`, `uqv2-quality-rater-job` — same identifiers `olap_sync.generate_olap_reports()` uses for the SQL-driven reports). Declare **only** the levels this project actually needs to produce; the rest are simply never generated for it. |
+| `aggregation_levels.<level>.file_pattern` | Yes | A glob pattern (`*` wildcard, matched with `glob.glob`) evaluated against the project's weekly raw folder (`WE yyyy.mm.dd`). Every file currently present that matches the pattern is loaded and concatenated — there is no date parsing and no "all files must be present" check. Multiple levels may share the same `file_pattern`; the matching files are then loaded once and reused across those levels. |
+
+**How it behaves:** every time a source file changes (detected by the normal snapshot/enqueue hashing), the transform stage re-globs the weekly folder for each declared `file_pattern`, hands the concatenated result to the project's reshape module, and **overwrites** the OLAP CSV for that level. There's no "pending/incomplete" state — as more daily files arrive over the week, each new enqueue event simply recomputes the aggregate over the larger set of files, converging to the final correct numbers. A run before any matching file has arrived yet produces no output for that level (not an error).
+
+The reshape logic itself is project-specific (too heterogeneous across sources to express declaratively) and lives in `pipeline_lib/aggregate_transformers/mod_<project_id>.py`, imported dynamically the same way `ADHOC` imports `mod_<project_id>.py` from `project_transformers/` — but with a different, per-level contract:
+
+```python
+# pipeline_lib/aggregate_transformers/mod_<project_id>.py
+import pandas as pd
+
+def generate_report(level: str, combined_df: pd.DataFrame, weekdatestr: str, project_metadata: dict) -> pd.DataFrame:
+    """combined_df is the concatenation of every file currently matching this level's
+    file_pattern. Must return a DataFrame with exactly the columns the OLAP report `level`
+    is expected to have (the same columns the equivalent SQL query would produce), since
+    downstream consumers (CQR, Power BI) can't tell a SQL-generated CSV from one produced here."""
+    if level == "smr-workflow":
+        ...
+    elif level == "smr-rater-label":
+        ...
+    return report_df
+```
+
+The written CSV path/naming is identical to the standard SQL-driven output
+(`{project_id}_{week}_{project_base}_{level}.csv`), so **CQR and Power BI require no changes**
+to consume an `AGGREGATE` project.
+
+This is conceptually the same pattern already used ad hoc for two legacy projects in
+`pipeline_lib/baits_exception.py` (which overrides `smr-workflow`/`smr-rater-label` on top of an
+otherwise-normal granular pipeline) — `AGGREGATE` generalizes it into a DSL-declared module for
+projects that have no granular pipeline at all.
 
 ---
 

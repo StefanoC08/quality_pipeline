@@ -178,6 +178,17 @@ For every `enqueued` item in `transformation_queue.csv`:
 
 **Key output:** Parquet files under `Data_Transformed/` and `UniversalQualityV2/`.
 
+**Exception — `module: "AGGREGATE"` projects:** these have no granular data and never produce
+UQv2 Parquet. `process_item()` branches before step 2 above and routes to
+`aggregate_engine.process_aggregate_item()`, which re-globs the project's weekly raw folder for
+each `file_pattern` declared in `module_config.aggregation_levels`, hands the concatenated
+result to the project's `pipeline_lib/aggregate_transformers/mod_<project_id>.py`, and writes
+the resulting OLAP report CSVs (`smr-workflow.csv`, `smr-rater-label.csv`, etc.) directly —
+skipping the dispatcher, UQv2 conversion, and Parquet output entirely. The queue item is marked
+`transform_status = "transformed"` and `olap_sync = "true"` in the same step, so Stage 4 (OLAP
+sync) never runs its SQL queries for these items. See
+[dsl-reference.md](dsl-reference.md#module-aggregate) for the DSL contract.
+
 ---
 
 ### Stage 4 — OLAP Sync (`--olap`)
