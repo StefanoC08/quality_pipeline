@@ -82,6 +82,9 @@ PBI_REFRESH_WEBHOOK = os.getenv("PBI_REFRESH_WEBHOOK_URL")
 
 
 # Dataset Header
+# "ANY" is a reserved sentinel (handled in pipeline_utils.check_dataset_type, not a real
+# entry here) that skips header validation entirely - for AGGREGATE projects whose source
+# files don't match any declared shape.
 DATASET_HEADER = {
     "HALO":         ["SRT Annotator ID", "Vendor Auditor ID", "SRT Job ID", "Time (PT)", "Vendor Tag"],
 

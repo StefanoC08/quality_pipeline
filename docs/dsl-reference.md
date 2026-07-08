@@ -621,7 +621,7 @@ def transform(df: pd.DataFrame, project_metadata: dict) -> tuple[pd.DataFrame, d
 
 Used for projects that receive **no granular data** — only metrics already pre-aggregated externally (e.g. accuracy/F1 computed per rater per day, or per workflow per day) — and therefore can never produce UQv2 rows. Unlike every other module, `AGGREGATE` projects skip UQv2/Parquet/DuckDB entirely: the transform stage writes the OLAP report CSVs directly.
 
-`files_filter`/`dataset_type` are still populated normally — they're what `rawdata_fetch.py` uses to detect new/changed source files and enqueue them, exactly like any other project. `dataset_type` can be any value already accepted elsewhere (it isn't header-validated for this module) as long as it matches the shape of the source files closely enough for the filename filter to pick them up.
+`files_filter`/`dataset_type` are still populated normally — they're what `rawdata_fetch.py` uses to detect new/changed source files and enqueue them, exactly like any other project. If the source files' header happens to match one of the existing `DATASET_HEADER` shapes (`config.py`), reuse that `dataset_type`. Otherwise use the reserved sentinel `"ANY"`, which skips the header check entirely (`pipeline_utils.check_dataset_type` short-circuits to `True`) — appropriate for externally pre-aggregated files whose columns don't resemble any of the standard platform exports.
 
 ```json
 {
@@ -670,10 +670,10 @@ The written CSV path/naming is identical to the standard SQL-driven output
 (`{project_id}_{week}_{project_base}_{level}.csv`), so **CQR and Power BI require no changes**
 to consume an `AGGREGATE` project.
 
-This is conceptually the same pattern already used ad hoc for two legacy projects in
-`pipeline_lib/baits_exception.py` (which overrides `smr-workflow`/`smr-rater-label` on top of an
-otherwise-normal granular pipeline) — `AGGREGATE` generalizes it into a DSL-declared module for
-projects that have no granular pipeline at all.
+This is conceptually the same pattern previously used ad hoc for two legacy projects (which
+overrode `smr-workflow`/`smr-rater-label` on top of an otherwise-normal granular pipeline) —
+`AGGREGATE` generalizes it into a DSL-declared module for projects that have no granular pipeline
+at all.
 
 ---
 

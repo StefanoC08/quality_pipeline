@@ -680,6 +680,9 @@ def get_dataset_type(file_path):
 
 
 def check_dataset_type(file_path, dataset_type):
+    if dataset_type == "ANY":
+        return True
+
     dtype = get_dataset_type(file_path)
     if dtype is None:
         logger.error(f"No dataset type returned for file: {file_path}")

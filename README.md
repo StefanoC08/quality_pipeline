@@ -43,7 +43,6 @@ This repository provides a robust, script-driven pipeline for automating the tra
   - `powerbi.py` – Triggers Power BI dataset refresh via webhook.
   - `queues.py` – Implements CSV-based queue managers for tracking pipeline state.
   - `pipeline_utils.py` – Utility functions for loading project metadata, filtering, and more.
-  - `baits_exception.py` – Specialized exception handling and data preparation for certain projects.
   - `project_transformers/` – Contains modular transformers for each project type:
     - `dispatcher.py` – Dispatches transformation to the correct module.
     - `mod_cvs.py`, `mod_halo.py`, `mod_uqd.py`, `mod_generic.py`, etc. – Project-specific transformation logic.
