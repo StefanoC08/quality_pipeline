@@ -56,7 +56,10 @@ def olap_query_run(query_name, base, project_id, reporting_week, target):
     #print(f"Parquet Input Path: {input_path}")
 
     params = {
-        "input_path": f"'{input_path}'",
+        # union_by_name lets a glob mix parquet files written under different UQ_V2_DTYPES
+        # schema versions (e.g. before a column was added/renamed) - missing columns are
+        # NULL-filled per file instead of the whole query erroring on the first mismatch.
+        "input_path": f"read_parquet('{input_path}', union_by_name=true)",
         "project_id": f"'{project_id}'",
         "reporting_week": f"'{reporting_week_str}'",
         "target": target or '',

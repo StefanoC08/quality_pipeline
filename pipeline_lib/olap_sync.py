@@ -34,8 +34,13 @@ def generate_olap_reports(project_id, project_base, reporting_week, target):
             continue
         
         report_name = project_id + "_" + reporting_week_str + "_" + project_base + "_" + query_name + ".csv"
-        
+
         report_df = olap_query_run(query_name, project_base, project_id, reporting_week, target)
+
+        if report_df is None:
+            print(f"[ERROR] Skipping report '{query_name}' for {project_id} ({reporting_week_str}): query failed, see error above")
+            logger.error(f"Skipping report '{query_name}' for {project_id} ({reporting_week_str}): query failed")
+            continue
 
         report_path = os.path.join(olap_folder, report_name)
         pu.save_df_to_filepath(report_df, report_path)

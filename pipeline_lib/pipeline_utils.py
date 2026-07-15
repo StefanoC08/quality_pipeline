@@ -409,7 +409,7 @@ def generate_transformed_filename(project_id, data_week, orig_filename, content_
 
 # FILE HANDLING
 
-def load_df_from_filepath(file_path):
+def load_df_from_filepath(file_path, sheet_name=None):
     SUSPICIOUS_PATTERNS = [
         #r'Object flaw,\s*artifacts',
         r'\\"',
@@ -471,6 +471,18 @@ def load_df_from_filepath(file_path):
         elif ext in (".xlsx", ".xls"):
             logger.debug("Loading Excel file")
 
+            if sheet_name is not None:
+                # Caller named an explicit sheet (e.g. AGGREGATE module_config.sheet_name) -
+                # no silent fallback here, a missing sheet is a real config/delivery error.
+                logger.debug(f"Loading explicit sheet '{sheet_name}'")
+                return pd.read_excel(
+                    file_path,
+                    sheet_name=sheet_name,
+                    engine="openpyxl",
+                    dtype=str,
+                    keep_default_na=False
+                )
+
             try:
                 logger.debug("Trying to load sheet 'spotcheck_data'")
                 return pd.read_excel(
@@ -494,8 +506,6 @@ def load_df_from_filepath(file_path):
                     dtype=str,
                     keep_default_na=False
                 )
-            #logger.debug("Loading Excel file (Sheet[0])")
-            #return pd.read_excel(file_path, sheet_name=0, engine='openpyxl', dtype=str, keep_default_na=False)
 
         else:
             logger.error(f"Unsupported file type: {ext}")

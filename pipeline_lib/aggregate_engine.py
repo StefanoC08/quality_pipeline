@@ -33,6 +33,7 @@ def process_aggregate_item(item, project_metadata):
     project_config = project_metadata.get("project_config", {}) or {}
     module_config = project_config.get("module_config", {}) or {}
     aggregation_levels = module_config.get("aggregation_levels", {})
+    sheet_name = module_config.get("sheet_name")
 
     if not aggregation_levels:
         logger.error(f"No aggregation_levels declared for AGGREGATE project {project_id}")
@@ -67,7 +68,7 @@ def process_aggregate_item(item, project_metadata):
             daily_dfs = []
             for match in matches:
                 try:
-                    daily_dfs.append(pu.load_df_from_filepath(match))
+                    daily_dfs.append(pu.load_df_from_filepath(match, sheet_name=sheet_name))
                 except Exception as e:
                     logger.warning(f"Could not load aggregate source file {match}: {e}")
             combined_by_pattern[file_pattern] = (
