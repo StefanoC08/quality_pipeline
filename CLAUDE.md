@@ -14,6 +14,9 @@ making non-trivial changes**:
 - [docs/pipeline.md](docs/pipeline.md) — pipeline stages, schemas, queue formats, filesystem layout
 - [docs/dsl-reference.md](docs/dsl-reference.md) — formal spec for the `_project_config` JSON DSL
 - [docs/dsl-authoring-guide.md](docs/dsl-authoring-guide.md) — step-by-step guide for writing a new project's DSL config
+- [docs/refactor-plan.md](docs/refactor-plan.md) — agreed forward plan (containerised v2, Postgres state, CQR and
+  SPOTCHECK deprecation). Not yet implemented — consult it before structural changes so new work doesn't fight
+  the planned direction.
 
 ## Running the pipeline
 
@@ -62,7 +65,8 @@ becomes `{}` and the project fails at transform time rather than at config-write
 4. **OLAP sync** (`olap_sync.olap_sync`) — runs parameterised DuckDB SQL templates from `pipeline_lib/sql/`
    against the transformed Parquet, writes CSV reports per project/week.
 5. **Power BI refresh** (`powerbi.powerbi_refresh`) — POSTs to the configured webhook; skipped in `--auto`
-   if no OLAP sync succeeded.
+   only if *both* the OLAP sync and the transform stage produced zero successes (a successful AGGREGATE
+   transform writes reports without any OLAP sync, so it alone triggers the refresh).
 6. **CQR** (`cqr.cqr`) — builds the cross-project Contributor Quality Report.
 
 Both queue CSVs (`snapshot_rawdata_folders.csv`, `transformation_queue.csv`) are append-only and protected
@@ -76,6 +80,15 @@ Routing happens in `dispatcher.py` via the DSL's `module` key:
 - Named modules (`HALO`, `GENERIC`, `UQD`, `CVS`, `GALA`, `SPOTCHECK`) go through `STANDARD_DISPATCHER`.
 - `"module": "ADHOC"` dynamically imports `mod_<project_id>.py` for one-off, fully custom logic — use this
   instead of bending `mod_generic.py` for a single project's quirks.
+- `"module": "AGGREGATE"` (routed in `transform_rawdata.process_item()` *before* the dispatcher) is for
+  projects with **no granular data** — only externally pre-aggregated metrics. `aggregate_engine.py` re-globs
+  the weekly raw folder per `module_config.aggregation_levels[<level>].file_pattern`, hands the concatenation
+  to `pipeline_lib/aggregate_transformers/mod_<project_id>.py` (contract:
+  `generate_report(level, combined_df, weekdatestr, project_metadata) -> pd.DataFrame`), and writes the OLAP
+  report CSVs directly — no UQv2, no Parquet, no DuckDB. The queue item gets `olap_sync="true"` at transform
+  time so stage 4 skips it. Each re-run **overwrites** the CSVs over whatever files currently match — as daily
+  files arrive the aggregate converges; there is no partial/pending state. Output naming is identical to the
+  SQL-driven reports, so CQR/Power BI consume them unchanged.
 - `mod_generic.py` is the flexible workhorse: driven entirely by `module_config`, it covers audit
   (pivoted), multi-review (pivoted/unpivoted), and outcome/pass-fail methodologies without code changes —
   prefer extending its DSL options over adding a new module.
@@ -104,7 +117,16 @@ allowed date. Data before this date is silently ignored regardless of a project'
 **Dual parquet output by default**: `transform_rawdata.py` writes both a legacy parquet (`DATA_TRANSFORMED_DIR_PATH`)
 and a UQv2 parquet (`UQV2_DIR_PATH`) for every transformed file. Both `OUTPUT_LEGACY` and `OUTPUT_UQV2`
 default to `1`. Disabling one requires changing these flags. The queue records the path of whichever was
-written last.
+written last. `AGGREGATE` projects are the exception: they never write parquet at all.
+
+**`dataset_type: "ANY"` skips header validation**: `pipeline_utils.check_dataset_type()` short-circuits to
+`True` for the reserved sentinel `"ANY"` — meant for `AGGREGATE` projects whose pre-aggregated source files
+match none of the `DATASET_HEADER` shapes in `config.py`. It disables shape checking entirely, so a wrong
+file that matches the `files_filter` will sail through to the transformer.
+
+**Excel sheet selection in `load_df_from_filepath()`**: by default it tries a sheet named `spotcheck_data`,
+silently falling back to `sheet[0]`. Passing `sheet_name` (exposed as `module_config.sheet_name` for
+`AGGREGATE`) makes the named sheet mandatory — a missing sheet raises instead of falling back.
 
 **Atomic parquet writes**: Parquets are written to a `.tmp` file then `os.replace()`'d to the final path,
 so DuckDB multi-file reads never see a partially-written file.
