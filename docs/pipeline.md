@@ -186,7 +186,10 @@ result to the project's `pipeline_lib/aggregate_transformers/mod_<project_id>.py
 the resulting OLAP report CSVs (`smr-workflow.csv`, `smr-rater-label.csv`, etc.) directly —
 skipping the dispatcher, UQv2 conversion, and Parquet output entirely. The queue item is marked
 `transform_status = "transformed"` and `olap_sync = "true"` in the same step, so Stage 4 (OLAP
-sync) never runs its SQL queries for these items. See
+sync) never runs its SQL queries for these items. Because the engine concatenates all files
+matching a `file_pattern` into one frame (dropping the source filename), a module whose workflow
+identity lives only in the filename — one file per workflow per week — re-globs the weekly folder
+itself and emits one row per file (see `mod_a01TR00000hKP4qYAGn1.py`). See
 [dsl-reference.md](dsl-reference.md#module-aggregate) for the DSL contract.
 
 ---

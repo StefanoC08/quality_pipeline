@@ -47,6 +47,7 @@ This repository provides a robust, script-driven pipeline for automating the tra
     - `dispatcher.py` – Dispatches transformation to the correct module.
     - `mod_cvs.py`, `mod_halo.py`, `mod_uqd.py`, `mod_generic.py`, etc. – Project-specific transformation logic.
     - `transformer_utils.py` – Shared transformation utilities.
+  - `aggregate_transformers/` – Reshape modules (`mod_<project_id>.py`, contract `generate_report(...)`) for `AGGREGATE` projects whose source is already aggregated externally; driven by `aggregate_engine.py`, they write OLAP CSVs directly, bypassing UQv2/Parquet/DuckDB.
 
 - `sql_client.py`  
   Streamlit-based SQL client for querying Parquet data with DuckDB.

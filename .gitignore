@@ -8,6 +8,7 @@ folderpath.env.local
 .conda/
 **/deprecated_*
 **/tmp_*
+sample/
 
 **/__pycache__/
 *.py[cod]

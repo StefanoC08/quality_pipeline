@@ -52,6 +52,7 @@ file belongs to. The answer determines both `dataset_type` and (almost always)
 | ADAP unit export (has `_unit_id`, `_worker_id`, `_channel`) | `ADAP` | `GENERIC` or `ADHOC` |
 | HALO-like custom (has `Annotator ID`, `Annotation Job ID`, `Is Job Successful?`) | `HALO-LIKE` | `GENERIC` |
 | Long-format multi-review (has `job_id`, `reviewer_id`, `question`, `answer`) | `MULTI-UNPIVOTED` | `GENERIC` |
+| Pre-aggregated metrics only, no per-job/per-rater rows | `ANY` (or a matching type) | `AGGREGATE` (requires new reshape module) |
 | None of the above | — | `ADHOC` (requires new Python file) |
 
 **Authoritative reference for required columns:** `pipeline_lib/config.py` →
@@ -603,6 +604,72 @@ sensitive, including the `n<digit>` suffix if present).
 
 ---
 
+## 9.5. Module Recipe — `AGGREGATE`
+
+Use **only** when the source is **already aggregated externally** and has **no
+granular (per-job / per-rater) rows** — e.g. a weekly workbook of pre-computed
+pass rates or agreement percentages. These projects bypass UQv2 / Parquet /
+DuckDB entirely: the transform stage writes the OLAP report CSVs directly.
+Requires a code change (a reshape module). Full contract:
+[dsl-reference.md](dsl-reference.md#module-aggregate).
+
+```json
+{
+  "files_filter":  { "contains": ["Audit Data"], "ends_with": ".xlsx" },
+  "dataset_type":  "ANY",
+  "module":        "AGGREGATE",
+  "module_config": {
+    "aggregation_levels": {
+      "smr-workflow": { "file_pattern": "*Audit Data*.xlsx" }
+    }
+  }
+}
+```
+
+- **`dataset_type`**: reuse a real type from `DATASET_HEADER` if the source
+  header happens to match one; otherwise use the sentinel **`"ANY"`**, which
+  skips header validation (appropriate for pre-aggregated files that resemble
+  no standard export). `"ANY"` means the `files_filter` is the *only* gate — a
+  wrong file that matches the filter sails through to the module.
+- **`aggregation_levels`**: a dict keyed by OLAP report name (`smr-workflow`,
+  `smr-rater-label`, `uqv2-quality-rater`, …). Declare **only** the levels this
+  project can actually produce. A source with no rater identity declares just
+  `smr-workflow` — and will then **not** appear in CQR or rater-level reports
+  (expected, not a bug).
+- **`<level>.file_pattern`**: a `glob` (not regex) evaluated against the weekly
+  `WE yyyy.mm.dd` folder. Every currently-present match is loaded and
+  concatenated; re-runs **overwrite** the CSV as more daily files arrive.
+- **`sheet_name`** (optional, project-level): named sheet for `.xlsx` sources.
+  See the caveat below before setting it.
+
+To make it work, also create:
+
+```
+pipeline_lib/aggregate_transformers/mod_<project_id>.py
+```
+
+exporting a **per-level** function (different signature from ADHOC):
+
+```python
+def generate_report(level: str, combined_df: pd.DataFrame, weekdatestr: str,
+                    project_metadata: dict) -> pd.DataFrame:
+    # Return exactly the columns the OLAP report `level` would have if produced
+    # by the equivalent SQL query (CQR / Power BI cannot tell the two apart).
+    ...
+```
+
+**Sub-pattern — one file per workflow, identity in the filename.** When the
+source delivers one file per workflow per week and the workflow name lives only
+in the filename (not a column), the module must **re-glob the weekly folder
+itself** to attribute one row per file — the engine concatenates all matches
+into one frame and drops the filename. In that case **omit `sheet_name`** (so
+the engine's "file present?" gate reads `sheet[0]` and can't fail on a tab-name
+casing change) and do robust tab + header resolution *inside* the module.
+Reference implementation: `mod_a01TR00000hKP4qYAGn1.py`. Full rationale in
+[dsl-reference.md](dsl-reference.md#pattern-one-file-per-workflow-workflow-identity-in-the-filename).
+
+---
+
 ## 10. Final Validation Checklist
 
 Before returning the JSON, walk through this list. Any **No** is a bug.
@@ -611,8 +678,8 @@ Before returning the JSON, walk through this list. Any **No** is a bug.
 |---|---|
 | 1 | Top-level keys are exactly `files_filter`, `dataset_type`, `module`, `module_config`. |
 | 2 | The JSON parses with `json.loads` — no trailing commas, no single quotes, no Python `True`/`False`/`None`. |
-| 3 | `dataset_type` value appears in `DATASET_HEADER` (one of: HALO, GALA, ADAP, SPOTCHECK, UQD, CVS, UQD-LIKE, HALO-LIKE, MULTI-UNPIVOTED). |
-| 4 | `module` is one of HALO, GENERIC, UQD, CVS, GALA, SPOTCHECK, ADHOC. |
+| 3 | `dataset_type` value appears in `DATASET_HEADER` (one of: HALO, GALA, ADAP, SPOTCHECK, UQD, CVS, UQD-LIKE, HALO-LIKE, MULTI-UNPIVOTED) — or the sentinel `ANY` for an `AGGREGATE` project whose pre-aggregated header matches none of them. |
+| 4 | `module` is one of HALO, GENERIC, UQD, CVS, GALA, SPOTCHECK, ADHOC, AGGREGATE. |
 | 5 | `dataset_type` is compatible with `module` (e.g. UQD module with UQD or UQD-LIKE; GENERIC pairs naturally with HALO-LIKE / ADAP / MULTI-UNPIVOTED). |
 | 6 | `files_filter` actually selects the project's raw files and excludes everything else (roster, email-map, screenshots, `*notused*`). |
 | 7 | If `module == "GENERIC"`, `quality_methodology` is set to `"audit"`, `"multi"`, or `"outcome"`. |
@@ -623,7 +690,8 @@ Before returning the JSON, walk through this list. Any **No** is a bug.
 | 12 | `excluded_labels` / `excluded_queues` use the exact strings as they appear in the raw data (case-sensitive). |
 | 13 | Regex patterns escape backslashes for JSON (`\\d`, not `\d`). |
 | 14 | `module == "ADHOC"` ⇒ flag to the user that `mod_<project_id>.py` must also be created. |
-| 15 | The JSON has no embedded comments (`// …` or `/* … */`). |
+| 15 | `module == "AGGREGATE"` ⇒ `module_config.aggregation_levels` is set (only the producible levels) and a reshape module `aggregate_transformers/mod_<project_id>.py` exposing `generate_report(level, combined_df, weekdatestr, project_metadata)` must also be created. |
+| 16 | The JSON has no embedded comments (`// …` or `/* … */`). |
 
 ---
 
@@ -653,6 +721,10 @@ START
  │                          ├── rater vs auditor per label          → quality_methodology=audit
  │                          ├── multi-rater, columns per label      → quality_methodology=multi, data_structure=pivoted
  │                          └── multi-rater, long format            → quality_methodology=multi, data_structure=unpivoted
+ │
+ ├── Pre-aggregated externally, no per-job/per-rater rows?
+ │      └── YES → module=AGGREGATE, dataset_type=ANY (or a matching type)
+ │              └── new aggregate_transformers/mod_<project_id>.py (generate_report per level)
  │
  └── None of the above
         └── module=ADHOC + new mod_<project_id>.py

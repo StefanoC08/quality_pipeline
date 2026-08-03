@@ -676,6 +676,35 @@ overrode `smr-workflow`/`smr-rater-label` on top of an otherwise-normal granular
 `AGGREGATE` generalizes it into a DSL-declared module for projects that have no granular pipeline
 at all.
 
+### Pattern: one file per workflow, workflow identity in the filename
+
+Some sources deliver **one file per workflow per week** and carry the workflow/market identity
+only in the **filename**, not in any column (e.g. a per-market audit export where every row's
+`queue` column is a constant like `"production"`). This is the shape of project
+`a01TR00000hKP4qYAGn1` (WG Search Measurement — Page Quality Eval), whose reshape module
+`mod_a01TR00000hKP4qYAGn1.py` is the reference implementation.
+
+Two consequences shape how the module is written:
+
+- **The engine concatenates and drops the filename.** `aggregate_engine.get_combined_df()` globs
+  a level's `file_pattern` and `pd.concat`s every match into one frame *without* a source-file
+  column — so the passed `combined_df` cannot tell the workflows apart. The module therefore
+  **re-globs the weekly folder itself** (via `pipeline_utils.get_week_folder` + `glob`, reading the
+  same `file_pattern` back out of `module_config`) and emits one row per file, deriving `workflow`
+  from the filename. The engine's `combined_df` is used only as a "there is at least one matching
+  file this week" gate. This mirrors `_load_pattern` in `mod_a01Hs00001q1a2VIAQ.py`.
+- **Omit `sheet_name` on purpose.** With `sheet_name` set, the engine's gate does an *exact* sheet
+  match and a casing/whitespace change in the delivered tab name fails the whole level (zero
+  output). Leaving it unset lets the gate read `sheet[0]` (always present), while the module does
+  its **own robust tab resolution** — normalise (`strip`/`lower`/collapse-spaces), match the target
+  name exactly, then fall back to a `contains` match — and its own robust header normalisation.
+  Put robustness in the module, not in the engine's gate.
+
+Because the source has no contributor/rater identity, such a project declares **only**
+`smr-workflow` and consequently never appears in CQR or the rater-level UQv2 reports — expected,
+not a defect. See the worked recipe in
+[dsl-authoring-guide.md](dsl-authoring-guide.md#95-module-recipe--aggregate).
+
 ---
 
 ## Complete Examples
