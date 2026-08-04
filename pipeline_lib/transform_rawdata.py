@@ -40,48 +40,265 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-# --- Generate report/log info
-def generate_report(folder, rawfile, ingestion_result, project_id, data_week, project_metadata, log):
-    logger.info(f"Generating report for file: {rawfile} | Project: {project_id} | WE: {data_week}")
-    #print(f"Generating ingest report for file: {rawfile} | Project: {project_id} | WE: {data_week}")
-    
-    text = f"Report for file: {rawfile}\n"
+# --- Ingestion report helpers
+#
+# Transformers are free to add any counter they like to their stats dict, so the report
+# can't whitelist key names - it would silently hide the one counter that explains a
+# failure (e.g. 'discarded_invalid_decision'). Instead every counter whose name marks it
+# as a row-drop is picked up by prefix and folded into a full input->output funnel.
+DROP_KEY_PREFIXES = ("skipped_", "discarded_", "rows_skipped_")
 
-    if ingestion_result:
-        text += f"Ingestion successful\n\n"
-    else:
-        text += f"Ingestion FAILED\n\n"
-    text += f"------------------------------\n"
+# Counters that describe the funnel itself rather than a drop reason - shown separately.
+FUNNEL_KEYS = ("rows_before_transformation", "rows_initial", "rows_after_transformation", "rows_final")
+
+# A single reason accounting for at least this share of the input is called out as dominant.
+DOMINANT_DROP_PCT = 50.0
+# Retention below this on a *successful* ingestion still deserves a warning.
+LOW_RETENTION_WARN_PCT = 50.0
+
+REPORT_WIDTH = 78
+
+
+def _as_count(value):
+    """Return value as an int row-count, or None if it isn't a plain integer count."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        if isinstance(value, float) and (pd.isna(value) or value != int(value)):
+            return None
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt_count(value):
+    count = _as_count(value)
+    return f"{count:,}" if count is not None else str(value)
+
+
+def _fmt_pct(part, total):
+    if not total:
+        return "n/a"
+    return f"{(part / total) * 100:.1f}%"
+
+
+def _fmt_bytes(size):
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:,.0f} {unit}" if unit == "B" else f"{value:,.1f} {unit}"
+        value /= 1024
+
+
+def _fmt_value(value, maxlen=280):
+    rendered = value if isinstance(value, str) else json.dumps(value, default=str)
+    rendered = " ".join(str(rendered).split())
+    return rendered if len(rendered) <= maxlen else rendered[: maxlen - 3] + "..."
+
+
+def _section(title):
+    return f"\n--- {title} ".ljust(REPORT_WIDTH, "-") + "\n"
+
+
+def _row_funnel(etl_log, fallback_row_count):
+    """Reconstruct the row funnel from whatever counters the transformer emitted.
+
+    Returns (rows_in, rows_out, drops, unaccounted). `unaccounted` is the number of rows
+    that vanished without any counter claiming them - i.e. a filter in the transformer
+    that drops rows silently. A negative value means the transform expanded rows
+    (unpivoted multi-review data), which is expected for some modules."""
+    rows_in = None
+    for key in ("rows_before_transformation", "rows_initial"):
+        rows_in = _as_count(etl_log.get(key))
+        if rows_in is not None:
+            break
+    if rows_in is None:
+        rows_in = _as_count(fallback_row_count)
+
+    rows_out = None
+    for key in ("rows_after_transformation", "rows_final"):
+        rows_out = _as_count(etl_log.get(key))
+        if rows_out is not None:
+            break
+
+    drops = {}
+    for key, value in etl_log.items():
+        if key.startswith(DROP_KEY_PREFIXES):
+            count = _as_count(value)
+            if count is not None:
+                drops[key] = count
+
+    unaccounted = None
+    if rows_in is not None and rows_out is not None:
+        unaccounted = rows_in - sum(drops.values()) - rows_out
+
+    return rows_in, rows_out, drops, unaccounted
+
+
+def _build_diagnosis(ingestion_result, transform_error, rows_in, rows_out, drops, unaccounted):
+    """Turn the raw counters into actionable notes. Warnings fire on success too - a run
+    that ingests 30% of its rows is a data problem even though nothing 'failed'."""
+    notes = []
+
+    ranked = sorted(drops.items(), key=lambda kv: kv[1], reverse=True)
+    top_reason, top_count = ranked[0] if ranked else (None, 0)
+
+    if rows_out == 0 and top_count and rows_in and top_count >= rows_in:
+        notes.append(
+            f"(!!) EVERY row was rejected by a single filter: '{top_reason}'.\n"
+            f"     A filter that rejects 100% of the input almost always means the source\n"
+            f"     schema or its value taxonomy changed upstream. Diff this file's columns\n"
+            f"     and its distinct values against the last week that ingested cleanly -\n"
+            f"     do not assume the transformer logic broke."
+        )
+    elif top_count and rows_in and (top_count / rows_in) * 100 >= DOMINANT_DROP_PCT:
+        notes.append(
+            f"(!!) Dominant drop reason: '{top_reason}' removed\n"
+            f"     {top_count:,} rows ({_fmt_pct(top_count, rows_in)} of the input)."
+        )
+
+    if unaccounted is not None and unaccounted > 0:
+        notes.append(
+            f"(!) {unaccounted:,} rows were dropped without any counter claiming them - a\n"
+            f"    filter in the transformer removes rows silently. Those rows are invisible\n"
+            f"    to this report; add a stats counter to the module to expose them."
+        )
+    elif unaccounted is not None and unaccounted < 0:
+        notes.append(
+            f"(i) Output has {abs(unaccounted):,} more rows than the funnel accounts for - "
+            f"expected when the module unpivots multi-review data."
+        )
+
+    if ingestion_result and rows_in and rows_out is not None:
+        retention = (rows_out / rows_in) * 100
+        if retention < LOW_RETENTION_WARN_PCT:
+            notes.append(
+                f"(!) Ingestion succeeded but only {retention:.1f}% of source rows survived.\n"
+                f"    Confirm this attrition is expected (sampling / audited subset) and not\n"
+                f"    a mapping gap quietly discarding valid data."
+            )
+
+    if drops.get("skipped_invalid_id"):
+        notes.append(
+            "(!) Rows were excluded for invalid IDs. Check the source export: Excel alters\n"
+            "    long numeric IDs (exponential notation like 6.15886E+13, rounding, trailing\n"
+            "    quotes). Those rows cannot be recovered - the export must be regenerated."
+        )
+    if drops.get("skipped_invalid_datetime"):
+        notes.append("(!) Rows were excluded for unparseable dates - check the source date format.")
+    if drops.get("skipped_invalid_json"):
+        notes.append("(!) Rows were excluded for invalid JSON payloads.")
+
+    if not ingestion_result and not notes:
+        notes.append(
+            f"(!!) Ingestion failed with '{transform_error}' but no row counter explains it.\n"
+            f"     Check the pipeline log for the traceback."
+        )
+
+    return notes
+
+
+# --- Generate report/log info
+def generate_report(folder, rawfile, ingestion_result, project_id, data_week, project_metadata, log,
+                    source_info=None, output_filenames=None, content_weeks=None):
+    logger.info(f"Generating report for file: {rawfile} | Project: {project_id} | WE: {data_week}")
+
+    log = log or {}
+    source_info = source_info or {}
+    etl_log = log.get("etl", {}) or {}
+    project_config = project_metadata.get("project_config", {}) or {}
+
+    transform_error = log.get("transform_error", "None")
+    rows_in, rows_out, drops, unaccounted = _row_funnel(etl_log, log.get("row_count"))
 
     timestamp_report = pd.to_datetime("now", utc=True).strftime("%Y-%m-%d %H:%M:%S %Z")
+    status = "SUCCESS" if ingestion_result else "FAILED"
 
-    text += f"Timestamp: {timestamp_report}\n"
-    text += f"Project ID: {project_id}\n"
-    text += f"------------------------------\n"
-    
-    text += f"Transform Error: {log.get('transform_error', 'None')}\n"
-    text += f"Row count: {log.get('row_count', 'None')}\n"
-    
-    etl_log = log.get("etl", {})
-    skipped_invalid_datetime = etl_log.get('skipped_invalid_datetime', 0)
-    skipped_invalid_id = etl_log.get('skipped_invalid_id', 0)
-    skipped_invalid_json = etl_log.get('skipped_invalid_json', 0)
-    rows_after_transformation = etl_log.get('rows_after_transformation', 0)
+    text = "=" * REPORT_WIDTH + "\n"
+    text += f"INGESTION REPORT - {status}\n"
+    text += "=" * REPORT_WIDTH + "\n"
+    text += f"File           : {rawfile}\n"
+    text += f"Project        : {project_id} - {project_metadata.get('project_name', 'unknown')}\n"
+    text += f"Reporting week : {data_week}\n"
+    text += f"Generated      : {timestamp_report}\n"
 
-    text += f"Skipped rows due to invalid datetime: {skipped_invalid_datetime}\n"
-    text += f"Skipped rows due to invalid ID: {skipped_invalid_id}\n"
-    text += f"Skipped rows due to invalid JSON: {skipped_invalid_json}\n"
-    text += f"Rows after transformation: {rows_after_transformation}\n"
+    # --- Source ---
+    # File mtime and shape are the cheapest schema-drift signal available: a column count
+    # that moved since last week, or an mtime long after the export, both point upstream.
+    text += _section("SOURCE FILE")
+    raw_path = os.path.join(folder, rawfile)
+    try:
+        stat = os.stat(raw_path)
+        text += f"Size           : {_fmt_bytes(stat.st_size)}\n"
+        text += f"Last modified  : {pd.to_datetime(stat.st_mtime, unit='s').strftime('%Y-%m-%d %H:%M:%S')} (local)\n"
+    except OSError as e:
+        text += f"Size           : unavailable ({e.strerror})\n"
+    if source_info.get("rows") is not None:
+        text += f"Shape as read  : {_fmt_count(source_info['rows'])} rows x {source_info.get('columns', '?')} columns\n"
+    text += f"Folder         : {folder}\n"
 
-    if not ingestion_result:
-        if skipped_invalid_json + skipped_invalid_datetime + skipped_invalid_id > 0:
-            text += f"\n------------------------------\n"
-        if skipped_invalid_datetime > 0:
-            text += f"(!) Note: Some rows have invalid datetime entries and were excluded\n"
-        if skipped_invalid_id > 0:
-            text += f"(!) Note: Some rows have invalid IDs and were excluded (check your data source and make sure Excel is not altering them e.g. rounded numbers, exponential notation, etc.)\n"
-        if skipped_invalid_json > 0:
-            text += f"(!) Note: Some rows have invalid JSON entries and were excluded\n"
+    # --- Config ---
+    text += _section("CONFIGURATION")
+    text += f"Module         : {project_config.get('module', 'unknown')}"
+    if etl_log.get("etl_module"):
+        text += f"  (transformer: {etl_log['etl_module']})"
+    text += "\n"
+    text += f"Dataset type   : {project_config.get('dataset_type', 'unknown')}"
+    if project_config.get("dataset_type") == "ANY":
+        text += "   <- header validation disabled for this project"
+    text += "\n"
+    text += f"Base           : {project_metadata.get('project_base', 'unknown')}\n"
+    text += f"Methodology    : {project_metadata.get('project_methodology', 'unknown')}\n"
+
+    # --- Result ---
+    text += _section("RESULT")
+    text += f"Status         : {status}\n"
+    text += f"Transform error: {transform_error}\n"
+    text += f"Rows read      : {_fmt_count(log.get('row_count', 'unknown'))}\n"
+    text += f"Rows in        : {_fmt_count(rows_in) if rows_in is not None else 'unknown'}\n"
+    text += f"Rows out       : {_fmt_count(rows_out) if rows_out is not None else 'unknown'}\n"
+    if rows_in and rows_out is not None:
+        text += f"Retained       : {_fmt_pct(rows_out, rows_in)}  ({rows_in - rows_out:,} rows dropped)\n"
+
+    # --- Attrition funnel ---
+    if drops or unaccounted:
+        text += _section("ROW ATTRITION (largest first)")
+        ranked = sorted(drops.items(), key=lambda kv: kv[1], reverse=True)
+        if unaccounted:
+            ranked.append(("(unaccounted - silent filters)", unaccounted))
+        for reason, count in ranked:
+            marker = ""
+            if rows_in and count > 0 and (count / rows_in) * 100 >= DOMINANT_DROP_PCT:
+                marker = "  <-- DOMINANT"
+            text += f"  {reason:<36} {count:>10,}  {_fmt_pct(count, rows_in) if rows_in else 'n/a':>7}{marker}\n"
+
+    # --- Every remaining transformer stat, verbatim ---
+    shown = set(FUNNEL_KEYS) | set(drops) | {"etl_module"}
+    remaining = {k: v for k, v in etl_log.items() if k not in shown}
+    if remaining:
+        text += _section("TRANSFORMER STATS")
+        for key in sorted(remaining):
+            text += f"  {key:<32} : {_fmt_value(remaining[key])}\n"
+
+    for stage in ("pre_process", "post_process"):
+        if log.get(stage):
+            text += _section(stage.upper().replace("_", "-"))
+            for key, value in log[stage].items():
+                text += f"  {key:<32} : {_fmt_value(value)}\n"
+
+    # --- Outputs ---
+    if output_filenames or content_weeks:
+        text += _section("OUTPUT")
+        for content_week in content_weeks or []:
+            text += f"Content week   : {content_week}\n"
+        for name in output_filenames or []:
+            text += f"Written        : {name}\n"
+
+    # --- Diagnosis ---
+    notes = _build_diagnosis(ingestion_result, transform_error, rows_in, rows_out, drops, unaccounted)
+    if notes:
+        text += _section("DIAGNOSIS")
+        text += "\n".join(notes) + "\n"
 
     timestamp_file = pd.to_datetime("now", utc=True).strftime("%Y%m%d%H%M%S")
     rawfilename = rawfile.rsplit(".", 1)[0]
@@ -118,6 +335,10 @@ def process_file(raw_file_path, project_metadata, data_week):
     
     try:
         df = pu.load_df_from_filepath(raw_file_path)
+
+        # Recorded up-front so the ingest report can show the shape as read even when the
+        # run fails later - a column count that moved since last week is a schema-drift signal.
+        process_file_dict["source_info"] = {"rows": len(df), "columns": len(df.columns)}
 
         if df.empty:
             logger.warning(f"Empty Rawfile: {raw_file_path}")
@@ -286,7 +507,9 @@ def process_item(item):
             project_id=item["project_id"],
             data_week=item["data_week"],
             project_metadata=project_metadata,
-            log=process_item_dict.get("transform_info")
+            log=process_item_dict.get("transform_info"),
+            output_filenames=process_item_dict.get("output_filenames"),
+            content_weeks=process_item_dict.get("content_weeks"),
         )
 
         return result, {
@@ -313,15 +536,18 @@ def process_item(item):
 
     # Generate ingest report
     generate_report(
-            folder=raw_file_folder, 
-            rawfile=raw_filename, 
+            folder=raw_file_folder,
+            rawfile=raw_filename,
             ingestion_result=result,
             project_id=item["project_id"],
             data_week=item["data_week"],
-            project_metadata=project_metadata, 
-            log=process_file_dict.get("transform_info")
+            project_metadata=project_metadata,
+            log=process_file_dict.get("transform_info"),
+            source_info=process_file_dict.get("source_info"),
+            output_filenames=process_file_dict.get("output_filenames"),
+            content_weeks=process_file_dict.get("content_weeks"),
     )
-    
+
     process_item_dict = {
         "transform_info"    : process_file_dict.get("transform_info"),
         "content_weeks"     : process_file_dict.get("content_weeks", ""),

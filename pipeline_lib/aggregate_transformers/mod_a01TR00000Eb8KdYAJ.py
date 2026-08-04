@@ -1,10 +1,13 @@
 """AGGREGATE reshape module for Restricted Topics Classification V4 3PD (a01TR00000Eb8KdYAJ).
 
 Source: weekly "RTC ... WoW ... .xlsx" workbook (tab "Data", see module_config.sheet_name),
-one row per (job, contributor) golden-set evaluation. Each row already carries a per-instance
-score (orig_category_match_rate) and a confusion-matrix classification against the
-auditor-modified label (mTP/mFP/mTN/mFN) - there is no further per-label breakdown to
-aggregate, so this module rolls rows straight up to rater and workflow.
+one row per (job, contributor) golden-set evaluation. Each row carries a confusion-matrix
+classification against the auditor-modified label (mTP/mFP/mTN/mFN) - there is no further
+per-label breakdown to aggregate, so this module rolls rows straight up to rater and workflow.
+
+Scoring is binary accuracy off the confusion matrix (NOT the source's orig_category_match_rate,
+which is deliberately ignored): a job scores 100% when it is TP or TN, 0% when FP or FN, so the
+rolled-up accuracy is (TPs + TNs) / (TPs + TNs + FPs + FNs).
 
 The workbook is cumulative (contains full history to date, not just the current week), so
 every row must be filtered down to the target reporting week before aggregating: WC is the
@@ -21,7 +24,6 @@ import pandas as pd
 WORKFLOW_COLUMN = "queue_name"
 RATER_COLUMN = "contrib_id"
 AUDITOR_COLUMN = "auditor_id"
-SCORE_COLUMN = "orig_category_match_rate"
 TP_COLUMN, FP_COLUMN, TN_COLUMN, FN_COLUMN = "mTP", "mFP", "mTN", "mFN"
 
 
@@ -39,7 +41,6 @@ def _prepare(combined_df, weekdatestr):
 
     df[RATER_COLUMN] = df[RATER_COLUMN].astype(str)
     df[AUDITOR_COLUMN] = df[AUDITOR_COLUMN].astype(str)
-    df[SCORE_COLUMN] = pd.to_numeric(df[SCORE_COLUMN], errors="coerce")
     for col in (TP_COLUMN, FP_COLUMN, TN_COLUMN, FN_COLUMN):
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
     return df
@@ -58,8 +59,11 @@ def _rater_rollup(df):
     rows = []
     for (workflow, rater_id), g in df.groupby([WORKFLOW_COLUMN, RATER_COLUMN]):
         tot_labels = len(g)
-        correct_labels = g[SCORE_COLUMN].sum()
         tp, fp, tn, fn = g[TP_COLUMN].sum(), g[FP_COLUMN].sum(), g[TN_COLUMN].sum(), g[FN_COLUMN].sum()
+        # Binary accuracy: a job scores 1 when TP or TN, 0 when FP or FN. correct_labels is
+        # the count of accurate jobs (TP + TN); the score is accuracy over the confusion total.
+        correct_labels = tp + tn
+        confusion_total = tp + fp + tn + fn
         f1, precision, recall = _f1_precision_recall(tp, fp, fn)
         rows.append({
             "workflow": workflow,
@@ -73,7 +77,7 @@ def _rater_rollup(df):
             "tn_count": tn,
             "fp_count": fp,
             "fn_count": fn,
-            "rater_score": correct_labels / tot_labels if tot_labels else np.nan,
+            "rater_score": correct_labels / confusion_total if confusion_total else np.nan,
             "rater_f1score": f1,
             "rater_precision": precision,
             "rater_recall": recall,
