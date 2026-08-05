@@ -77,6 +77,17 @@ QUEUE_LOOKUP_CACHE_FILE = "queue_lookup_cache.csv"
 QUEUE_LOOKUP_CACHE_FILE_PATH = os.path.join(PIPELINE_ROOT_PATH, OLAP_DIR, QUEUE_LOOKUP_CACHE_FILE)
 
 
+# Objective / Target Lookup Cache (SQLite)
+#
+# Rebuilt from Mode at the start of every pipeline iteration, so it holds no state worth
+# preserving. It deliberately does NOT live under PIPELINE_ROOT_PATH: that tree is
+# SharePoint-synced, and a synced sqlite file risks corruption (the sync can copy the .db
+# mid-transaction and leaves stale lock files behind). Local disk, override with CACHE_DB_PATH.
+CACHE_DB_PATH = os.getenv("CACHE_DB_PATH") or str(
+    Path(__file__).resolve().parent.parent / ".cache" / "objective_cache.sqlite"
+)
+
+
 # PowerBI Refresh Webhook
 PBI_REFRESH_WEBHOOK = os.getenv("PBI_REFRESH_WEBHOOK_URL")
 
