@@ -1,4 +1,5 @@
 import argparse
+import sys
 from pipeline_lib.logging_config import setup_logging
 import pipeline_lib.config as cfg
 import pipeline_lib.pipeline_utils as pu
@@ -52,21 +53,55 @@ setup_logging()
 
 # --- Main function
 def main():
-    parser = argparse.ArgumentParser(description="Run steps of the QUALITY PIPELINE.")
-    group = parser.add_mutually_exclusive_group(required=True)
-    
-    group.add_argument('--auto', action='store_true', help='Run all steps of the pipeline')
-    group.add_argument('--snapshot', action='store_true', help='Only generate the raw data snapshot')
-    group.add_argument('--enqueue', action='store_true', help='Only compare snapshots and enqueue items')
-    group.add_argument('--cache-sync', action='store_true', help='Refresh the Mode-backed lookup caches (objective/target + queue lookup)')
-    group.add_argument('--transform', action='store_true', help='Only transform enqueued items')
-    group.add_argument('--ql', action='store_true', help='Only materialise the QL level tables (Data_Tables)')
-    group.add_argument('--pbi', action='store_true', help='Only refresh Power BI dataset')
-    group.add_argument('--project-sync', action='store_true', help='Flag closed Mercury projects as Deprecated in the masterfile')
+    parser = argparse.ArgumentParser(
+        prog="main.py",
+        description="Incremental ETL pipeline for weekly quality-evaluation exports: ingests raw "
+                     "platform exports into the eval table, derives the QL table ladder, and "
+                     "refreshes Power BI.",
+        epilog=(
+            "Examples:\n"
+            "  python main.py --auto                  Run a full iteration (snapshot, enqueue, transform, ql, pbi)\n"
+            "  python main.py --auto --refresh-cache  Same, refreshing the Mode-backed lookup caches first\n"
+            "  python main.py --cache-sync            Refresh the lookup caches only, without running the pipeline\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    group = parser.add_mutually_exclusive_group()
+
+    group.add_argument('--auto', action='store_true',
+                        help='Run a full pipeline iteration: project status sync, snapshot, enqueue, '
+                             'transform, ql, pbi (in that order). Lookup caches are NOT refreshed '
+                             'unless --refresh-cache is also given.')
+    group.add_argument('--snapshot', action='store_true',
+                        help='Only scan the raw data folders, hash their contents and record a snapshot')
+    group.add_argument('--enqueue', action='store_true',
+                        help='Only diff the last two snapshots and push new/changed files to the transform queue')
+    group.add_argument('--cache-sync', action='store_true',
+                        help='Refresh the Mode-backed lookup caches (objective/target SQLite + queue lookup CSV) '
+                             'standalone, without running any other stage')
+    group.add_argument('--transform', action='store_true',
+                        help='Only transform all enqueued items and write the eval parquet')
+    group.add_argument('--ql', action='store_true',
+                        help='Only materialise the six QL level tables into Data_Tables (parquet + CSV)')
+    group.add_argument('--pbi', action='store_true',
+                        help='Only trigger the Power BI dataset refresh webhook')
+    group.add_argument('--project-sync', action='store_true',
+                        help='Only sync Mercury project statuses into the masterfile (flags closed projects '
+                             'Deprecated; requires Excel + pywin32)')
     parser.add_argument('--refresh-cache', action='store_true',
-                        help='With --auto: refresh the lookup caches at the start of the iteration (default: use cached data)')
+                        help='Only meaningful together with --auto: refresh the lookup caches at the start '
+                             'of the iteration before snapshot/enqueue/transform/ql run (default: reuse the '
+                             'cached data as-is). Ignored by every other flag.')
 
     args = parser.parse_args()
+
+    # No stage flag given (bare `python main.py`; `--help`/`-h` is handled by argparse
+    # itself, which already prints help and exits 0 before we get here): show the full
+    # help and exit cleanly without running any pipeline stage.
+    stage_flags = ('auto', 'snapshot', 'enqueue', 'cache_sync', 'transform', 'ql', 'pbi', 'project_sync')
+    if not any(getattr(args, flag) for flag in stage_flags):
+        parser.print_help()
+        sys.exit(0)
 
     print("QUALITY PIPELINE - Iteration Started")
 
