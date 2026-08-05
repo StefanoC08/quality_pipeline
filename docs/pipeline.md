@@ -1,8 +1,34 @@
 # Quality Pipeline — Technical Documentation
 
+> **AGGIORNAMENTO 2026-08 (refactor QL)** — parti di questo documento sono superate. Le fonti che
+> vincono su questo file in caso di conflitto: `CLAUDE.md` e `docs/project-objective-plan.md`
+> (riquadro di aggiornamento in testa). In sintesi:
+> - Il layer report legacy è stato **rimosso**: niente più `olap_sync.py`, `sql/queryrun.py`, i ~30
+>   template `smr-*`/`uqv2-*`/`dmp-*`, il parquet legacy in `Data_Transformed/` (congelato, non più
+>   scritto), CQR e SPOTCHECK. I CSV già scritti in `OLAP_Export/Export` restano per il dashboard
+>   attuale (congelato); solo i progetti AGGREGATE continuano a scriverci.
+> - Il nuovo output è la **scala QL**: 6 tabelle settimanali (label, job, contributor,
+>   objective=market, workflow=segment, project) derivate dalla tabella **eval** (ex "UQv2", ora
+>   livello 0 della scala, solo parquet, file `*_ql-eval.parquet`) via `pipeline_lib/sql/levels/`,
+>   scritte in doppio formato sotto `Data_Tables/{parquet,csv}/`.
+> - **Registro e root nuovi (2026-08-05)**: `PIPELINE_ROOT_PATH=c:\quality_pipeline` (junction
+>   SharePoint) con `project_master_list.xlsx` alla radice (segment espliciti,
+>   `pipeline_full_segment_id` = `<mercury>-<seg>`, niente `_project_target`);
+>   `RAWDATA_ROOT_PATH=c:\quality_raw_data` (cartelle `<mercury>-<seg>_<nome_pulito>_<segment_name>`,
+>   cioè prefisso = pipeline_project_id; formato id validato dal loader, righe malformate escluse).
+>   Moduli dedicati: `mod_<pipeline_project_id>_<Codename>.py` (trattino ok, si carica via importlib).
+>   Gli alberi vecchi (c:\dashboard, c:\rawdata) sono storia congelata.
+> - Stage: `--auto` = snapshot → enqueue → objective-sync → transform → **ql** → pbi. La coda usa la
+>   colonna `ql_sync`.
+> - Nuove aree sotto `PIPELINE_ROOT`: `Data_Tables/` e `Pipeline_State/{queues,cache,logs}`
+>   (attiva con `USE_PIPELINE_STATE=1` dopo aver copiato i file di stato — vedi il docstring di
+>   `pipeline_lib/config.py` per la procedura di migrazione).
+> - Correzioni a questo documento: il log è in `Data_Process/pipeline.log` (non `Data_Process/logs/`),
+>   il default del `segment` per progetti senza suffisso è `"0"` (non `"1"`).
+
 ## Overview
 
-The Quality Pipeline is a modular, incremental ETL system that ingests raw quality-evaluation data (audits, multi-reviews, rubric-based assessments), transforms it into a standardized schema, generates OLAP reports, and exports a consolidated Contributor Quality Report (CQR) for Power BI consumption.
+The Quality Pipeline is a modular, incremental ETL system that ingests raw quality-evaluation data (audits, multi-reviews, rubric-based assessments), transforms it into the standardized UQv2 schema and derives the QL level tables (parquet + CSV) for Power BI consumption.
 
 The pipeline is driven entirely by a central project registry (`project_masterfile.xlsx`) and a JSON-based DSL embedded within it that instructs each transformation module how to read and normalise every project's raw data. See [dsl-reference.md](dsl-reference.md) for the full DSL specification.
 
@@ -23,8 +49,10 @@ quality_pipeline/
 │   ├── pipeline_utils.py                # Shared utilities
 │   ├── queues.py                        # CSV-backed queue managers
 │   ├── rawdata_fetch.py                 # Snapshot generation and comparison
-│   ├── transform_rawdata.py             # Transformation orchestration
-│   ├── olap_sync.py                     # OLAP report generation
+│   ├── transform_rawdata.py             # Transformation orchestration (+ objective freezing)
+│   ├── ql_sync.py                       # QL level-table materialisation (Data_Tables)
+│   ├── objective_cache.py               # SQLite cache of Mode objective/market/target mappings
+│   ├── mode_client.py                   # Canonical Mode Analytics REST client
 │   ├── powerbi.py                       # Power BI webhook trigger
 │   │
 │   ├── project_transformers/
@@ -35,17 +63,16 @@ quality_pipeline/
 │   │   ├── mod_cvs.py                   # CVS transformer
 │   │   ├── mod_uqd.py                   # UQD transformer
 │   │   ├── mod_gala.py                  # GALA transformer
-│   │   ├── mod_spotcheck.py             # Spotcheck transformer
 │   │   └── mod_<project_id>.py          # Ad-hoc per-project transformers (ADHOC module)
 │   │
 │   └── sql/
-│       ├── queryrun.py                  # DuckDB template executor
-│       ├── smr_workflow_{base}.sql      # Workflow-level summary queries
-│       ├── smr_rater_label_{base}.sql   # Rater × label summary queries
-│       ├── smr_job_label_{base}.sql     # Job × label summary queries
-│       ├── smr_rubric_analysis_halo.sql # Rubric analysis (HALO only)
-│       ├── smr_error_contribution_{base}.sql
-│       └── dmp_job_incorrect_{base}.sql
+│       ├── TOFIX_query_map_info.py      # (broken by the refactor) reads the frozen legacy parquet
+│       ├── mode/                        # Mode Analytics queries for the objective cache (A/B/C)
+│       └── levels/                      # QL table ladder
+│           ├── runner.py                # Strict renderer + DuckDB assembly
+│           ├── fact_{base}.sql          # Post-consensus fact, one per base
+│           ├── fact_job.sql             # Shared job-grain intermediate
+│           └── level_{level}.sql        # 6 shared, base-agnostic projections
 │
 ```
 

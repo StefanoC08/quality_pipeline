@@ -78,7 +78,6 @@ Declares the expected column layout of the raw files. The pipeline validates thi
 | `"HALO"` | `SRT Annotator ID`, `Vendor Auditor ID`, `SRT Job ID`, `Time (PT)`, `Vendor Tag` |
 | `"GALA"` | `annotator_id`, `auditor_id`, `task_id`, `task_name`, `audit_status`, `rubric_answer`, `QA_score`, `original_submission_time` |
 | `"ADAP"` | `_unit_id`, `_created_at`, `_worker_id`, `_tainted`, `_channel` |
-| `"SPOTCHECK"` | `project_id`, `queue`, `job_id`, `actor_id`, `review_date`, `label`, `ground_truth`, `is_spotcheck` |
 | `"UQD"` | `actor_id`, `quality_actor_id`, `job_id`, `review_ds`, `queue_name`, `decision_data`, `quality_decision_data`, `extracted_label` |
 | `"CVS"` | `sample_ds`, `entity_id`, `rater_id`, `routing_name`, `rater_decision_data`, `auditor_decision_data`, `confusion_type`, `config` |
 | `"UQD-LIKE"` | `actor_id`, `decision_data`, `decision_id`, `job_final_derived_state`, `job_id`, `last_review_ds`, `queue_name` |
@@ -100,7 +99,6 @@ Selects which Python transformer module processes this project's data.
 | `"UQD"` | `mod_uqd.py` | UQD platform exports |
 | `"CVS"` | `mod_cvs.py` | Comparative Vote Survey exports |
 | `"GALA"` | `mod_gala.py` | GALA rubric audit exports |
-| `"SPOTCHECK"` | `mod_spotcheck.py` | Spotcheck QA exports |
 | `"ADHOC"` | `mod_<project_id>.py` | Per-project custom transformer (dynamically loaded) |
 | `"AGGREGATE"` | `aggregate_transformers/mod_<project_id>.py` | Per-project reshape of externally pre-aggregated metrics (no granular data, bypasses UQv2 entirely) |
 
@@ -578,18 +576,12 @@ Processes GALA rubric audit exports. The `dataset_type` must be `"GALA"`.
 
 ---
 
-## Module: SPOTCHECK
+## Module: SPOTCHECK — REMOVED (2026-08)
 
-Processes spot-check QA exports. The `dataset_type` must be `"SPOTCHECK"`. Input is an Excel file with a `spotcheck_data` sheet; if that sheet is absent, the first sheet is used.
-
-```json
-{
-  "files_filter":  { "ends_with": ".xlsx" },
-  "dataset_type":  "SPOTCHECK",
-  "module":        "SPOTCHECK",
-  "module_config": { }
-}
-```
+The SPOTCHECK module was removed from the pipeline (no project, active or deprecated, used it —
+census of 2026-07-09). `mod_spotcheck.py`, the dispatcher entry and the `"SPOTCHECK"`
+`DATASET_HEADER` shape are gone; the code is recoverable from git history. The `spotcheck_data`
+Excel sheet fallback in `load_df_from_filepath()` remains (it is generic load behaviour).
 
 ---
 

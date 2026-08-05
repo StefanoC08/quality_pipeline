@@ -1,9 +1,56 @@
 # Project Objective — nuova gerarchia di report (design)
 
-> Branch `refactor_project_objective`. Documento di design, **non ancora implementato**.
-> Lavoro **additivo**: le ~30 tabelle/CSV attuali restano invariate (byte-identiche) e verranno
-> deprecate in un secondo momento. Vedi anche `docs/refactor-plan.md` §4 (UQA), di cui questo
+> Branch `refactor_project_objective`. Vedi anche `docs/refactor-plan.md` §4 (UQA), di cui questo
 > lavoro è l'anticipo concreto.
+
+---
+
+## AGGIORNAMENTO 2026-08-05 — scala a 6 livelli, implementata (leggere prima del resto)
+
+Il design sottostante è stato **implementato con emendamenti** decisi dall'utente. Dove questo
+riquadro contraddice le sezioni successive, vale il riquadro.
+
+1. **Sei livelli, non cinque** (§1 superata). La scala implementata (`pipeline_lib/sql/levels/`):
+   label → job → contributor → **project_objective (= market, un unico livello: la mappa 1:1 della
+   cache B rende `market` un attributo denormalizzato della riga objective)** → **workflow
+   (= segment: il masterfile ha una riga per project-segment; chiave = `pipeline_project_id` col
+   suffisso `n<digit>`)** → **project (chiave = id spogliato del suffisso via `r'n[0-9]$'`,
+   equivalente a `mercury_project_id`; aggrega ATTRAVERSO le righe masterfile — il runner unisce i
+   parquet dei segment sibling della stessa base)**.
+2. **`workflow` cambia significato** (§10 #6 chiusa): nella scala QL "workflow" è il segment. La
+   colonna UQv2 `workflow` (queue, o market per i progetti workflow_map) si chiama
+   **`audit_queue_name`** nelle tabelle nuove: attributo ai livelli 1–2, mai in chiave, e
+   `audit_queues_distinct` ai livelli 3–6.
+3. **Niente doppio binario** (premessa "additivo/byte-identico" superata): il layer legacy (~30
+   template, olap_sync, queryrun, parquet legacy, CQR, SPOTCHECK) è stato **rimosso dal repo**; il
+   dashboard attuale è congelato sui CSV già scritti e il nuovo nasce sulle tabelle QL.
+4. **Output** (§6 superata): area nuova `Data_Tables/{parquet,csv}/<owner>/<week>/
+   <owner>_<week>_ql-<level>.{parquet,csv}` — doppio formato, niente base nel filename (le
+   proiezioni sono condivise tra le basi). Stage `--ql`, colonna coda `ql_sync`
+   (true/failed/no_parquet/aggregate/skipped_backfill), reset con `reset_ql_sync`.
+5. **Nessun backfill** (§10 #8 decisa): le tabelle QL partono dalle settimane trasformate dopo il
+   deploy (`utils/ql_mark_backfill_skipped.py` marca lo storico); recupero mirato via
+   `reset_ql_sync(item_ids=...)`.
+6. **Stato di avanzamento**: §9 passi 1–4 fatti (cache+stage, colonne congelate a transform time
+   con check A-vs-B, fact post-consensus per le 4 basi, 6 proiezioni, stage `--ql` cablato in
+   `--auto`). Mancano: testo delle 3 query Mode (finché `<<FILL IN>>`, tutto risolve UNMAPPED) e il
+   percorso pre-aggregato (§5, AGGREGATE ancora sul flusso vecchio).
+7. **Rinomina (2026-08-05)**: lo schema canonico "UQv2 / Universal Quality V2" si chiama ora
+   **eval** — è il livello 0 della scala (tabella a massima granularità, una riga per valutazione),
+   solo parquet (niente CSV, per spazio), file `*_ql-eval.parquet` nello stesso ramo
+   `Data_Tables\parquet` delle altre tabelle. Nel codice: `EVAL_DTYPES`, `convert_to_eval`,
+   `EVAL_PARQUET_DIR_PATH`. Dove questo documento dice "UQv2" leggi "eval".
+8. **Risoluzione contributor→objective a cascata (2026-08-05)**: la cache A monolitica è
+   sostituita da 4 tabelle (registry project→objectives, srt→cta, cta→assegnazioni,
+   rating_queue→objective; query in `pipeline_lib/sql/mode/`, slot 0-3) e dalla black-box
+   `ObjectiveResolver`: input `(project, rater, queue_name)`, cascata queue →
+   progetto-mono-objective → assegnazione-unica-del-contributor → UNMAPPED (con regola
+   esplicativa: ambiguous / unknown_rater / no_data / no_cache). Il §4.1 (check A-vs-B) e la
+   semantica di congelamento restano invariati; il freezing ora usa la queue_name della riga.
+9. **Registro nuovo (2026-08-05)**: `project_master_list.xlsx` modella i segment esplicitamente
+   (`_mercury_project_id`, `_pipeline_segment`, `_pipeline_full_segment_id` = `<mercury>-<seg>`);
+   `_project_target` non esiste più (la cache C è la sorgente dei target). Il livello project è
+   keyato su `mercury_project_id`, niente più regex `n[0-9]$`.
 
 ---
 

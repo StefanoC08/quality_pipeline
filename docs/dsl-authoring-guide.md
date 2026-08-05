@@ -48,7 +48,6 @@ file belongs to. The answer determines both `dataset_type` and (almost always)
 | UQD platform export (has `actor_id`, `decision_data`, `quality_decision_data`) | `UQD` | `UQD` |
 | UQD-like export (has `actor_id`, `decision_data`, `last_review_ds`) | `UQD-LIKE` | `UQD` |
 | CVS export (has `sample_ds`, `entity_id`, `rater_decision_data`) | `CVS` | `CVS` |
-| Spotcheck Excel (has `actor_id`, `is_spotcheck`, sheet `spotcheck_data`) | `SPOTCHECK` | `SPOTCHECK` |
 | ADAP unit export (has `_unit_id`, `_worker_id`, `_channel`) | `ADAP` | `GENERIC` or `ADHOC` |
 | HALO-like custom (has `Annotator ID`, `Annotation Job ID`, `Is Job Successful?`) | `HALO-LIKE` | `GENERIC` |
 | Long-format multi-review (has `job_id`, `reviewer_id`, `question`, `answer`) | `MULTI-UNPIVOTED` | `GENERIC` |
@@ -70,7 +69,6 @@ Ask (or infer from the project's purpose):
 | **Audit (per-label)** | Auditor's response is compared against rater's response per label | Audits in CVS / UQD / GENERIC |
 | **Multi-review** | Multiple raters answer; no auditor | UQD / GENERIC multi |
 | **Outcome / pass-fail** | One column states whether the job passed | HALO-like simple QA |
-| **Spot-check** | Reviewer revises rater's answer per label | SPOTCHECK |
 
 The methodology drives `module_config.quality_methodology` (for GENERIC / UQD /
 CVS) and the project's `_project_base` masterfile column (`halo` / `multi` /
@@ -529,9 +527,9 @@ audit methodology (auditor is encoded inside the JSON).
 
 ---
 
-## 8. Module Recipe — `GALA` and `SPOTCHECK`
+## 8. Module Recipe — `GALA`
 
-Both are near-zero-config.
+Near-zero-config.
 
 ### GALA
 
@@ -549,24 +547,8 @@ GALA auto-detects info columns and rubric. Optional keys mirror HALO:
 `rubric`. GALA filters rows to keep only `auditor_organization` containing
 "Appen" and drops rows where `auditor_id == rater_id`.
 
-### SPOTCHECK
-
-```json
-{
-  "files_filter":  { "ends_with": ".xlsx" },
-  "dataset_type":  "SPOTCHECK",
-  "module":        "SPOTCHECK",
-  "module_config": {
-    "binary_labels": [],
-    "label_weights": {}
-  }
-}
-```
-
-SPOTCHECK reads an Excel file from sheet `spotcheck_data` (falling back to
-sheet 0). Long format: one row per (job, label). Default column names:
-`actor_id`, `reviewer_id`, `actor_answer`, `reviewer_answer`, `job_id`,
-`job_date`, `queue`, `label`. Override via `info_columns` if needed.
+> SPOTCHECK was removed from the pipeline (2026-08): no project ever used it. The code is
+> recoverable from git history.
 
 ---
 
@@ -678,8 +660,8 @@ Before returning the JSON, walk through this list. Any **No** is a bug.
 |---|---|
 | 1 | Top-level keys are exactly `files_filter`, `dataset_type`, `module`, `module_config`. |
 | 2 | The JSON parses with `json.loads` — no trailing commas, no single quotes, no Python `True`/`False`/`None`. |
-| 3 | `dataset_type` value appears in `DATASET_HEADER` (one of: HALO, GALA, ADAP, SPOTCHECK, UQD, CVS, UQD-LIKE, HALO-LIKE, MULTI-UNPIVOTED) — or the sentinel `ANY` for an `AGGREGATE` project whose pre-aggregated header matches none of them. |
-| 4 | `module` is one of HALO, GENERIC, UQD, CVS, GALA, SPOTCHECK, ADHOC, AGGREGATE. |
+| 3 | `dataset_type` value appears in `DATASET_HEADER` (one of: HALO, GALA, ADAP, UQD, CVS, UQD-LIKE, HALO-LIKE, MULTI-UNPIVOTED, MAHOGANY, QF, FALCON_NOTES) — or the sentinel `ANY` for an `AGGREGATE` project whose pre-aggregated header matches none of them. |
+| 4 | `module` is one of HALO, GENERIC, UQD, CVS, GALA, ADHOC, AGGREGATE. |
 | 5 | `dataset_type` is compatible with `module` (e.g. UQD module with UQD or UQD-LIKE; GENERIC pairs naturally with HALO-LIKE / ADAP / MULTI-UNPIVOTED). |
 | 6 | `files_filter` actually selects the project's raw files and excludes everything else (roster, email-map, screenshots, `*notused*`). |
 | 7 | If `module == "GENERIC"`, `quality_methodology` is set to `"audit"`, `"multi"`, or `"outcome"`. |
@@ -715,7 +697,6 @@ START
  │
  ├── Is it GALA, ADAP, or a HALO-like custom export?
  │      ├── GALA           → module=GALA, dataset_type=GALA, module_config={}
- │      ├── SPOTCHECK xlsx → module=SPOTCHECK, dataset_type=SPOTCHECK
  │      └── Custom         → module=GENERIC, dataset_type=HALO-LIKE/ADAP/MULTI-UNPIVOTED
  │                          ├── pass/fail column                    → quality_methodology=outcome
  │                          ├── rater vs auditor per label          → quality_methodology=audit

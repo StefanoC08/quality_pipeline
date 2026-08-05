@@ -16,7 +16,7 @@ This repository provides a robust, script-driven pipeline for automating the tra
 - **Automated raw data scanning and snapshotting**
 - **Transformation and enrichment of raw data using project-specific logic**
 - **Queue-based management of data processing stages**
-- **OLAP export and Power BI refresh integration**
+- **QL level tables (6 granularities, parquet + CSV) and Power BI refresh integration**
 - **Configurable via environment and config files**
 - **Extensible transformer modules for new project types**
 
@@ -30,8 +30,9 @@ This repository provides a robust, script-driven pipeline for automating the tra
 - `requirements.txt`  
   Lists all Python dependencies required for the pipeline.
 
-- `folderpath.env.local`  
-  Environment variable file for local configuration (paths, secrets, etc).
+- `.env`  
+  Environment variable file for local configuration (paths, secrets, etc). The legacy
+  name `folderpath.env.local` is still read as a fallback.
 
 - `pipeline_lib/`  
   Core library for the pipeline, containing:
@@ -39,7 +40,9 @@ This repository provides a robust, script-driven pipeline for automating the tra
   - `logging_config.py` – Sets up rotating file logging for the pipeline.
   - `rawdata_fetch.py` – Scans raw data folders, generates snapshots, and manages the snapshot queue.
   - `transform_rawdata.py` – Transforms enqueued raw data using project-specific logic.
-  - `olap_sync.py` – Handles OLAP export logic and report generation.
+  - `ql_sync.py` – Derives the QL level tables (label → job → contributor → objective → workflow → project) into `Data_Tables/`.
+  - `objective_cache.py` – Local SQLite cache of the Mode-sourced objective/market/target mappings.
+  - `sql/levels/` – DuckDB fact derivations (per base) and shared level projections + `runner.py`.
   - `powerbi.py` – Triggers Power BI dataset refresh via webhook.
   - `queues.py` – Implements CSV-based queue managers for tracking pipeline state.
   - `pipeline_utils.py` – Utility functions for loading project metadata, filtering, and more.
@@ -52,8 +55,8 @@ This repository provides a robust, script-driven pipeline for automating the tra
 - `sql_client.py`  
   Streamlit-based SQL client for querying Parquet data with DuckDB.
 
-- `pipeline_lib/sql/`  
-  SQL query templates and logic for OLAP export and reporting.
+- `pipeline_lib/sql/levels/`  
+  DuckDB templates for the QL level tables (per-base fact derivations + shared projections) and their runner.
 
 ---
 
@@ -65,7 +68,7 @@ This repository provides a robust, script-driven pipeline for automating the tra
    ```
 
 2. **Configure environment variables:**
-   - Copy or edit `folderpath.env.local` to set paths such as `RAWDATA_ROOT_PATH` and `PIPELINE_ROOT_PATH`.
+   - Copy or edit `.env` to set paths such as `RAWDATA_ROOT_PATH` and `PIPELINE_ROOT_PATH`.
 
 3. **Set up required directory structure:**
    - The pipeline expects the following structure (see `pipeline_lib/config.py` for details):
@@ -76,18 +79,15 @@ This repository provides a robust, script-driven pipeline for automating the tra
          WE <yyyy.mm.dd>/
            ...
      PIPELINE_ROOT_PATH/
-       Data_Process/
-         queues/
-         logs/
-       Data_Transformed/
-         Parquet/
-           <projectid>_<project-name>/
-             <yyyy-mm-dd>/
+       Data_Tables/                       # QL level tables (parquet/ + csv/)
+       Pipeline_State/                    # queues, cache, logs (active with USE_PIPELINE_STATE=1)
+       Data_Process/                      # legacy state location (default until migration)
+       UniversalQualityV2/
+         <projectid>/<yyyy-mm-dd>/
        OLAP_Export/
-         <projectid>_<project-name>/
-           <yyyy-mm-dd>/
          project_masterfile.xlsx
          snapshot_rawdata_folders.csv
+         Export/                          # frozen legacy reports + AGGREGATE CSVs
      ```
 
 ---
@@ -102,12 +102,14 @@ python main.py --auto
 
 #### Main pipeline options (from `main.py`):
 
-- `--auto`      Run all steps of the pipeline
-- `--snapshot`  Only generate the raw data snapshot
-- `--enqueue`   Only compare last snapshots and enqueue new items
-- `--transform` Only transform enqueued items
-- `--olap`      Only sync OLAP exports
-- `--pbi`       Only refresh Power BI dataset
+- `--auto`            Run all steps of the pipeline (snapshot → enqueue → objective-sync → transform → ql → pbi)
+- `--snapshot`        Only generate the raw data snapshot
+- `--enqueue`         Only compare last snapshots and enqueue new items
+- `--objective-sync`  Only rebuild the objective/target lookup cache from Mode
+- `--transform`       Only transform enqueued items
+- `--ql`              Only materialise the QL level tables into Data_Tables
+- `--pbi`             Only refresh Power BI dataset
+- `--project-sync`    Flag closed Mercury projects as Deprecated in the masterfile
 
 ### Example: Generate only the raw data snapshot
 
