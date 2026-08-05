@@ -1,12 +1,21 @@
-"""Project-objective and target lookup cache.
+"""Project-objective and target lookup cache + the objective resolution black box.
 
-Three mappings, all sourced from Mode Analytics and materialised into a small local
+Six mappings, all sourced from Mode Analytics and materialised into a small local
 SQLite database that is rebuilt at the start of every pipeline iteration:
 
-  A. contributor -> project_objective   (which objective a rater/contributor belongs to)
-  B. market      <-> project_objective  (1:1 within a project; entry point for data that
-                                         arrives already aggregated)
-  C. project_objective -> target        (the goal used to compute "raters above target")
+  A0. project      -> its project_objectives  (registry; drives the single-objective shortcut)
+  A1. srt_id       -> cta_id                  (rater_id in quality data -> unique contributor)
+  A2. cta_id       -> objective assignments   (a contributor can have many, across projects)
+  A3. rating_queue -> project_objective       (most specific signal, project-scoped)
+  B.  market      <-> project_objective       (1:1 within a project; entry point for data
+                                               that arrives already aggregated)
+  C.  project_objective -> target             (the goal used to compute "raters above target")
+
+Contributor resolution is NOT a single lookup but a waterfall, encapsulated by
+ObjectiveResolver (the black box): input (project_id, rater_id, rating_queue_name),
+output (objective_id, objective_name, rule) where `rule` names the step that decided:
+queue -> single_objective -> contributor -> unmapped_*. Fast (per-project dicts loaded
+once, memoised resolutions) and transparent (rule counts flow into ingestion reports).
 
 Design notes (see docs/project-objective-plan.md):
   * The database is EPHEMERAL and LOCAL. It is not under PIPELINE_ROOT_PATH because that
@@ -17,9 +26,11 @@ Design notes (see docs/project-objective-plan.md):
     mapping at all - which would silently send every row to UNMAPPED.
   * Lookups never hit Mode. They only read the local database.
 
-The SQL for the three queries is not filled in yet: each query only has to return the
-column aliases declared in the specs below, so the queries can be dropped in without
-touching any other code.
+The SQL lives in pipeline_lib/sql/mode/ (one file per cache table, contract documented
+there): each query only has to return the column aliases declared in the specs below,
+so a query can be swapped without touching any other code. NOTE: cache tables are keyed
+by MERCURY project id - the warehouse does not know the pipeline's segments; every
+entry point accepts the pipeline id (<mercury>-<segment>) and derives the mercury key.
 """
 from __future__ import annotations
 
@@ -27,6 +38,7 @@ import logging
 import os
 import sqlite3
 from dataclasses import dataclass
+from pathlib import Path
 
 import pandas as pd
 
@@ -36,6 +48,9 @@ from pipeline_lib.mode_client import ModeClient, ModeQueryError
 logger = logging.getLogger(__name__)
 
 DB_PATH = cfg.CACHE_DB_PATH
+
+# Folder hosting the Mode Analytics queries that populate the cache.
+MODE_SQL_DIR = Path(__file__).resolve().parent / "sql" / "mode"
 
 # Value used when a mapping cannot be resolved. A first-class bucket, never a dropped row:
 # the project level stays the exact sum of its objectives and the coverage gap is visible.
@@ -57,62 +72,70 @@ class CacheSpec:
     table: str
     columns: tuple[str, ...]
     key_columns: tuple[str, ...]
-    sql: str
+    sql_file: str  # filename under pipeline_lib/sql/mode/
     query_index: int = 0
     numeric_columns: tuple[str, ...] = ()
 
+    def load_sql(self) -> str:
+        return (MODE_SQL_DIR / self.sql_file).read_text(encoding="utf-8")
 
-SPEC_CONTRIBUTOR = CacheSpec(
-    name="contributor -> objective",
-    table="contributor_objective",
-    columns=("contributor_id", "pipeline_project_id", "project_objective_id", "project_objective_name"),
-    key_columns=("pipeline_project_id", "contributor_id"),
+
+SPEC_PROJECT_OBJECTIVE = CacheSpec(
+    name="project -> objectives (registry)",
+    table="project_objective",
+    columns=("mercury_project_id", "project_objective_id", "project_objective_name"),
+    key_columns=("mercury_project_id", "project_objective_id"),
     query_index=0,
-    sql=f"""
--- {SQL_TODO_MARKER}: contributor -> project_objective
--- Must return: contributor_id, pipeline_project_id, project_objective_id, project_objective_name
-SELECT NULL AS contributor_id,
-       NULL AS pipeline_project_id,
-       NULL AS project_objective_id,
-       NULL AS project_objective_name
-""",
+    sql_file="project_objective.sql",
+)
+
+SPEC_SRT_CTA = CacheSpec(
+    name="srt -> cta",
+    table="srt_cta",
+    columns=("srt_id", "cta_id"),
+    key_columns=("srt_id",),
+    query_index=1,
+    sql_file="srt_cta.sql",
+)
+
+SPEC_CTA_OBJECTIVE = CacheSpec(
+    name="cta -> objective assignments",
+    table="cta_objective",
+    columns=("cta_id", "mercury_project_id", "project_objective_id", "project_objective_name"),
+    key_columns=("cta_id", "mercury_project_id", "project_objective_id"),
+    query_index=2,
+    sql_file="cta_objective.sql",
+)
+
+SPEC_QUEUE = CacheSpec(
+    name="rating queue -> objective",
+    table="queue_objective",
+    columns=("mercury_project_id", "rating_queue_name", "project_objective_id", "project_objective_name"),
+    key_columns=("mercury_project_id", "rating_queue_name"),
+    query_index=3,
+    sql_file="queue_objective.sql",
 )
 
 SPEC_MARKET = CacheSpec(
     name="market -> objective",
     table="market_objective",
-    columns=("pipeline_project_id", "market", "project_objective_id", "project_objective_name"),
-    key_columns=("pipeline_project_id", "market"),
-    query_index=1,
-    sql=f"""
--- {SQL_TODO_MARKER}: market <-> project_objective (1:1 within a project)
--- Must return: pipeline_project_id, market, project_objective_id, project_objective_name
-SELECT NULL AS pipeline_project_id,
-       NULL AS market,
-       NULL AS project_objective_id,
-       NULL AS project_objective_name
-""",
+    columns=("mercury_project_id", "market", "project_objective_id", "project_objective_name"),
+    key_columns=("mercury_project_id", "market"),
+    query_index=4,
+    sql_file="market_objective.sql",
 )
 
 SPEC_TARGET = CacheSpec(
     name="objective -> target",
     table="objective_target",
-    columns=("pipeline_project_id", "project_objective_id", "target"),
-    key_columns=("pipeline_project_id", "project_objective_id"),
+    columns=("mercury_project_id", "project_objective_id", "target"),
+    key_columns=("mercury_project_id", "project_objective_id"),
     numeric_columns=("target",),
-    query_index=2,
-    sql=f"""
--- {SQL_TODO_MARKER}: project_objective -> target goal
--- Must return: pipeline_project_id, project_objective_id, target
--- `target` is expected on the same 0-1 scale as _project_target in the masterfile;
--- values above 1 are treated as percentages and divided by 100 (see _normalise_target).
-SELECT NULL AS pipeline_project_id,
-       NULL AS project_objective_id,
-       NULL AS target
-""",
+    query_index=5,
+    sql_file="objective_target.sql",
 )
 
-SPECS = (SPEC_CONTRIBUTOR, SPEC_MARKET, SPEC_TARGET)
+SPECS = (SPEC_PROJECT_OBJECTIVE, SPEC_SRT_CTA, SPEC_CTA_OBJECTIVE, SPEC_QUEUE, SPEC_MARKET, SPEC_TARGET)
 
 
 # ── Normalisation ───────────────────────────────────────────────────────────
@@ -134,10 +157,33 @@ def _norm_id(value) -> str | None:
     return s
 
 
+def _mercury_of(project_id) -> str | None:
+    """The mercury project id of a pipeline identity.
+
+    The cache tables are keyed by MERCURY project id (the warehouse does not know the
+    pipeline's segments), while callers pass the pipeline id <mercury>-<segment>.
+    Accepts either form."""
+    norm = _norm_id(project_id)
+    if norm is None:
+        return None
+    mercury, sep, segment = norm.rpartition("-")
+    if sep and segment.isdigit():
+        return mercury
+    return norm
+
+
 def _norm_market(value) -> str | None:
     if value is None or pd.isna(value):
         return None
     s = str(value).strip().upper()
+    return s or None
+
+
+def _norm_queue(value) -> str | None:
+    """Queue names are matched case-insensitively with collapsed whitespace."""
+    if value is None or pd.isna(value):
+        return None
+    s = " ".join(str(value).split()).lower()
     return s or None
 
 
@@ -174,6 +220,8 @@ def _write_table(conn: sqlite3.Connection, spec: CacheSpec, df: pd.DataFrame) ->
             out[col] = out[col].map(_normalise_target)
         elif col == "market":
             out[col] = out[col].map(_norm_market)
+        elif col == "rating_queue_name":
+            out[col] = out[col].map(_norm_queue)
         else:
             out[col] = out[col].map(_norm_id)
 
@@ -193,15 +241,20 @@ def refresh_cache(force: bool = False) -> bool:
     All-or-nothing: on any failure the existing database is left untouched and the run
     continues on the previous (stale) mapping.
     """
-    pending = [s for s in SPECS if SQL_TODO_MARKER in s.sql]
-    if pending and not force:
-        names = ", ".join(s.name for s in pending)
-        print(f"[objective_cache] SKIPPED: SQL not provided yet for: {names}")
-        logger.warning("Objective cache refresh skipped - SQL still a placeholder for: %s", names)
+    sql_by_table = {s.table: s.load_sql() for s in SPECS}
+    pending = {s.table for s in SPECS if SQL_TODO_MARKER in sql_by_table[s.table]}
+    if pending:
+        names = ", ".join(s.name for s in SPECS if s.table in pending)
+        print(f"[objective_cache] NOTE: SQL still a placeholder for: {names} -> empty table(s)")
+        logger.warning("Objective cache: placeholder SQL for %s - building empty table(s)", names)
+    if pending == {s.table for s in SPECS} and not force:
+        print("[objective_cache] SKIPPED: every query is still a placeholder")
         return False
 
-    report_token = os.getenv("MODE_OBJECTIVE_REPORT_TOKEN") or os.getenv("MODE_REPORT_TOKEN", "")
-    client = ModeClient(report_token, label="objective_cache")
+    # Single Mode report for the whole pipeline: token and credentials come from .env
+    # (MODE_REPORT_TOKEN, MODE_USERNAME, MODE_PASSWORD). The report must have at least
+    # as many query slots as the highest query_index in SPECS.
+    client = ModeClient(os.getenv("MODE_REPORT_TOKEN", ""), label="objective_cache")
 
     tmp_path = f"{DB_PATH}.tmp"
     if os.path.exists(tmp_path):
@@ -212,15 +265,18 @@ def refresh_cache(force: bool = False) -> bool:
         conn = _connect(tmp_path)
         try:
             for spec in SPECS:
-                print(f"[objective_cache] refreshing {spec.name}...")
-                df = client.run_sql(spec.sql, query_index=spec.query_index)
+                if spec.table in pending:
+                    df = pd.DataFrame(columns=list(spec.columns))
+                else:
+                    print(f"[objective_cache] refreshing {spec.name}...")
+                    df = client.run_sql(sql_by_table[spec.table], query_index=spec.query_index)
                 counts[spec.table] = _write_table(conn, spec, df)
                 print(f"[objective_cache]   {counts[spec.table]} rows -> {spec.table}")
 
             conn.execute(
                 "CREATE TABLE cache_meta (table_name TEXT PRIMARY KEY, row_count INTEGER, refreshed_at TEXT)"
             )
-            refreshed_at = pd.Timestamp.utcnow().isoformat()
+            refreshed_at = pd.Timestamp.now(tz="UTC").isoformat()
             conn.executemany(
                 "INSERT INTO cache_meta (table_name, row_count, refreshed_at) VALUES (?, ?, ?)",
                 [(t, n, refreshed_at) for t, n in counts.items()],
@@ -297,48 +353,118 @@ def _query(sql: str, params: tuple) -> list[tuple]:
         conn.close()
 
 
-def lookup_contributor_objectives(pipeline_project_id: str, contributor_ids) -> dict:
-    """{original_contributor_id: (objective_id, objective_name)} for the ids that resolve.
+# ── The resolution black box ────────────────────────────────────────────────
 
-    Callers map the result back with `series.astype(str).map(...)`; unresolved ids are
-    simply absent, so the caller decides between UNMAPPED and a fallback.
+class ObjectiveResolver:
+    """Black box: (project_id, rater_id, rating_queue_name) -> project_objective.
+
+    Waterfall, most specific signal first:
+      1. "queue"            - the row's queue name maps in queue_objective (project-scoped)
+      2. "single_objective" - the project has exactly one objective in the registry
+      3. "contributor"      - srt -> cta -> assignments, intersected with the project's
+                              objectives, leaves exactly one
+      4. "unmapped_*"       - ambiguous / unknown rater / no usable signal, or "no_cache"
+
+    Fast: the three per-project lookup tables are loaded from SQLite once, at
+    construction, and every (rater, queue) resolution is memoised. Transparent: the
+    returned rule names the step that decided, so callers can count them.
     """
-    project = _norm_id(pipeline_project_id)
-    raw_to_norm = {}
-    for cid in contributor_ids:
-        norm = _norm_id(cid)
-        if norm is not None:
-            raw_to_norm[str(cid)] = norm
-    if not raw_to_norm or project is None:
-        return {}
 
-    rows = _query(
-        "SELECT contributor_id, project_objective_id, project_objective_name "
-        "FROM contributor_objective WHERE pipeline_project_id = ?",
-        (project,),
-    )
-    by_norm = {r[0]: (r[1], r[2]) for r in rows}
+    def __init__(self, pipeline_project_id):
+        self.project = _mercury_of(pipeline_project_id)
+        self.available = os.path.exists(DB_PATH)
+        self.queue_map: dict = {}
+        self.objectives: list = []
+        self.rater_assignments: dict = {}
+        self._memo: dict = {}
 
-    result = {raw: by_norm[norm] for raw, norm in raw_to_norm.items() if norm in by_norm}
-    missing = len(raw_to_norm) - len(result)
-    if missing:
-        logger.warning(
-            "%d/%d contributors have no objective mapping for project %s",
-            missing, len(raw_to_norm), project,
+        if not (self.available and self.project):
+            return
+
+        rows = _query(
+            "SELECT rating_queue_name, project_objective_id, project_objective_name "
+            "FROM queue_objective WHERE mercury_project_id = ?",
+            (self.project,),
         )
-    return result
+        self.queue_map = {r[0]: (r[1], r[2]) for r in rows}
+
+        rows = _query(
+            "SELECT project_objective_id, project_objective_name "
+            "FROM project_objective WHERE mercury_project_id = ?",
+            (self.project,),
+        )
+        self.objectives = [(r[0], r[1]) for r in rows]
+
+        rows = _query(
+            "SELECT s.srt_id, c.project_objective_id, c.project_objective_name "
+            "FROM srt_cta s JOIN cta_objective c ON s.cta_id = c.cta_id "
+            "WHERE c.mercury_project_id = ?",
+            (self.project,),
+        )
+        for srt, obj_id, obj_name in rows:
+            self.rater_assignments.setdefault(srt, set()).add((obj_id, obj_name))
+
+    def resolve(self, rater_id, rating_queue_name=None) -> tuple:
+        """-> (objective_id, objective_name, rule). UNMAPPED ids on the unmapped rules."""
+        key = (_norm_id(rater_id), _norm_queue(rating_queue_name))
+        hit = self._memo.get(key)
+        if hit is None:
+            hit = self._memo[key] = self._resolve(*key)
+        return hit
+
+    def _resolve(self, rater, queue) -> tuple:
+        if not self.available:
+            return (UNMAPPED, UNMAPPED, "no_cache")
+
+        if queue is not None and queue in self.queue_map:
+            obj_id, obj_name = self.queue_map[queue]
+            return (obj_id, obj_name, "queue")
+
+        if len(self.objectives) == 1:
+            obj_id, obj_name = self.objectives[0]
+            return (obj_id, obj_name, "single_objective")
+
+        if rater is not None:
+            assigned = self.rater_assignments.get(rater, set())
+            if len(assigned) == 1:
+                obj_id, obj_name = next(iter(assigned))
+                return (obj_id, obj_name, "contributor")
+            if len(assigned) > 1:
+                return (UNMAPPED, UNMAPPED, "unmapped_ambiguous")
+            return (UNMAPPED, UNMAPPED, "unmapped_unknown_rater")
+
+        return (UNMAPPED, UNMAPPED, "unmapped_no_data")
+
+
+# Per-process resolver cache, keyed by (project, cache-file mtime): a cache refresh
+# (os.replace of the sqlite file) changes the mtime and transparently invalidates.
+_RESOLVERS: dict = {}
+
+
+def get_resolver(pipeline_project_id) -> ObjectiveResolver:
+    try:
+        stamp = os.path.getmtime(DB_PATH)
+    except OSError:
+        stamp = None
+    key = (_mercury_of(pipeline_project_id), stamp)
+    resolver = _RESOLVERS.get(key)
+    if resolver is None:
+        if len(_RESOLVERS) > 256:
+            _RESOLVERS.clear()
+        resolver = _RESOLVERS[key] = ObjectiveResolver(pipeline_project_id)
+    return resolver
 
 
 def lookup_market_objectives(pipeline_project_id: str, markets=None) -> dict:
     """{market: (objective_id, objective_name)} for the project. Pass `markets` to
     restrict the result and get a warning about the ones that do not resolve."""
-    project = _norm_id(pipeline_project_id)
+    project = _mercury_of(pipeline_project_id)
     if project is None:
         return {}
 
     rows = _query(
         "SELECT market, project_objective_id, project_objective_name "
-        "FROM market_objective WHERE pipeline_project_id = ?",
+        "FROM market_objective WHERE mercury_project_id = ?",
         (project,),
     )
     by_market = {r[0]: (r[1], r[2]) for r in rows}
@@ -360,14 +486,65 @@ def lookup_market_objectives(pipeline_project_id: str, markets=None) -> dict:
 
 def lookup_objective_targets(pipeline_project_id: str) -> dict:
     """{objective_id: target} on a 0-1 scale for every objective of the project."""
-    project = _norm_id(pipeline_project_id)
+    project = _mercury_of(pipeline_project_id)
     if project is None:
         return {}
     rows = _query(
-        "SELECT project_objective_id, target FROM objective_target WHERE pipeline_project_id = ?",
+        "SELECT project_objective_id, target FROM objective_target WHERE mercury_project_id = ?",
         (project,),
     )
     return {r[0]: r[1] for r in rows if r[1] is not None}
+
+
+# ── DataFrame views (for DuckDB registration in the QL runner) ──────────────
+#
+# Same read-only queries as the lookup functions above, returned as typed (possibly
+# empty) DataFrames so sql/levels/runner.py can register them as DuckDB views. The ids
+# they contain are the cache's normalised ids: joining them against raw parquet columns
+# is a best-effort fallback for pre-freezing parquet - the transform-time frozen column
+# is the primary resolution path.
+
+def contributor_map_df(pipeline_project_id) -> pd.DataFrame:
+    """Columns: rater_id, project_objective_id, project_objective_name.
+
+    The UNAMBIGUOUS slice of the black box: raters whose CTA assignments intersect the
+    project's objectives in exactly one objective. Raters that would need the queue
+    signal (or are ambiguous) are simply absent - this view is only the report-time
+    fallback for pre-freezing parquet."""
+    columns = ["rater_id", "project_objective_id", "project_objective_name"]
+    resolver = get_resolver(pipeline_project_id)
+    rows = [
+        (rater, *next(iter(assigned)))
+        for rater, assigned in resolver.rater_assignments.items()
+        if len(assigned) == 1
+    ]
+    return pd.DataFrame(rows, columns=columns).astype("string")
+
+
+def market_map_df(pipeline_project_id) -> pd.DataFrame:
+    """Columns: market, project_objective_id, project_objective_name."""
+    columns = ["market", "project_objective_id", "project_objective_name"]
+    project = _mercury_of(pipeline_project_id)
+    rows = [] if project is None else _query(
+        "SELECT market, project_objective_id, project_objective_name "
+        "FROM market_objective WHERE mercury_project_id = ?",
+        (project,),
+    )
+    return pd.DataFrame(rows, columns=columns).astype("string")
+
+
+def target_map_df(pipeline_project_id) -> pd.DataFrame:
+    """Columns: project_objective_id (string), target (float64, 0-1 scale)."""
+    columns = ["project_objective_id", "target"]
+    project = _mercury_of(pipeline_project_id)
+    rows = [] if project is None else _query(
+        "SELECT project_objective_id, target FROM objective_target WHERE mercury_project_id = ?",
+        (project,),
+    )
+    df = pd.DataFrame(rows, columns=columns)
+    df["project_objective_id"] = df["project_objective_id"].astype("string")
+    df["target"] = pd.to_numeric(df["target"], errors="coerce")
+    return df
 
 
 def objective_sync() -> int:

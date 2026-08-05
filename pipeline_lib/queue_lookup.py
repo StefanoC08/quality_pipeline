@@ -6,10 +6,10 @@ Resolution order for each lookup:
      and retry.
   3. If still not found, return pd.NA.
 
-Talks to the Mode Analytics REST API directly (patching the SQL below into a
-Mode report query, triggering a run, downloading the CSV).
+Mode access goes through pipeline_lib.mode_client (the single Mode REST client);
+this module only owns the SQL, the on-disk cache and the lookup API.
 
-Required environment variables (read from backend/.env):
+Required environment variables (read from .env by mode_client):
   MODE_USERNAME, MODE_PASSWORD, MODE_REPORT_TOKEN
 Optional:
   MODE_WORKSPACE  (default: 'crowdflower')
@@ -17,34 +17,16 @@ Optional:
 """
 from __future__ import annotations
 
-import io
 import logging
 import os
-import time
-from pathlib import Path
 
 import pandas as pd
-import requests
-from dotenv import load_dotenv
 
 from pipeline_lib.config import QUEUE_LOOKUP_CACHE_FILE_PATH
+from pipeline_lib.mode_client import ModeClient, ModeQueryError
 from pipeline_lib.queues import FileLock
 
-load_dotenv(Path(__file__).parent.parent / ".env") 
-
 logger = logging.getLogger(__name__)
-
-
-# ── Mode API configuration ──────────────────────────────────────────────────
-
-_HOST         = os.getenv("MODE_HOST",      "https://app.mode.com")
-_WORKSPACE    = os.getenv("MODE_WORKSPACE", "crowdflower")
-_REPORT_TOKEN = os.getenv("MODE_REPORT_TOKEN", "")
-_USERNAME     = os.getenv("MODE_USERNAME",  "")
-_PASSWORD     = os.getenv("MODE_PASSWORD",  "")
-
-_POLL_INTERVAL = 5    # seconds between run-status checks
-_POLL_TIMEOUT  = 300  # seconds before giving up on a Mode run
 
 _QUEUE_LOOKUP_SQL = """
 SELECT DISTINCT queue_id, queue_name
@@ -55,110 +37,16 @@ _CACHE_COLUMNS = ["queue_id", "queue_name", "updated_at"]
 _lock = FileLock(QUEUE_LOOKUP_CACHE_FILE_PATH)
 
 
-# ── Mode API plumbing ────────────────────────────────────────────────────────
-
-def _list_query_tokens(report_token: str) -> list[str]:
-    url = f"{_HOST}/api/{_WORKSPACE}/reports/{report_token}/queries"
-    resp = requests.get(url, auth=(_USERNAME, _PASSWORD), timeout=30)
-    resp.raise_for_status()
-    return [q["token"] for q in resp.json()["_embedded"]["queries"] if q.get("token")]
-
-
-def _patch_query(report_token: str, query_token: str, sql: str) -> None:
-    url = f"{_HOST}/api/{_WORKSPACE}/reports/{report_token}/queries/{query_token}"
-    resp = requests.patch(
-        url,
-        auth=(_USERNAME, _PASSWORD),
-        json={"query": {"raw_query": sql}},
-        headers={"Content-Type": "application/json"},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    logger.info("Patched query token=%s (report=%s)", query_token, report_token)
-
-
-def _trigger_run() -> str:
-    url = f"{_HOST}/api/{_WORKSPACE}/reports/{_REPORT_TOKEN}/runs"
-    resp = requests.post(url, auth=(_USERNAME, _PASSWORD), json={"parameters": {}}, timeout=30)
-    resp.raise_for_status()
-    run_token = resp.json()["token"]
-    logger.info("Mode run started: %s", run_token)
-    return run_token
-
-
-def _fetch_query_runs(run_token: str) -> list[dict]:
-    url = f"{_HOST}/api/{_WORKSPACE}/reports/{_REPORT_TOKEN}/runs/{run_token}/query_runs"
-    resp = requests.get(url, auth=(_USERNAME, _PASSWORD), timeout=30)
-    resp.raise_for_status()
-    return resp.json()["_embedded"]["query_runs"]
-
-
-def _poll_until_query_complete(run_token: str, query_token: str, log_prefix: str = "[mode]", t0: float | None = None) -> dict:
-    """Poll the individual query_run state, not the overall report run state.
-
-    Triggering a run executes every query in the report, and the report-level
-    run state only turns 'succeeded' once all of them finish — including
-    queries unrelated to this lookup. Each query_run carries its own state, so
-    polling that lets us return as soon as *our* query is done."""
-    t0 = t0 if t0 is not None else time.time()
-    deadline = time.time() + _POLL_TIMEOUT
-    while time.time() < deadline:
-        query_runs = _fetch_query_runs(run_token)
-        matched = next((qr for qr in query_runs if qr.get("query_token") == query_token), None)
-        state = matched.get("state", "<not found>") if matched is not None else "<no query_run yet>"
-        print(f"{log_prefix} {time.time() - t0:5.1f}s poll: query_run state = {state}")
-        logger.debug("Mode query_run state: %s", state)
-        if matched is not None:
-            if state == "succeeded":
-                return matched
-            if state in ("failed", "cancelled"):
-                raise RuntimeError(f"Queue lookup query run ended with state '{state}': {matched.get('error_message')}")
-        time.sleep(_POLL_INTERVAL)
-    raise TimeoutError(f"Query run did not complete within {_POLL_TIMEOUT}s")
-
-
-def _download_csv(csv_path: str) -> pd.DataFrame:
-    resp = requests.get(f"{_HOST}{csv_path}/content.csv", auth=(_USERNAME, _PASSWORD), timeout=30)
-    resp.raise_for_status()
-    df = pd.read_csv(io.BytesIO(resp.content), dtype=str)
-    df.columns = df.columns.str.strip().str.lower()
-    return df
-
+# ── Mode query (via the shared ModeClient) ──────────────────────────────────
 
 def _run_queue_lookup_query() -> pd.DataFrame | None:
-    """Patch the queue_lookup.sql query into Mode, run it, and return the result."""
-    if not _REPORT_TOKEN:
-        logger.error("MODE_REPORT_TOKEN is not set in environment")
-        print("[queue_lookup] MODE_REPORT_TOKEN is not set in environment")
-        return None
-
-    t0 = time.time()
-    def _elapsed():
-        return f"{time.time() - t0:5.1f}s"
-
+    """Run the queue lookup SQL through Mode and return the result, or None on failure."""
+    client = ModeClient(os.getenv("MODE_REPORT_TOKEN", ""), label="queue_lookup")
     try:
-        print(f"[queue_lookup] {_elapsed()} listing query tokens for report {_REPORT_TOKEN}...")
-        tokens = _list_query_tokens(_REPORT_TOKEN)
-        if not tokens:
-            raise ValueError(f"No queries found in Mode report {_REPORT_TOKEN}")
-        query_token = tokens[0]
-        print(f"[queue_lookup] {_elapsed()} got {len(tokens)} query token(s), using {query_token}")
-
-        _patch_query(_REPORT_TOKEN, query_token, _QUEUE_LOOKUP_SQL)
-        print(f"[queue_lookup] {_elapsed()} patched query, triggering run...")
-
-        run_token = _trigger_run()
-        print(f"[queue_lookup] {_elapsed()} run triggered (run_token={run_token}), polling query_run state...")
-
-        matched = _poll_until_query_complete(run_token, query_token, log_prefix="[queue_lookup]", t0=t0)
-        print(f"[queue_lookup] {_elapsed()} query succeeded, downloading CSV...")
-
-        df = _download_csv(matched["_links"]["result"]["href"])
-        print(f"[queue_lookup] {_elapsed()} downloaded {len(df)} rows")
-        return df
-    except Exception as exc:
-        print(f"[queue_lookup] {_elapsed()} FAILED: {exc!r}")
-        logger.exception("Mode run failed for queue lookup")
+        return client.run_sql(_QUEUE_LOOKUP_SQL, query_index=0)
+    except ModeQueryError as exc:
+        print(f"[queue_lookup] FAILED: {exc}")
+        logger.error("Mode run failed for queue lookup: %s", exc)
         return None
 
 
@@ -192,7 +80,7 @@ def _refresh_cache_from_mode() -> None:
         return
 
     fresh = fresh[["queue_id", "queue_name"]].astype(str)
-    fresh["updated_at"] = pd.Timestamp.utcnow().isoformat()
+    fresh["updated_at"] = pd.Timestamp.now(tz="UTC").isoformat()
 
     _lock.acquire()
     try:
@@ -235,8 +123,34 @@ def _default_normalize(value) -> str | None:
     return str(value) if pd.notna(value) else None
 
 
+# In-memory black box: the CSV cache is loaded from disk ONCE per file version (keyed
+# by mtime - a refresh rewrites the file and transparently invalidates) into plain
+# dicts, so every lookup after that is pure hashing. No disk IO, no lock per call.
+_MEM = {"stamp": object(), "maps": {}}
+
+
+def _get_maps() -> dict:
+    try:
+        stamp = os.path.getmtime(QUEUE_LOOKUP_CACHE_FILE_PATH)
+    except OSError:
+        stamp = None
+    if _MEM["stamp"] != stamp:
+        _lock.acquire()
+        try:
+            cache = _load_cache()
+        finally:
+            _lock.release()
+        _MEM["maps"] = {
+            ("queue_id", "queue_name"): dict(zip(cache["queue_id"].map(_normalize_queue_id), cache["queue_name"])),
+            ("queue_name", "queue_id"): dict(zip(cache["queue_name"].map(_default_normalize), cache["queue_id"])),
+        }
+        _MEM["stamp"] = stamp
+        logger.debug("Queue lookup maps (re)loaded: %d entries", len(cache))
+    return _MEM["maps"]
+
+
 def _bulk_lookup(key_col: str, value_col: str, keys, normalize=_default_normalize) -> dict:
-    """Look up many keys at once, reading the cache from disk only once.
+    """Look up many keys at once against the in-memory maps.
 
     Returns a dict keyed by str(original_key) -> looked up value, so callers
     can map it back with `series.astype(str).map(result)`. Matching itself is
@@ -250,13 +164,7 @@ def _bulk_lookup(key_col: str, value_col: str, keys, normalize=_default_normaliz
     if not raw_to_norm:
         return {}
 
-    _lock.acquire()
-    try:
-        cache = _load_cache()
-    finally:
-        _lock.release()
-
-    norm_to_value = dict(zip(cache[key_col].map(normalize), cache[value_col]))
+    norm_to_value = _get_maps()[(key_col, value_col)]
 
     result = {}
     missing = []
