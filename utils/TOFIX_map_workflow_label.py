@@ -1,3 +1,7 @@
+# TOFIX (2026-08 refactor): reads the FROZEN legacy Data_Transformed parquet, so it no
+# longer sees newly transformed weeks; the workflow_map mechanism it maintains is being
+# superseded by the objective cache. Either migrate it to the eval parquet or retire it
+# with workflow_map.
 import os
 import sys
 
@@ -5,7 +9,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import pipeline_lib.config as cfg
 import pipeline_lib.pipeline_utils as pu
-from pipeline_lib.sql.query_map_info import query_map_info_run
+from pipeline_lib.sql.TOFIX_query_map_info import query_map_info_run
 import pandas as pd
 from openpyxl import load_workbook
 

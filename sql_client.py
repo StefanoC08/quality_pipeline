@@ -18,17 +18,12 @@ if "con" not in st.session_state:
 con = st.session_state.con
 
 # --- Helpers
-def deduce_base_code(base: str) -> str:
-    base = (base or "").strip()
-    return base[0].upper() if base else ""
-
 def to_posix(p: str) -> str:
     return Path(p).as_posix()
 
-def build_input_path(base_dir: str, project_id: str, base: str, week: str | None):
-    base_code = deduce_base_code(base)
+def build_input_path(base_dir: str, project_id: str, week: str | None):
     week_part = week if week else "*"          # if week missing -> '*'
-    parquet_pattern = f"{project_id}/{week_part}/{project_id}_{week_part}_*_{base_code}_*.parquet"
+    parquet_pattern = f"{project_id}/{week_part}/{project_id}_{week_part}_*_ql-eval.parquet"
     return to_posix(str(Path(base_dir) / parquet_pattern))
 
 def run_sql_with_placeholder(sql_text: str, auto_limit: bool, limit_rows: int, **placeholders):
@@ -78,14 +73,9 @@ def run_sql_with_placeholder(sql_text: str, auto_limit: bool, limit_rows: int, *
 
 # =================  SETTINGS  =================
 st.header("Settings")
-base_dir = st.text_input("Base directory", value="c:/dashboard/Data_Transformed",
-                         help="Transformed root directory")
+base_dir = st.text_input("Base directory", value="c:/dashboard/UniversalQualityV2",
+                         help="eval parquet root directory")
 project_id = st.text_input("Project ID", value="a01Hs00001ocUa9IAE")
-base = st.selectbox(
-    "Base",
-    options=["audit", "multi", "halo"],
-    index=0
-)
 target_goal = st.number_input("Target Goal", min_value=0.0, value=0.8, step=0.05, format="%.2f")
 use_week = st.checkbox("Use reporting week", value=True)
 reporting_week = None
@@ -94,7 +84,7 @@ if use_week:
     ts = pd.to_datetime(week_in, errors="coerce")
     reporting_week = ts.strftime("%Y-%m-%d") if pd.notna(ts) else None
 
-input_path = build_input_path(base_dir, project_id, base, reporting_week)
+input_path = build_input_path(base_dir, project_id, reporting_week)
 st.caption("Glob resulting:")
 st.code(input_path, language="text")
 

@@ -1,3 +1,6 @@
+# TOFIX (2026-08 refactor): globs the FROZEN legacy Data_Transformed parquet (no longer
+# written) with the old base-code filename convention. New weeks never appear here.
+# Migrate to the eval parquet (different column names) or retire with workflow_map.
 import duckdb
 import os
 from pathlib import Path
