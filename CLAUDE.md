@@ -204,7 +204,9 @@ what `ql_sync.write_ql_table` prefers for the QL ladder's `project_name` column 
 `project_name` column alias against Mode's `project_sl` table has not been validated against a live
 Mode connection yet — confirm at the first real `--cache-sync` after this change.
 **Two-tier storage**: the durable copy is seven CSVs (`objective_cache_<table>.csv`) plus a manifest
-(`objective_cache_manifest.json`: `refreshed_at` + per-file rowcount/sha256, written last) under
+(`cache_manifest.json`: `refreshed_at` + per-file rowcount/sha256, written last — today it covers
+only the objective-cache CSVs; `queue_lookup_cache.csv` is a single atomically-written file and
+needs no set verification) under
 `STATE_CACHE_DIR_PATH` on the SharePoint-synced `PIPELINE_ROOT_PATH` — same folder as
 `queue_lookup_cache.csv`, which this doesn't touch. The pipeline's runtime can be an ephemeral
 container, so the SQLite mirror at `.cache/objective_cache.sqlite` (override `CACHE_DB_PATH`,

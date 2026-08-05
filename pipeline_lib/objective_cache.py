@@ -79,7 +79,7 @@ MODE_SQL_DIR = Path(__file__).resolve().parent / "sql" / "mode"
 # manifest written last. Prefixed so they are visually distinct from queue_lookup_cache.csv
 # in the same STATE_CACHE_DIR_PATH folder.
 CACHE_CSV_PREFIX = "objective_cache_"
-MANIFEST_FILE = "objective_cache_manifest.json"
+MANIFEST_FILE = "cache_manifest.json"
 
 # Marker row in the local sqlite's cache_meta: holds the manifest's refreshed_at, which
 # is what ensure_local_cache() compares against to decide whether a rebuild is needed.
