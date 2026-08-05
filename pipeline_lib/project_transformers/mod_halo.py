@@ -92,7 +92,7 @@ INFO_COLUMN_RULES = {
         "fallbacks": [HALO_VENDOR_TAG_COL_NAME],
         "required": True
     },
-    "workflow": {
+    "audit_queue_name": {
         "config_key": "workflow_column",
         "fallbacks": [HALO_WORKFLOW_COL_NAME, HALO_WORKFLOW_COL_NAME_FALLBACK],
         "required": False,   # created if missing
@@ -107,7 +107,7 @@ INFO_COLUMN_RULES = {
         "fallbacks": [HALO_AUDITOR_COMMENT_COL_NAME],
         "required": False,   # can be completely missing
     },
-    "queue_id": {
+    "rating_queue_id": {
         "config_key": "srt_queue_id_column",
         "fallbacks": [HALO_SRT_QUEUE_ID_COL_NAME],
         "required": True, 
@@ -168,8 +168,8 @@ def halo_transform(df, stats, mod_config):
                 stats["transform_error"] = f"Unable to map {std_name} column"
                 print(stats["transform_error"])
                 return None
-            elif std_name == "workflow":
-                df["workflow"] = "default_workflow"
+            elif std_name == "audit_queue_name":
+                df["audit_queue_name"] = "default_workflow"
             else:
                 stats["manual_score"] = "no manual score column"
                 df["manual_score"] = pd.NA
@@ -251,7 +251,7 @@ def halo_transform(df, stats, mod_config):
 
 
     # Remove quotes from queue_ids
-    df["queue_id"] = df["queue_id"].astype("string").str.strip("'")
+    df["rating_queue_id"] = df["rating_queue_id"].astype("string").str.strip("'")
 
 
     # Fix date format and remove rows with incorrect dates
@@ -308,15 +308,15 @@ def halo_transform(df, stats, mod_config):
 
 
     # Keep only relevant columns
-    col_list_keep = ['workflow', 'queue_id', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] + list(valid_rubric_map.values()) + ["raw_data_pretransform_json"]
+    col_list_keep = ['audit_queue_name', 'rating_queue_id', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] + list(valid_rubric_map.values()) + ["raw_data_pretransform_json"]
     df = df[col_list_keep]
 
-    # OUTPUT: ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [r_rubric1, r_rubric2, ... r_default_rubric]
+    # OUTPUT: ['audit_queue_name', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [r_rubric1, r_rubric2, ... r_default_rubric]
 
     # Unpivot rubric
     df_long = (
         df.melt(
-            id_vars=["workflow", "queue_id","job_date", "rater_id", "auditor_id", "job_id", "job_overall_correct", "job_manual_score"] + ["raw_data_pretransform_json"],
+            id_vars=["audit_queue_name", "rating_queue_id","job_date", "rater_id", "auditor_id", "job_id", "job_overall_correct", "job_manual_score"] + ["raw_data_pretransform_json"],
             value_vars=list(valid_rubric_map.values()),
             var_name="rubric",
             value_name="factor"
@@ -343,7 +343,7 @@ def halo_transform(df, stats, mod_config):
     df = df_long.copy()
 
     # OUTPUT
-    # ['workflow', 'queue_id', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [rubric, factor, rubric_penalty, rubric_score] [raw_data_pretransform_json]
+    # ['audit_queue_name', 'rating_queue_id', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [rubric, factor, rubric_penalty, rubric_score] [raw_data_pretransform_json]
 
     return df
 

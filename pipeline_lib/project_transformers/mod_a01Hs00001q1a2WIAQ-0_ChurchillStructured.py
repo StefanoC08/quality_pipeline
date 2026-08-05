@@ -69,7 +69,7 @@ def _load_pattern(project_id, weekdatestr, file_pattern):
 
 
 def _mercury_project_id_and_segment(project_id):
-    # Mirrors pipeline_utils.convert_to_uqv2's project_id -> (mercury_project_id, segment) split.
+    # Mirrors pipeline_utils.convert_to_eval's project_id -> (mercury_project_id, segment) split.
     match = re.match(r'^(.*)n(\d)$', project_id)
     if match:
         return match.group(1), match.group(2)
@@ -240,7 +240,7 @@ def _generate_smr_rater_label(combined_df, weekdatestr, project_metadata):
     return _rater_label_rows(rater_stats_agg, weekdatestr, project_id)
 
 
-def _generate_uqv2_quality_rater(combined_df, weekdatestr, project_metadata):
+def _generate_eval_quality_rater(combined_df, weekdatestr, project_metadata):
     project_id = project_metadata["project_id"]
     mercury_project_id, segment = _mercury_project_id_and_segment(project_id)
 
@@ -299,5 +299,5 @@ def generate_report(level, combined_df, weekdatestr, project_metadata):
     elif level == "smr-rater-label":
         return _generate_smr_rater_label(combined_df, weekdatestr, project_metadata)
     elif level == "uqv2-quality-rater":
-        return _generate_uqv2_quality_rater(combined_df, weekdatestr, project_metadata)
+        return _generate_eval_quality_rater(combined_df, weekdatestr, project_metadata)
     raise ValueError(f"Unsupported AGGREGATE level '{level}' for project a01Hs00001q1a2WIAQ")

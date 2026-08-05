@@ -43,7 +43,7 @@ def adhoc_transform(df, stats):
         ADAP_AUDITOR_ID_COL_NAME                 : "auditor_id",
         ADAP_JOB_ID_COL_NAME                     : "job_id",
         ADAP_SUBMISSION_DATE_COL_NAME            : "job_date",
-        ADAP_WORKFLOW_COL_NAME                   : "workflow"
+        ADAP_WORKFLOW_COL_NAME                   : "audit_queue_name"
     }
     df.rename(columns=info_column_map, inplace=True)
 
@@ -144,7 +144,7 @@ def adhoc_transform(df, stats):
     #df["feedback"] = df["feedback"].apply(sanitize_text)
 
     # Select columns to keep
-    keep_cols = ["workflow", "job_date", "job_id", "rater_id", "auditor_id",
+    keep_cols = ["audit_queue_name", "job_date", "job_id", "rater_id", "auditor_id",
                  "contributor_relevance", "contributor_cannot_decide_reason", #"feedback",
                  "auditor_relevance", "auditor_cannot_decide_reason",
                  ] + ["raw_data_pretransform_json"]
@@ -161,7 +161,7 @@ def adhoc_transform(df, stats):
     
     # [workflow, job_date, job_id, rater_id, auditor_id] [contributor_label1, contributor_label2, auditor_label1, auditor_label2] [raw_data_pretransform_json]
 
-    base_cols = ["workflow", "job_date", "job_id", "rater_id", "auditor_id"] + ["raw_data_pretransform_json"]
+    base_cols = ["audit_queue_name", "job_date", "job_id", "rater_id", "auditor_id"] + ["raw_data_pretransform_json"]
     all_labels = ["relevance", "cannot_decide_reason"]
 
     df_long = tu.to_long(df, base_cols, all_labels)

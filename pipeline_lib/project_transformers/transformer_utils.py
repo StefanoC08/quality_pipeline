@@ -61,14 +61,6 @@ def compute_content_week(dates: pd.Series) -> pd.Series:
 
 
 # Actor ID/Job ID check
-"""
-def id_format_check(val):
-    int_number_regex = re.compile(r'^\d+$')
-    if isinstance(val, str) and int_number_regex.fullmatch(val) and 'e' not in val.lower():
-        return val
-    return None
-"""
-
 def id_format_check(val):
     _int_re  = re.compile(r'^\d+$')
     _uuid_re = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', re.IGNORECASE)

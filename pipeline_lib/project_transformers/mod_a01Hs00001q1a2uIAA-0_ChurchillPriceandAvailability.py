@@ -1,11 +1,11 @@
-"""AGGREGATE reshape module for Crawling Correctness-Media (a01Hs00001q1a2VIAQ).
+"""AGGREGATE reshape module for Crawling Correctness-Price and Availability (a01Hs00001q1a2uIAA).
 
-Source files are pre-aggregated agreement stats between double-reviewers, produced
-externally (not per-job granular data):
-  - media_appen_overall_stats_prod_daily_*.csv / _weekly_*.csv : project-level totals
-  - media_appen_rater_stats_prod_daily_*.csv                   : per-reviewer totals
+Same source format as mod_a01Hs00001q1a2VIAQ.py (Crawling Correctness-Media): pre-aggregated
+agreement stats between double-reviewers, produced externally (not per-job granular data):
+  - price_availability_url_only_appen_overall_stats_prod_daily_*.csv / _weekly_*.csv : project-level totals
+  - price_availability_url_only_appen_rater_stats_prod_daily_*.csv                   : per-reviewer totals
 
-Both shapes carry the same 9 "question_<name>_agreement" columns (a 0-1 double-review
+Both shapes carry the same 5 "question_<name>_agreement" columns (a 0-1 double-review
 agreement rate) plus review-count columns. Neither file carries a job/label-level
 breakdown, a target, or a confusion matrix - several fields below are therefore
 best-effort approximations, documented inline where they are computed.
@@ -23,6 +23,8 @@ import pipeline_lib.pipeline_utils as pu
 
 RAWDATA_BASE_DIR = cfg.RAWDATA_ROOT_PATH
 
+FILE_PREFIX = "price_availability_url_only_appen"
+
 # No market/queue breakdown is available in these exports - the whole project is
 # reported as a single workflow bucket.
 WORKFLOW = "default_workflow"
@@ -30,15 +32,11 @@ WORKFLOW = "default_workflow"
 # Shared between overall_stats and rater_stats. Each becomes its own parent_label row
 # in the per-label reports (smr-rater-label / uqv2-quality-rater).
 QUESTION_AGREEMENT_COLUMNS = [
+    "question_availability_agreement",
+    "question_currency_agreement",
+    "question_price_info_agreement",
+    "question_price_agreement",
     "question_right_product_page_agreement",
-    "question_main_image_by_content_agreement",
-    "question_main_image_by_url_agreement",
-    "question_media_count_agreement",
-    "question_media_by_content_agreement",
-    "question_media_by_url_agreement",
-    "question_images_by_content_agreement",
-    "question_videos_when_present_agreement",
-    "question_has_main_agreement",
 ]
 
 
@@ -66,7 +64,7 @@ def _load_pattern(project_id, weekdatestr, file_pattern):
 
 
 def _mercury_project_id_and_segment(project_id):
-    # Mirrors pipeline_utils.convert_to_uqv2's project_id -> (mercury_project_id, segment) split.
+    # Mirrors pipeline_utils.convert_to_eval's project_id -> (mercury_project_id, segment) split.
     match = re.match(r'^(.*)n(\d)$', project_id)
     if match:
         return match.group(1), match.group(2)
@@ -89,16 +87,16 @@ def _weighted_mean(values, weights):
 
 
 def _aggregate_overall_stats(daily_df, project_id, weekdatestr):
-    """Daily overall_stats rows are per-day totals, not cumulative (verified: summing
-    total_reviews across a week's 7 daily files equals the weekly file's total_reviews).
-    The weekly file, when present, is already the correctly reviews-weighted total for
-    the closed week and takes precedence.
+    """Daily overall_stats rows are per-day totals, not cumulative (verified on the sibling
+    media project: summing total_reviews across a week's daily files equals the weekly
+    file's total_reviews). The weekly file, when present, is already the correctly
+    reviews-weighted total for the closed week and takes precedence.
 
     Otherwise, derive workflow_score from the daily rows in two explicit steps: first
-    average the 9 "_agreement" columns within each day (the day's score), then take the
+    average the 5 "_agreement" columns within each day (the day's score), then take the
     weighted average of those daily scores across the week, weighted by that day's
     total_reviews."""
-    weekly_df = _load_pattern(project_id, weekdatestr, "media_appen_overall_stats_prod_weekly_*.csv")
+    weekly_df = _load_pattern(project_id, weekdatestr, f"{FILE_PREFIX}_overall_stats_prod_weekly_*.csv")
     if not weekly_df.empty:
         row = weekly_df.iloc[-1]
         workflow_score = float(pd.Series({c: row[c] for c in QUESTION_AGREEMENT_COLUMNS}).astype(float).mean())
@@ -123,8 +121,8 @@ def _aggregate_overall_stats(daily_df, project_id, weekdatestr):
 
 
 def _aggregate_rater_stats(daily_df):
-    """media_appen_rater_stats has no weekly counterpart, so per reviewer: sum the daily
-    review counts and take a jobs-weighted average of each day's agreement rate."""
+    """rater_stats has no weekly counterpart, so per reviewer: sum the daily review
+    counts and take a jobs-weighted average of each day's agreement rate."""
     columns = ["reviewer_id", "total_jobs_reviewed", "double_reviews", *QUESTION_AGREEMENT_COLUMNS]
     if daily_df.empty:
         return pd.DataFrame(columns=columns)
@@ -146,7 +144,7 @@ def _aggregate_rater_stats(daily_df):
 def _rater_label_rows(rater_stats_agg, weekdatestr, project_id):
     """One row per (rater, parent_label). The raw exports only give one review-count
     denominator per rater (double_reviews), not one per question, so it is reused as
-    the label denominator for all 9 questions - tot_labels/correct_labels are therefore
+    the label denominator for all 5 questions - tot_labels/correct_labels are therefore
     an approximation, not an exact per-question count."""
     rows = []
     for _, r in rater_stats_agg.iterrows():
@@ -196,7 +194,7 @@ def _generate_smr_workflow(combined_df, weekdatestr, project_metadata):
 
     workflow_score = stats["workflow_score"]
 
-    rater_daily_df = _load_pattern(project_id, weekdatestr, "media_appen_rater_stats_prod_daily_*.csv")
+    rater_daily_df = _load_pattern(project_id, weekdatestr, f"{FILE_PREFIX}_rater_stats_prod_daily_*.csv")
     rater_stats_agg = _aggregate_rater_stats(rater_daily_df)
     rater_label_rows = _rater_label_rows(rater_stats_agg, weekdatestr, project_id)
 
@@ -237,7 +235,7 @@ def _generate_smr_rater_label(combined_df, weekdatestr, project_metadata):
     return _rater_label_rows(rater_stats_agg, weekdatestr, project_id)
 
 
-def _generate_uqv2_quality_rater(combined_df, weekdatestr, project_metadata):
+def _generate_eval_quality_rater(combined_df, weekdatestr, project_metadata):
     project_id = project_metadata["project_id"]
     mercury_project_id, segment = _mercury_project_id_and_segment(project_id)
 
@@ -296,5 +294,5 @@ def generate_report(level, combined_df, weekdatestr, project_metadata):
     elif level == "smr-rater-label":
         return _generate_smr_rater_label(combined_df, weekdatestr, project_metadata)
     elif level == "uqv2-quality-rater":
-        return _generate_uqv2_quality_rater(combined_df, weekdatestr, project_metadata)
-    raise ValueError(f"Unsupported AGGREGATE level '{level}' for project a01Hs00001q1a2VIAQ")
+        return _generate_eval_quality_rater(combined_df, weekdatestr, project_metadata)
+    raise ValueError(f"Unsupported AGGREGATE level '{level}' for project a01Hs00001q1a2uIAA")

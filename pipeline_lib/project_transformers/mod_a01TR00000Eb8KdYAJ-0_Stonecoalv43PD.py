@@ -171,7 +171,7 @@ def _generate_smr_rater_label(combined_df, weekdatestr, project_metadata):
     return pd.DataFrame(rows)
 
 
-def _generate_uqv2_quality_rater(combined_df, weekdatestr, project_metadata):
+def _generate_eval_quality_rater(combined_df, weekdatestr, project_metadata):
     df = _prepare(combined_df, weekdatestr)
     if df.empty:
         return pd.DataFrame()
@@ -218,5 +218,5 @@ def generate_report(level, combined_df, weekdatestr, project_metadata):
     elif level == "smr-rater-label":
         return _generate_smr_rater_label(combined_df, weekdatestr, project_metadata)
     elif level == "uqv2-quality-rater":
-        return _generate_uqv2_quality_rater(combined_df, weekdatestr, project_metadata)
+        return _generate_eval_quality_rater(combined_df, weekdatestr, project_metadata)
     raise ValueError(f"Unsupported AGGREGATE level '{level}' for project a01TR00000Eb8KdYAJ")

@@ -1,7 +1,6 @@
-import csv
 import importlib
-import pandas as pd
-from pipeline_lib.project_transformers import mod_cvs, mod_gala, mod_uqd, mod_halo, mod_generic, mod_spotcheck
+import pipeline_lib.pipeline_utils as pu
+from pipeline_lib.project_transformers import mod_cvs, mod_gala, mod_uqd, mod_halo, mod_generic
 from pipeline_lib.project_transformers.transformer_utils import compute_content_week, column_replacer, string_replacer, regex_replacer
 
 # --- Logger
@@ -14,7 +13,6 @@ STANDARD_DISPATCHER = {
     "CVS": mod_cvs.transform,
     "HALO": mod_halo.transform,
     "GALA": mod_gala.transform,
-    "SPOTCHECK": mod_spotcheck.transform,
     "GENERIC": mod_generic.transform
 }
 
@@ -28,9 +26,11 @@ def get_transformer_from_metadata(project_id, module_key):
     elif module_key == "ADHOC":
         if not project_id:
             raise ValueError("Missing 'project_id' in metadata for ADHOC module.")
-        
+
         try:
-            adhoc_module = importlib.import_module(f"pipeline_lib.project_transformers.mod_{project_id}")
+            # mod_<project_id>.py or mod_<project_id>_<Codename>.py (codename alphanumeric)
+            module_name = pu.resolve_project_module("pipeline_lib.project_transformers", project_id)
+            adhoc_module = importlib.import_module(module_name)
             return getattr(adhoc_module, "transform")
         except (ImportError, AttributeError) as e:
             raise ImportError(f"Failed to load ad-hoc module for project '{project_id}': {e}")
@@ -113,8 +113,8 @@ def process_dataframe(df, project_metadata):
         # drop unmapped rows
         df_transformed = df_transformed[df_transformed['market'] != 'UNMAPPED'].copy()
         # replace workflow values with market values
-        df_transformed.drop(columns=['workflow'], inplace=True)
-        df_transformed.rename(columns={'market': 'workflow'}, inplace=True)
+        df_transformed.drop(columns=['audit_queue_name'], inplace=True)
+        df_transformed.rename(columns={'market': 'audit_queue_name'}, inplace=True)
 
 
 

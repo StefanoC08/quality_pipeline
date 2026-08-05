@@ -224,9 +224,9 @@ def generic_transform(df, stats, mod_config):
 
     workflow_col = info_columns.get('workflow_column')
     if not workflow_col:
-        df["workflow"] = "default_workflow"
-        workflow_col = "workflow"
-    info_cols_map[workflow_col] = "workflow"
+        df["audit_queue_name"] = "default_workflow"
+        workflow_col = "audit_queue_name"
+    info_cols_map[workflow_col] = "audit_queue_name"
 
     
     
@@ -253,33 +253,33 @@ def generic_transform(df, stats, mod_config):
     # può mancare la colonna queue_id e in tal caso uso valori di default
     #se queue_id è presente nei metadata, lo uso: definisce il nome della colonna queue_id che esiste nel dataframe
     # altrimenti si crea una colonna queue_name con valori NA
-    # (skip the NA default if "queue_id" is already a rename source for something
-    # else, e.g. workflow_column pointing at a column literally named "queue_id" —
+    # (skip the NA default if "rating_queue_id" is already a rename source for something
+    # else, e.g. workflow_column pointing at a column literally named "rating_queue_id" —
     # otherwise we'd clobber that source column before the rename below runs)
     queue_id_col = info_columns.get('queue_id_column', None)
     if not queue_id_col:
-        if "queue_id" not in info_cols_map:
-            df["queue_id"] = pd.NA
+        if "rating_queue_id" not in info_cols_map:
+            df["rating_queue_id"] = pd.NA
     else:
-        info_cols_map[queue_id_col] = "queue_id"
+        info_cols_map[queue_id_col] = "rating_queue_id"
 
     # può mancare la colonna queue_name e in tal caso uso valori di default
     # see queue_name è presente nei metadata, lo uso: definisce il nome della colonna queue_name che esiste nel dataframe
     # altrimenti si crea una colonna queue_name con valori NA
-    # (same guard as queue_id above — e.g. workflow_column == "queue_name")
+    # (same guard as queue_id above — e.g. workflow_column == "rating_queue_name")
     queue_name_col = info_columns.get('queue_name_column', None)
     if not queue_name_col:
-        if "queue_name" not in info_cols_map:
-            df["queue_name"] = pd.NA
+        if "rating_queue_name" not in info_cols_map:
+            df["rating_queue_name"] = pd.NA
     else:
-        info_cols_map[queue_name_col] = "queue_name"
+        info_cols_map[queue_name_col] = "rating_queue_name"
 
     df.rename(columns=info_cols_map, inplace=True)
     base_cols = list(info_cols_map.values()) + ["raw_data_pretransform_json"]
     # queue_id/queue_name should always end up present on df (either renamed from
     # a source column above, or defaulted to NA), but aren't necessarily keys in
     # info_cols_map, so make sure they survive the base_cols selections below.
-    for _col in ("queue_id", "queue_name"):
+    for _col in ("rating_queue_id", "rating_queue_name"):
         if _col not in df.columns:
             df[_col] = pd.NA
         if _col not in base_cols:

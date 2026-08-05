@@ -19,14 +19,15 @@ UQD_RATER_ID_COL_NAME = "actor_id"
 UQD_AUDITOR_ID_COL_NAME = "quality_actor_id"
 UQD_JOB_ID_COL_NAME = "job_id"
 UQD_SUBMISSION_DATE_COL_NAME = "review_ds"
-UQD_WORKFLOW_COL_NAME = "queue_name"
+# In UQD data queue_id/queue_name ARE the RATING queue (the queue the rater worked in);
+# UQD has no separate audit queue, so audit_queue_name is emitted as NA.
+UQD_QUEUE_ID_COL_NAME = "queue_id"
+UQD_QUEUE_NAME_COL_NAME = "queue_name"
 UQD_RATER_DECISION_DATA_COL_NAME = "decision_data"
 UQD_RATER_EXTRACTED_DECISION_DATA_COL_NAME = "extracted_label"
 UQD_AUDITOR_DECISION_DATA_COL_NAME = "quality_decision_data"
 UQD_AUDITOR_EXTRACTED_DECISION_DATA_COL_NAME = "quality_extracted_label"
 UQD_JOB_SCORE_OVERRIDE_COL_NAME = "is_correct"
-UQD_QUEUE_ID_COL_NAME = "queue_id"
-UQD_QUEUE_NAME_COL_NAME = "queue_name"
 
 
 
@@ -239,6 +240,8 @@ def uqd_transform(df, stats, mod_config):
 
     if UQD_QUEUE_ID_COL_NAME not in df.columns:
         df[UQD_QUEUE_ID_COL_NAME] = pd.NA
+    if UQD_QUEUE_NAME_COL_NAME not in df.columns:
+        df[UQD_QUEUE_NAME_COL_NAME] = pd.NA
 
     quality_methodology = mod_config.get("quality_methodology", None)
     use_extracted = mod_config.get("use_extracted", False)
@@ -274,7 +277,8 @@ def uqd_transform(df, stats, mod_config):
         UQD_AUDITOR_ID_COL_NAME             : "auditor_id",
         UQD_JOB_ID_COL_NAME                 : "job_id",
         UQD_SUBMISSION_DATE_COL_NAME        : "job_date",
-        UQD_WORKFLOW_COL_NAME               : "workflow",
+        UQD_QUEUE_NAME_COL_NAME             : "rating_queue_name",
+        UQD_QUEUE_ID_COL_NAME               : "rating_queue_id",
         uqd_rater_decision_column           : "rater_parse_data",
         uqd_auditor_decision_column         : "auditor_parse_data",
     }
@@ -326,7 +330,7 @@ def uqd_transform(df, stats, mod_config):
     # Remove excluded queues
     if excluded_queues:
         initial_count = len(df)
-        df = df[~df["workflow"].isin(excluded_queues)].copy()
+        df = df[~df["rating_queue_name"].isin(excluded_queues)].copy()
         excluded_count = initial_count - len(df)
         stats["rows_skipped_excluded_queues"] = int(excluded_count)
 
@@ -386,8 +390,8 @@ def uqd_transform(df, stats, mod_config):
     df = df[~combined_mask].copy()
 
     
-    # Keep only relevant columns
-    cols = ["job_date", "workflow", "job_id", "job_override_score", UQD_QUEUE_ID_COL_NAME, "rater_id", "rater_labels"] + ["raw_data_pretransform_json"]
+    # Keep only relevant columns (UQD queues are RATING queues; no audit queue here)
+    cols = ["job_date", "rating_queue_name", "rating_queue_id", "job_id", "job_override_score", "rater_id", "rater_labels"] + ["raw_data_pretransform_json"]
     if needs_auditor:
         cols += ["auditor_id", "auditor_labels"]
     df = df[cols]
@@ -448,7 +452,7 @@ def uqd_transform(df, stats, mod_config):
     
     
     # Rebuild df
-    base_cols = ["workflow", "job_date", "rater_id", "job_id", "job_override_score", UQD_QUEUE_ID_COL_NAME]  + ["raw_data_pretransform_json"]  # base columns always present
+    base_cols = ["rating_queue_name", "rating_queue_id", "job_date", "rater_id", "job_id", "job_override_score"]  + ["raw_data_pretransform_json"]  # base columns always present
     if needs_auditor:
         base_cols.insert(2, "auditor_id")  # order: date, rater_id, auditor_id, job_id
 

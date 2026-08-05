@@ -1,0 +1,373 @@
+"""AGGREGATE reshape per WG Search Measurement - Page Quality Eval (a01TR00000hKP4qYAGn1).
+
+Dati audit gia' pre-aggregati dal client, nessun grano per-job/per-rater nel senso "eval
+parquet" del resto della pipeline - ma il tab "qa_report" ha comunque una riga per audit
+con annotator_id/auditor_id, quindi un grano contributor esiste ed e' sfruttabile. Ogni
+reporting week vengono consegnati 3 workbook Excel (uno per workflow/market) nella cartella
+"WE yyyy.mm.dd", ciascuno con (tra gli altri) due tab rilevanti:
+
+  - "<market>_..._qa_report" (fine tab name, es. 'EN_IN_PQ_Prod_qa_report'): una riga per
+    audit, colonne annotator_id, auditor_id, auditor_organization, instance_id, QA_score,
+    audit_status ('Audit Approved' / 'Audit Rejected'), original_submission_time, ...
+  - "Overview": pre-aggregato, una riga per (auditor_organization, batch_name):
+    auditor_organization | queue | batch_name | total_audits | audits_passed | ...
+
+Regola di business (fornita dal provider dati, uguale per entrambi i tab):
+  - tenere solo auditor_organization == "facebook"
+
+Le due tab producono due livelli della QL ladder (non piu' un solo `smr-workflow`):
+  - "contributor": dal tab qa_report, una riga per (file/market, annotator_id) - il grano
+    piu' fine disponibile in questa sorgente.
+  - "objective": dal tab Overview, una riga per file/market (il tab e' gia' aggregato al
+    livello auditor_organization/batch, quindi qui non c'e' grano contributor - le colonne
+    rater-derived (raters_above_target/raters_evaluated/pct_raters_above_target) restano
+    NA per design, non 0: uno zero sarebbe indistinguibile da "nessun rater sopra target").
+
+Consistenza tra i due tab, verificata sul dato reale (EN_IN, WE 2026.07.31): 289 righe
+facebook nel qa_report (280 'Audit Approved', 9 'Audit Rejected', 20 annotator_id distinti)
+== la riga facebook di Overview (total_audits=289, audits_passed=280).
+
+Il market NON e' presente come colonna nei dati - va ricavato dal nome file: il token tra
+il prefisso fisso "Search_Component_Page_Quality_" e il primo spazio, con '_' sostituito
+da '-' (es. "...Quality_EN_IN - Audit Data 07_17_2026 - 07_24_2026.xlsx" -> "EN-IN"). Il
+market pilota poi la risoluzione project_objective_id/name via objective_cache
+(market_objective, 1:1 per progetto); l'obiettivo irrisolto usa objective_cache.UNMAPPED
+mantenendo comunque il market della riga.
+
+Poiche' aggregate_engine concatena tutti i file di un livello in un unico DataFrame
+perdendo il filename, questo modulo ri-globba da se' la cartella settimana (stesso
+file_pattern dichiarato nel DSL, con fallback a DEFAULT_FILE_PATTERN quando il livello
+richiesto non ha una entry propria in module_config.aggregation_levels) per attribuire una
+riga per file - stesso approccio di _load_pattern in mod_a01Hs00001q1a2VIAQ.py. Il
+`combined_df` passato dall'engine e' ignorato di proposito: serve solo all'engine come gate
+"esiste almeno un file questa settimana".
+"""
+
+import glob
+import os
+import re
+
+import pandas as pd
+
+import pipeline_lib.config as cfg
+import pipeline_lib.pipeline_utils as pu
+
+RAWDATA_BASE_DIR = cfg.RAWDATA_ROOT_PATH
+
+AUDITOR_ORG_KEEP = "facebook"
+QA_REPORT_SHEET_SUFFIX = "_qa_report"           # match case/space-insensitive, suffix first
+OVERVIEW_SHEET = "overview"                     # match case/space-insensitive
+MARKET_PREFIX = "Search_Component_Page_Quality_"
+DEFAULT_FILE_PATTERN = "*Audit Data*.xlsx"
+
+# Exact output column order for each QL level (contract with the QL ladder / downstream
+# consumers - reindexed onto every produced frame regardless of source column order).
+CONTRIBUTOR_COLUMNS = [
+    "mercury_project_id", "segment", "pipeline_project_id", "reporting_week", "rater_id",
+    "project_objective_id", "project_objective_name", "market", "market_overridden",
+    "jobs_distinct", "auditors_distinct", "audit_queues_distinct", "rating_queues_distinct",
+    "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
+    "weight_total", "weight_correct", "jobs_total", "jobs_correct",
+    "score_label", "score_job", "score", "precision", "recall", "f1",
+    "project_objective_target", "is_above_target",
+    "pipeline_base", "pipeline_metric",
+]
+
+OBJECTIVE_COLUMNS = [
+    "mercury_project_id", "segment", "pipeline_project_id", "reporting_week",
+    "project_objective_id", "project_objective_name", "market", "market_overridden",
+    "contributors_active", "jobs_distinct", "auditors_distinct", "audit_queues_distinct",
+    "rating_queues_distinct",
+    "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
+    "weight_total", "weight_correct", "jobs_total", "jobs_correct",
+    "score_label", "score_job", "score", "precision", "recall", "f1",
+    "project_objective_target", "raters_above_target", "raters_evaluated",
+    "pct_raters_above_target",
+    "pipeline_base", "pipeline_metric",
+]
+
+
+def _norm(s):
+    """Normalizza per confronti robusti: collassa gli spazi, strip, lowercase."""
+    return re.sub(r"\s+", " ", str(s)).strip().lower()
+
+
+def _resolve_sheet(xls, exact_name=None, suffix=None, contains=None, label="tab"):
+    """Identificazione robusta di un tab: match esatto normalizzato, poi suffix, poi
+    'contains', tutti sul nome normalizzato."""
+    norm = {name: _norm(name) for name in xls.sheet_names}
+    if exact_name:
+        for name, n in norm.items():
+            if n == exact_name:
+                return name
+    if suffix:
+        for name, n in norm.items():
+            if n.endswith(suffix):
+                return name
+    if contains:
+        for name, n in norm.items():
+            if contains in n:
+                return name
+    raise ValueError(
+        f"Nessun tab '{label}' in {os.path.basename(str(xls.io))}; sheets={xls.sheet_names}"
+    )
+
+
+def _resolve_overview_sheet(xls):
+    return _resolve_sheet(xls, exact_name=OVERVIEW_SHEET, contains=OVERVIEW_SHEET, label="Overview")
+
+
+def _resolve_qa_report_sheet(xls):
+    return _resolve_sheet(
+        xls, suffix=QA_REPORT_SHEET_SUFFIX, contains="qa_report", label="qa_report"
+    )
+
+
+def _read_sheet(path, resolver):
+    with pd.ExcelFile(path, engine="openpyxl") as xls:
+        sheet = resolver(xls)
+        df = pd.read_excel(xls, sheet_name=sheet, dtype=str, keep_default_na=False)
+    df.columns = [_norm(c) for c in df.columns]     # header normalizzato
+    return df
+
+
+def _read_overview(path):
+    return _read_sheet(path, _resolve_overview_sheet)
+
+
+def _read_qa_report(path):
+    return _read_sheet(path, _resolve_qa_report_sheet)
+
+
+def _workflow_from_filename(path):
+    """Market = token dopo 'Search_Component_Page_Quality_' fino al primo spazio,
+    con '_' -> '-'. Es: '...Quality_EN_IN - Audit Data ...' -> 'EN-IN'."""
+    base = os.path.basename(path)
+    m = re.search(re.escape(MARKET_PREFIX) + r"(\S+)", base)
+    if not m:
+        raise ValueError(f"Impossibile isolare il market dal filename: {base}")
+    return m.group(1).replace("_", "-")
+
+
+def _file_pattern(project_metadata, level):
+    """Unica fonte di verita' per il glob: il file_pattern del livello richiesto nel DSL,
+    con fallback al pattern di default quando il livello non ha una entry propria in
+    module_config.aggregation_levels."""
+    mc = (project_metadata.get("project_config", {}) or {}).get("module_config", {}) or {}
+    lvl = (mc.get("aggregation_levels", {}) or {}).get(level, {}) or {}
+    return lvl.get("file_pattern", DEFAULT_FILE_PATTERN)
+
+
+def _facebook_pass_rate(overview_df):
+    for col in ("auditor_organization", "total_audits", "audits_passed"):
+        if col not in overview_df.columns:
+            raise ValueError(f"Colonna '{col}' assente nel tab Overview")
+    fb = overview_df[overview_df["auditor_organization"].map(_norm) == AUDITOR_ORG_KEEP]
+    if fb.empty:
+        return None
+    total = pd.to_numeric(fb["total_audits"], errors="coerce").sum()
+    passed = pd.to_numeric(fb["audits_passed"], errors="coerce").sum()
+    if not total or pd.isna(total):
+        return None
+    return {
+        "total_audits": float(total),
+        "audits_passed": float(passed),
+        "pass_rate": float(passed) / float(total),
+    }
+
+
+def _iter_market_files(weekdatestr, project_metadata, level):
+    """Yields (path, market) for every source file this week, market already resolved
+    from the filename. Corrupted/lockato/mal-nominato files are skipped with a [WARN]
+    print rather than failing the whole level."""
+    project_id = project_metadata["project_id"]
+    folder = pu.get_week_folder(
+        pd.to_datetime(weekdatestr, errors="coerce"), project_id, RAWDATA_BASE_DIR
+    )["path"]
+    if not folder or not os.path.isdir(folder):
+        return
+
+    pattern = _file_pattern(project_metadata, level)
+    for path in sorted(glob.glob(os.path.join(folder, pattern))):
+        try:
+            market = _workflow_from_filename(path)
+        except Exception as e:
+            print(f"[WARN] {project_id}: skip file {os.path.basename(path)}: {e}")
+            continue
+        yield path, market
+
+
+def _resolve_objective(project_id, market):
+    """(objective_id, objective_name) for a market via the market->objective cache,
+    case-insensitive on the market key. Unresolved -> objective_cache.UNMAPPED for both."""
+    import pipeline_lib.objective_cache as objective_cache
+
+    b_map = objective_cache.lookup_market_objectives(project_id)
+    upper = {str(k).upper(): v for k, v in b_map.items()}
+    hit = upper.get(str(market).upper())
+    if hit is None:
+        return objective_cache.UNMAPPED, objective_cache.UNMAPPED
+    return hit
+
+
+def _resolve_target(project_id, objective_id, project_metadata):
+    """Objective target (0-1) via objective_cache, falling back to the masterfile's
+    project_target, else NA."""
+    import pipeline_lib.objective_cache as objective_cache
+
+    targets = objective_cache.lookup_objective_targets(project_id)
+    target = targets.get(objective_id)
+    if target is None:
+        target = project_metadata.get("project_target")
+    return target if target is not None else pd.NA
+
+
+def _identity_columns(weekdatestr, project_metadata):
+    return {
+        "mercury_project_id": project_metadata["mercury_project_id"],
+        "segment": str(project_metadata["pipeline_segment"]),
+        "pipeline_project_id": project_metadata["project_id"],
+        "reporting_week": weekdatestr,
+        "pipeline_base": project_metadata.get("project_base"),
+        "pipeline_metric": project_metadata.get("project_metric"),
+    }
+
+
+def _generate_contributor(weekdatestr, project_metadata):
+    project_id = project_metadata["project_id"]
+    identity = _identity_columns(weekdatestr, project_metadata)
+
+    rows = []
+    for path, market in _iter_market_files(weekdatestr, project_metadata, "contributor"):
+        try:
+            qa = _read_qa_report(path)
+        except Exception as e:
+            print(f"[WARN] {project_id}: skip file {os.path.basename(path)}: {e}")
+            continue
+
+        for col in ("annotator_id", "auditor_id", "audit_status", "instance_id"):
+            if col not in qa.columns:
+                print(f"[WARN] {project_id}: colonna '{col}' assente in {os.path.basename(path)} - skip file")
+                break
+        else:
+            fb = qa[qa["auditor_organization"].map(_norm) == AUDITOR_ORG_KEEP] if "auditor_organization" in qa.columns else qa.iloc[0:0]
+
+            obj_id, obj_name = _resolve_objective(project_id, market)
+            target = _resolve_target(project_id, obj_id, project_metadata)
+
+            has_target = target is not None and target is not pd.NA
+            for annotator_id, grp in fb.groupby("annotator_id", dropna=False):
+                jobs_total = len(grp)
+                jobs_correct = int((grp["audit_status"].map(_norm) == "audit approved").sum())
+                score = (jobs_correct / jobs_total) if jobs_total else None
+                is_above_target = (score >= target) if (score is not None and has_target) else pd.NA
+
+                row = dict(identity)
+                row.update({
+                    "rater_id": str(annotator_id),
+                    "project_objective_id": obj_id,
+                    "project_objective_name": obj_name,
+                    "market": market,
+                    "market_overridden": False,
+                    "jobs_distinct": grp["instance_id"].nunique(),
+                    "auditors_distinct": grp["auditor_id"].nunique(),
+                    "audit_queues_distinct": pd.NA,
+                    "rating_queues_distinct": pd.NA,
+                    "labels_total": pd.NA,
+                    "labels_correct": pd.NA,
+                    "tp": pd.NA, "fp": pd.NA, "tn": pd.NA, "fn": pd.NA,
+                    "labels_exact": pd.NA,
+                    "labels_relative": pd.NA,
+                    "weight_total": pd.NA,
+                    "weight_correct": pd.NA,
+                    "jobs_total": jobs_total,
+                    "jobs_correct": jobs_correct,
+                    "score_label": pd.NA,
+                    "score_job": score,
+                    "score": score,
+                    "precision": pd.NA,
+                    "recall": pd.NA,
+                    "f1": pd.NA,
+                    "project_objective_target": target,
+                    "is_above_target": is_above_target,
+                })
+                rows.append(row)
+
+    if not rows:
+        return pd.DataFrame(columns=CONTRIBUTOR_COLUMNS)
+
+    df = pd.DataFrame(rows)
+    return df.reindex(columns=CONTRIBUTOR_COLUMNS)
+
+
+def _generate_objective(weekdatestr, project_metadata):
+    project_id = project_metadata["project_id"]
+    identity = _identity_columns(weekdatestr, project_metadata)
+
+    rows = []
+    for path, market in _iter_market_files(weekdatestr, project_metadata, "objective"):
+        try:
+            overview = _read_overview(path)
+            stats = _facebook_pass_rate(overview)
+        except Exception as e:
+            print(f"[WARN] {project_id}: skip file {os.path.basename(path)}: {e}")
+            continue
+        if stats is None:
+            print(f"[WARN] {project_id}: nessuna riga facebook in {os.path.basename(path)}")
+            continue
+
+        obj_id, obj_name = _resolve_objective(project_id, market)
+        target = _resolve_target(project_id, obj_id, project_metadata)
+        score = stats["pass_rate"]
+
+        row = dict(identity)
+        row.update({
+            "project_objective_id": obj_id,
+            "project_objective_name": obj_name,
+            "market": market,
+            "market_overridden": False,
+            "contributors_active": pd.NA,
+            "jobs_distinct": pd.NA,
+            "auditors_distinct": pd.NA,
+            "audit_queues_distinct": pd.NA,
+            "rating_queues_distinct": pd.NA,
+            "labels_total": pd.NA,
+            "labels_correct": pd.NA,
+            "tp": pd.NA, "fp": pd.NA, "tn": pd.NA, "fn": pd.NA,
+            "labels_exact": pd.NA,
+            "labels_relative": pd.NA,
+            "weight_total": pd.NA,
+            "weight_correct": pd.NA,
+            "jobs_total": stats["total_audits"],
+            "jobs_correct": stats["audits_passed"],
+            "score_label": pd.NA,
+            "score_job": score,
+            "score": score,
+            "precision": pd.NA,
+            "recall": pd.NA,
+            "f1": pd.NA,
+            "project_objective_target": target,
+            # This level is built from the Overview tab only - no contributor grain here,
+            # and NA-not-zero is a hard design rule (a 0 would read as "no rater above
+            # target" rather than "not computable at this grain").
+            "raters_above_target": pd.NA,
+            "raters_evaluated": pd.NA,
+            "pct_raters_above_target": pd.NA,
+        })
+        rows.append(row)
+
+    if not rows:
+        return pd.DataFrame(columns=OBJECTIVE_COLUMNS)
+
+    df = pd.DataFrame(rows)
+    return df.reindex(columns=OBJECTIVE_COLUMNS)
+
+
+def generate_report(level, combined_df, weekdatestr, project_metadata):
+    if level == "contributor":
+        return _generate_contributor(weekdatestr, project_metadata)
+    if level == "objective":
+        return _generate_objective(weekdatestr, project_metadata)
+    raise ValueError(
+        f"Livello AGGREGATE non supportato '{level}' per {project_metadata.get('project_id')}"
+    )

@@ -51,7 +51,7 @@ INFO_COLUMN_RULES = {
         "fallbacks": [GALA_AUDIT_STATUS_COL_NAME],
         "required": True
     },
-    "workflow": {
+    "audit_queue_name": {
         "config_key": "workflow_column",
         "fallbacks": [GALA_WORKFLOW_COL_NAME],
         "required": False,   # created if missing
@@ -120,8 +120,8 @@ def gala_transform(df, stats, mod_config):
                 stats["transform_error"] = f"Unable to map {std_name} column"
                 print(stats["transform_error"])
                 return None
-            elif std_name == "workflow":
-                df["workflow"] = "default_workflow"
+            elif std_name == "audit_queue_name":
+                df["audit_queue_name"] = "default_workflow"
             else:
                 stats["manual_score"] = "no manual score column"
                 continue
@@ -335,17 +335,17 @@ def gala_transform(df, stats, mod_config):
 
 
     # Keep only relevant columns
-    col_list_keep = ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] + list(valid_rubric_map.values()) + ["raw_data_pretransform_json"]
+    col_list_keep = ['audit_queue_name', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] + list(valid_rubric_map.values()) + ["raw_data_pretransform_json"]
     df = df[col_list_keep]
 
-    # OUTPUT: ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [r_rubric1, r_rubric2, ... r_default_rubric]
+    # OUTPUT: ['audit_queue_name', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [r_rubric1, r_rubric2, ... r_default_rubric]
 
 
 
     # Unpivot rubric
     df_long = (
         df.melt(
-            id_vars=["workflow", "job_date", "rater_id", "auditor_id", "job_id", "job_overall_correct", "job_manual_score"] + ["raw_data_pretransform_json"],
+            id_vars=["audit_queue_name", "job_date", "rater_id", "auditor_id", "job_id", "job_overall_correct", "job_manual_score"] + ["raw_data_pretransform_json"],
             value_vars=list(valid_rubric_map.values()),
             var_name="rubric",
             value_name="factor"
@@ -372,7 +372,7 @@ def gala_transform(df, stats, mod_config):
     df = df_long.copy()
 
     # OUTPUT
-    # ['workflow', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [rubric, factor, rubric_penalty, rubric_score] [raw_data_pretransform_json]
+    # ['audit_queue_name', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [rubric, factor, rubric_penalty, rubric_score] [raw_data_pretransform_json]
 
     return df
 

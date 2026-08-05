@@ -13,16 +13,46 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+# Legacy report-level keys (the DSL aggregation_levels keys, kept for config
+# compatibility) -> new output filename tags. The smr-/dmp-/uqv2- names belonged to the
+# retired SQL report set; the new table set is prefixed agg- to stay distinguishable.
+LEGACY_LEVEL_TAGS = {
+    "smr-workflow": "agg-workflow",
+    "smr-rater-label": "agg-rater-label",
+    "smr-job-label": "agg-job-label",
+    "smr-error-contribution": "agg-error-contribution",
+    "uqv2-quality-rater": "agg-rater",
+    "uqv2-quality-rater-job": "agg-rater-job",
+    "dmp-job-incorrect": "agg-job-incorrect",
+}
+
+
+def _output_tag(level: str) -> str:
+    tag = LEGACY_LEVEL_TAGS.get(level)
+    if tag:
+        return tag
+    return level if level.startswith("agg-") else f"agg-{level}"
+
+
 def process_aggregate_item(item, project_metadata):
     """Handles a transformation_queue item for a project whose DSL module is 'AGGREGATE'.
 
-    These projects have no granular data and never produce UQv2 parquet. Instead, for each
+    These projects have no granular data and never produce eval parquet. Instead, for each
     aggregation level declared in module_config.aggregation_levels, this glob-matches whatever
-    source files currently exist in the project's weekly raw folder, hands the concatenation
-    to the project's dedicated reshape module, and writes the resulting OLAP CSV directly -
-    bypassing DuckDB/UQv2 entirely. Re-running with more source files present simply
-    overwrites the CSV with an updated aggregate; there is no notion of a partially-complete
-    transform for this module.
+    source files currently exist in the project's weekly raw folder and hands the concatenation
+    to the project's dedicated reshape module.
+
+    Two output paths, decided by the level key:
+      - When the level is one of cfg.QL_LEVELS ("label"/"job"/"contributor"/"objective"/
+        "workflow"/"project"), the reshape module's output IS a real QL table: it is written
+        via ql_sync.write_ql_table (dual parquet+CSV, owner_id=project_id) exactly like the
+        DuckDB-derived levels, so it lands in the same ladder and is consumed unchanged
+        downstream. An empty DataFrame for a QL level is skipped (logged), not written.
+      - Any other level key keeps the legacy path: the reshape module's output is written
+        directly as an OLAP CSV (agg-<level> naming) - bypassing DuckDB/eval entirely.
+
+    Re-running with more source files present simply overwrites the output with an updated
+    aggregate; there is no notion of a partially-complete transform for this module.
     """
     project_id = item["project_id"]
     data_week = pd.to_datetime(item["data_week"], errors="coerce")
@@ -54,7 +84,11 @@ def process_aggregate_item(item, project_metadata):
         return False, process_item_dict
 
     try:
-        report_module = importlib.import_module(f"pipeline_lib.aggregate_transformers.mod_{project_id}")
+        # All per-project modules live in project_transformers (one folder, two
+        # contracts): AGGREGATE reshape modules expose generate_report(), granular
+        # ADHOC modules expose transform().
+        module_name = pu.resolve_project_module("pipeline_lib.project_transformers", project_id)
+        report_module = importlib.import_module(module_name)
     except ImportError as e:
         logger.error(f"Failed to load aggregate transformer for project '{project_id}': {e}")
         process_item_dict["transform_info"] = {"transform_error": f"aggregate_module_not_found: {e}"}
@@ -98,7 +132,27 @@ def process_aggregate_item(item, project_metadata):
 
             report_df = report_module.generate_report(level, combined_df, data_week_str, project_metadata)
 
-            report_name = f"{project_id}_{data_week_str}_{project_base}_{level}.csv"
+            if level in cfg.QL_LEVELS:
+                if report_df is None or report_df.empty:
+                    logger.info(
+                        f"Empty QL level '{level}' produced for project {project_id}, "
+                        f"week {data_week_str} - skipping"
+                    )
+                    continue
+                # Lazy import: keeps ql_sync (and its own imports) out of the AGGREGATE
+                # import path until a project actually produces a real QL-ladder table.
+                from pipeline_lib.ql_sync import write_ql_table
+
+                write_ql_table(report_df, project_id, data_week_str, level)
+                output_filenames.append(f"{project_id}_{data_week_str}_ql-{level}")
+                continue
+
+            # Output naming: the old smr-/dmp-/uqv2- report names belong to the retired
+            # SQL report set. Aggregate outputs carry the agg- prefix so the new table
+            # set is clearly distinguishable (DSL aggregation_levels keys and the
+            # generate_report contract keep the legacy level names unchanged).
+            output_tag = _output_tag(level)
+            report_name = f"{project_id}_{data_week_str}_{project_base}_{output_tag}.csv"
             report_path = os.path.join(olap_folder, report_name)
             pu.save_df_to_filepath(report_df, report_path)
             output_filenames.append(report_name)

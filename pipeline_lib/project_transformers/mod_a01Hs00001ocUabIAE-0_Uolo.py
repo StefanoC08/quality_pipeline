@@ -14,13 +14,13 @@ COLUMN_MAP = {
     "source.actor_id":                   "rater_id",
     "latest.workerId":                   "auditor_id",
     "source.date":                       "job_date",
-    "latest.jobTitle":                   "workflow",
+    "latest.jobTitle":                   "audit_queue_name",
     "latest.judgment.qa_central_claim":  "qa_central_claim",
     "latest.judgment.qa_claim_rating":   "qa_claim_rating",
     "latest.judgment.qa_evidence_found": "qa_evidence_found",
 }
 
-BASE_COLS    = ["workflow", "job_date", "job_id", "rater_id", "auditor_id", "raw_data_pretransform_json"]
+BASE_COLS    = ["audit_queue_name", "job_date", "job_id", "rater_id", "auditor_id", "raw_data_pretransform_json"]
 LABEL_NAME   = "misinfo_detection"
 POSITIVE_VAL = "misinfo"
 VALID_VALUES = {"misinfo", "not_misinfo"}
@@ -111,8 +111,8 @@ def _derive_auditor_response(row):
 def adhoc_transform(df, stats):
     df.rename(columns=COLUMN_MAP, inplace=True, errors="ignore")
 
-    if "workflow" not in df.columns:
-        df["workflow"] = "default_workflow"
+    if "audit_queue_name" not in df.columns:
+        df["audit_queue_name"] = "default_workflow"
     
     # Rows carrying no rater verdict at all. Counted, not just filtered, so the ingest
     # report's row funnel balances instead of showing them as unaccounted-for losses.

@@ -25,12 +25,12 @@ COLUMN_MAP = {
     "source.review_time_in_millisecs"           : "review_time_in_millisecs",
     "source.Vendor"                             : "vendor",
     "latest.committedAt"                        : "job_date",
-    "latest.jobTitle"                           : "workflow",
+    "latest.jobTitle"                           : "audit_queue_name",
     "latest.workerId"                           : "auditor_id",
 }
 
 # Columns carried into the long-format output
-BASE_COLS = ["workflow", "job_date", "job_id", "rater_id", "auditor_id", "raw_data_pretransform_json"]
+BASE_COLS = ["audit_queue_name", "job_date", "job_id", "rater_id", "auditor_id", "raw_data_pretransform_json"]
 
 # JSON keys inside the `responses` column and their target column names
 RATING_KEYS = [
@@ -171,7 +171,7 @@ def adhoc_transform(df, stats):
             return "OOPS Ads Integrity Main"
         else:
             return "OOPS Ads Integrity Other"
-    df["workflow"] = df["workflow"].apply(rename_workflow)
+    df["audit_queue_name"] = df["audit_queue_name"].apply(rename_workflow)
 
     # Keep only finalized jobs: column latest.jobStatus (lowercase) == "finalized"
     df = df[df["latest.jobStatus"].str.lower() == "finalized"].copy()
@@ -179,7 +179,7 @@ def adhoc_transform(df, stats):
     
     # TODO: implement Experiment Queue
     # Keep only Main queue data for now
-    df = df[df["workflow"] == "OOPS Ads Integrity Main"].copy()
+    df = df[df["audit_queue_name"] == "OOPS Ads Integrity Main"].copy()
     if df.empty:
         logger.warning("No rows remain after filtering for 'OOPS Ads Integrity Main' workflow.")
         return df

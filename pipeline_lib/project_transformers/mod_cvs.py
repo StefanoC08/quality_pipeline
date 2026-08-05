@@ -117,7 +117,7 @@ def cvs_transform(df, stats, mod_config):
         CVS_AUDITOR_ID_COL_NAME                 : "auditor_id",
         CVS_JOB_ID_COL_NAME                     : "job_id",
         CVS_SUBMISSION_DATE_COL_NAME            : "job_date",
-        CVS_WORKFLOW_COL_NAME                   : "workflow",
+        CVS_WORKFLOW_COL_NAME                   : "audit_queue_name",
         CVS_RATER_DECISION_DATA_COL_NAME        : "rater_decision_data",
         CVS_AUDITOR_DECISION_DATA_COL_NAME      : "auditor_decision_data"
     }
@@ -129,10 +129,10 @@ def cvs_transform(df, stats, mod_config):
     df = df[df["job_date"].notnull()].copy()
 
     # Filter out combined_routing which is not used
-    df = df[df["workflow"] != 'combined_routing']
+    df = df[df["audit_queue_name"] != 'combined_routing']
 
     # Keep only relevant columns
-    columns_to_keep = ["job_date", "workflow", "job_id", "rater_id", "rater_decision_data", "auditor_decision_data"]
+    columns_to_keep = ["job_date", "audit_queue_name", "job_id", "rater_id", "rater_decision_data", "auditor_decision_data"]
     df = df[columns_to_keep].copy()
 
     # Fix JSON separator
@@ -191,7 +191,7 @@ def cvs_transform(df, stats, mod_config):
     stats["label_list"] = all_labels
     
     # Rebuild df
-    base_cols = ["workflow", "job_date", "rater_id", "auditor_id", "job_id"]
+    base_cols = ["audit_queue_name", "job_date", "rater_id", "auditor_id", "job_id"]
     base_df = df[base_cols].copy()
 
     # concateno: base + pivotate
