@@ -66,6 +66,31 @@ scored AS (
     FROM label_side l
     LEFT JOIN job_side j
       USING (pipeline_project_id, reporting_week, rater_id)
+),
+-- score: primary metric selected by pipeline_metric (case-insensitive); accuracy,
+-- agreement, blank and unrecognised values all fall back to the old base-dependent
+-- job/label rule (score_job/score_label are real columns of `scored` here, not a
+-- same-SELECT alias reference). Materialised in its own CTE so is_above_target below
+-- can reference `score` directly instead of recomputing the whole CASE a second time.
+metric_scored AS (
+    SELECT
+        scored.*,
+        CASE WHEN labels_total = 0 THEN NULL ELSE labels_exact / labels_total END AS score_exact,
+        CASE WHEN labels_total = 0 THEN NULL ELSE labels_relative / labels_total END AS score_relative,
+        CASE LOWER(TRIM(pipeline_metric))
+            WHEN 'f1' THEN CASE WHEN 2 * tp + fp + fn = 0 THEN NULL ELSE 2 * tp / (2 * tp + fp + fn) END
+            WHEN 'precision' THEN CASE WHEN tp + fp = 0 THEN NULL ELSE tp / (tp + fp) END
+            WHEN 'recall' THEN CASE WHEN tp + fn = 0 THEN NULL ELSE tp / (tp + fn) END
+            WHEN 'exact' THEN CASE WHEN labels_total = 0 THEN NULL ELSE labels_exact / labels_total END
+            WHEN 'exact agreement' THEN CASE WHEN labels_total = 0 THEN NULL ELSE labels_exact / labels_total END
+            WHEN 'relative' THEN CASE WHEN labels_total = 0 THEN NULL ELSE labels_relative / labels_total END
+            WHEN 'relative agreement' THEN CASE WHEN labels_total = 0 THEN NULL ELSE labels_relative / labels_total END
+            ELSE CASE
+                WHEN '{base}' IN ('halo', 'audit') THEN COALESCE(score_job, score_label)
+                ELSE score_label
+            END
+        END AS score
+    FROM scored
 )
 SELECT
     mercury_project_id,
@@ -73,7 +98,7 @@ SELECT
     pipeline_project_id,
     reporting_week,
     rater_id,
-    scored.project_objective_id,
+    metric_scored.project_objective_id,
     project_objective_name,
     market,
     market_overridden,
@@ -93,30 +118,28 @@ SELECT
     jobs_total,
     jobs_correct,
 
-    score_label,
-    score_job,
-    CASE
-        WHEN '{base}' IN ('halo', 'audit') THEN COALESCE(score_job, score_label)
-        ELSE score_label
-    END AS score,
+    score,
+    -- accuracy: the named panel's base-dependent counterpart to `score` - exactly the
+    -- old ELSE branch of the score CASE (score_job/score_label are still real columns of
+    -- `scored`/`metric_scored` above, just no longer part of this final panel).
+    CASE WHEN '{base}' IN ('halo', 'audit') THEN COALESCE(score_job, score_label) ELSE score_label END AS accuracy,
     CASE WHEN tp + fp = 0 THEN NULL ELSE tp / (tp + fp) END AS precision,
     CASE WHEN tp + fn = 0 THEN NULL ELSE tp / (tp + fn) END AS recall,
     CASE WHEN 2 * tp + fp + fn = 0 THEN NULL ELSE 2 * tp / (2 * tp + fp + fn) END AS f1,
+    score_exact AS exact_agreement,
+    score_relative AS relative_agreement,
 
     COALESCE(tm.target, {fallback_target}) AS project_objective_target,
+    -- is_above_target compares the same primary metric exposed as `score` (materialised
+    -- in metric_scored above), not a hardcoded accuracy/agreement rule.
     CASE
         WHEN COALESCE(tm.target, {fallback_target}) IS NULL THEN NULL
-        ELSE (
-            CASE
-                WHEN '{base}' IN ('halo', 'audit') THEN COALESCE(score_job, score_label)
-                ELSE score_label
-            END
-        ) >= COALESCE(tm.target, {fallback_target})
+        ELSE score >= COALESCE(tm.target, {fallback_target})
     END AS is_above_target,
 
     pipeline_base,
     pipeline_metric
-FROM scored
+FROM metric_scored
 LEFT JOIN target_map tm
-  ON scored.project_objective_id = tm.project_objective_id
+  ON metric_scored.project_objective_id = tm.project_objective_id
 ORDER BY pipeline_project_id, reporting_week, rater_id

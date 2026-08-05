@@ -19,6 +19,16 @@ from pipeline_lib.queue_lookup import lookup_queue_names, lookup_queue_ids
 import logging
 logger = logging.getLogger(__name__)
 
+# Recognised _project_metric values (case-insensitive; drives the QL `score` primary
+# metric selection in pipeline_lib/sql/levels/level_*.sql). Anything else - including
+# blank/None - falls back to the accuracy/agreement behaviour, silently for blank/None
+# but with a warning for a genuinely unrecognised value (see get_project_metadata()).
+KNOWN_PROJECT_METRICS = {
+    "accuracy", "agreement", "f1", "precision", "recall",
+    "exact agreement", "relative agreement",
+    "exact", "relative",  # short aliases accepted by the same SQL CASE (level_*.sql)
+}
+
 
 # --- Load Project Masterfile DF
 
@@ -179,7 +189,18 @@ def get_project_metadata(project_id, project_list):
     metadata["project_target"] = target_goal
 
     metadata["project_methodology"] = project_row.get("project_methodology", None)
-    metadata["project_metric"] = project_row.get("project_metric", None)
+    raw_metric = project_row.get("project_metric", None)
+    metadata["project_metric"] = raw_metric
+    metric_str = (
+        ""
+        if raw_metric is None or (isinstance(raw_metric, float) and pd.isna(raw_metric))
+        else str(raw_metric).strip()
+    )
+    if metric_str and metric_str.lower() not in KNOWN_PROJECT_METRICS:
+        logger.warning(
+            "unknown _project_metric '%s' for '%s' - score falls back to accuracy/agreement",
+            metric_str, project_id,
+        )
     metadata["project_data_type"] = project_row.get("project_data_type", None)
     metadata["project_base"] = project_row.get("project_base", None)
 

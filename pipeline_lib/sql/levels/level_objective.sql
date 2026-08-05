@@ -57,7 +57,15 @@ rater_label_side AS (
     SELECT
         pipeline_project_id, reporting_week, project_objective_id, rater_id,
         SUM(weight_total) AS weight_total,
-        SUM(weight_correct) AS weight_correct
+        SUM(weight_correct) AS weight_correct,
+        SUM(tp) AS tp,
+        SUM(fp) AS fp,
+        SUM(tn) AS tn,
+        SUM(fn) AS fn,
+        SUM(labels_total) AS labels_total,
+        SUM(labels_exact) AS labels_exact,
+        SUM(labels_relative) AS labels_relative,
+        ANY_VALUE(pipeline_metric) AS pipeline_metric
     FROM fact
     GROUP BY pipeline_project_id, reporting_week, project_objective_id, rater_id
 ),
@@ -69,19 +77,31 @@ rater_job_side AS (
     FROM fact_job
     GROUP BY pipeline_project_id, reporting_week, project_objective_id, rater_id
 ),
+-- rater_score follows the same primary-metric selection as the objective-grain `score`
+-- below (pipeline_metric per rater, case-insensitive) - who counts as "above target"
+-- must be judged on the same metric the dashboard displays as `score`.
 rater_scores AS (
     SELECT
         l.pipeline_project_id,
         l.reporting_week,
         l.project_objective_id,
         l.rater_id,
-        CASE
-            WHEN '{base}' IN ('halo', 'audit')
-            THEN COALESCE(
-                CASE WHEN j.jobs_total = 0 THEN NULL ELSE j.jobs_correct / j.jobs_total END,
-                CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
-            )
-            ELSE CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
+        CASE LOWER(TRIM(l.pipeline_metric))
+            WHEN 'f1' THEN CASE WHEN 2 * l.tp + l.fp + l.fn = 0 THEN NULL ELSE 2 * l.tp / (2 * l.tp + l.fp + l.fn) END
+            WHEN 'precision' THEN CASE WHEN l.tp + l.fp = 0 THEN NULL ELSE l.tp / (l.tp + l.fp) END
+            WHEN 'recall' THEN CASE WHEN l.tp + l.fn = 0 THEN NULL ELSE l.tp / (l.tp + l.fn) END
+            WHEN 'exact' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_exact / l.labels_total END
+            WHEN 'exact agreement' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_exact / l.labels_total END
+            WHEN 'relative' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_relative / l.labels_total END
+            WHEN 'relative agreement' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_relative / l.labels_total END
+            ELSE CASE
+                WHEN '{base}' IN ('halo', 'audit')
+                THEN COALESCE(
+                    CASE WHEN j.jobs_total = 0 THEN NULL ELSE j.jobs_correct / j.jobs_total END,
+                    CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
+                )
+                ELSE CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
+            END
         END AS rater_score
     FROM rater_label_side l
     LEFT JOIN rater_job_side j
@@ -131,8 +151,30 @@ SELECT
     j.jobs_total,
     j.jobs_correct,
 
-    CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END AS score_label,
-    CASE WHEN j.jobs_total = 0 THEN NULL ELSE j.jobs_correct / j.jobs_total END AS score_job,
+    -- score: primary metric selected by pipeline_metric (case-insensitive); accuracy,
+    -- agreement, blank and unrecognised values all fall back to the base-dependent
+    -- job/label rule (== accuracy below, unchanged from before this metric was made
+    -- selectable).
+    CASE LOWER(TRIM(l.pipeline_metric))
+        WHEN 'f1' THEN CASE WHEN 2 * l.tp + l.fp + l.fn = 0 THEN NULL ELSE 2 * l.tp / (2 * l.tp + l.fp + l.fn) END
+        WHEN 'precision' THEN CASE WHEN l.tp + l.fp = 0 THEN NULL ELSE l.tp / (l.tp + l.fp) END
+        WHEN 'recall' THEN CASE WHEN l.tp + l.fn = 0 THEN NULL ELSE l.tp / (l.tp + l.fn) END
+        WHEN 'exact' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_exact / l.labels_total END
+        WHEN 'exact agreement' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_exact / l.labels_total END
+        WHEN 'relative' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_relative / l.labels_total END
+        WHEN 'relative agreement' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_relative / l.labels_total END
+        ELSE CASE
+            WHEN '{base}' IN ('halo', 'audit')
+            THEN COALESCE(
+                CASE WHEN j.jobs_total = 0 THEN NULL ELSE j.jobs_correct / j.jobs_total END,
+                CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
+            )
+            ELSE CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
+        END
+    END AS score,
+    -- accuracy: the named panel's base-dependent counterpart to `score` - exactly the
+    -- old ELSE branch above (score_job/score_label, no longer output as their own
+    -- columns at this level).
     CASE
         WHEN '{base}' IN ('halo', 'audit')
         THEN COALESCE(
@@ -140,10 +182,12 @@ SELECT
             CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
         )
         ELSE CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
-    END AS score,
+    END AS accuracy,
     CASE WHEN l.tp + l.fp = 0 THEN NULL ELSE l.tp / (l.tp + l.fp) END AS precision,
     CASE WHEN l.tp + l.fn = 0 THEN NULL ELSE l.tp / (l.tp + l.fn) END AS recall,
     CASE WHEN 2 * l.tp + l.fp + l.fn = 0 THEN NULL ELSE 2 * l.tp / (2 * l.tp + l.fp + l.fn) END AS f1,
+    CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_exact / l.labels_total END AS exact_agreement,
+    CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_relative / l.labels_total END AS relative_agreement,
 
     COALESCE(tm.target, {fallback_target}) AS project_objective_target,
     CASE WHEN COALESCE(tm.target, {fallback_target}) IS NULL THEN NULL ELSE rc.raters_above_target END AS raters_above_target,

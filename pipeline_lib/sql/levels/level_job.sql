@@ -28,13 +28,27 @@ SELECT
 
     CASE WHEN weight_total = 0 THEN NULL ELSE weight_correct / weight_total END AS score_label,
     CASE WHEN jobs_total = 0 THEN NULL ELSE jobs_correct / jobs_total END AS score_job,
-    CASE
-        WHEN '{base}' IN ('halo', 'audit')
-        THEN COALESCE(
-            CASE WHEN jobs_total = 0 THEN NULL ELSE jobs_correct / jobs_total END,
-            CASE WHEN weight_total = 0 THEN NULL ELSE weight_correct / weight_total END
-        )
-        ELSE CASE WHEN weight_total = 0 THEN NULL ELSE weight_correct / weight_total END
+    CASE WHEN labels_total = 0 THEN NULL ELSE labels_exact / labels_total END AS exact_agreement,
+    CASE WHEN labels_total = 0 THEN NULL ELSE labels_relative / labels_total END AS relative_agreement,
+    -- score: primary metric selected by pipeline_metric (case-insensitive); accuracy,
+    -- agreement, blank and unrecognised values all fall back to the base-dependent
+    -- job/label rule below (unchanged from before this metric was made selectable).
+    CASE LOWER(TRIM(pipeline_metric))
+        WHEN 'f1' THEN CASE WHEN 2 * tp + fp + fn = 0 THEN NULL ELSE 2 * tp / (2 * tp + fp + fn) END
+        WHEN 'precision' THEN CASE WHEN tp + fp = 0 THEN NULL ELSE tp / (tp + fp) END
+        WHEN 'recall' THEN CASE WHEN tp + fn = 0 THEN NULL ELSE tp / (tp + fn) END
+        WHEN 'exact' THEN CASE WHEN labels_total = 0 THEN NULL ELSE labels_exact / labels_total END
+        WHEN 'exact agreement' THEN CASE WHEN labels_total = 0 THEN NULL ELSE labels_exact / labels_total END
+        WHEN 'relative' THEN CASE WHEN labels_total = 0 THEN NULL ELSE labels_relative / labels_total END
+        WHEN 'relative agreement' THEN CASE WHEN labels_total = 0 THEN NULL ELSE labels_relative / labels_total END
+        ELSE CASE
+            WHEN '{base}' IN ('halo', 'audit')
+            THEN COALESCE(
+                CASE WHEN jobs_total = 0 THEN NULL ELSE jobs_correct / jobs_total END,
+                CASE WHEN weight_total = 0 THEN NULL ELSE weight_correct / weight_total END
+            )
+            ELSE CASE WHEN weight_total = 0 THEN NULL ELSE weight_correct / weight_total END
+        END
     END AS score,
     CASE WHEN tp + fp = 0 THEN NULL ELSE tp / (tp + fp) END AS precision,
     CASE WHEN tp + fn = 0 THEN NULL ELSE tp / (tp + fn) END AS recall,

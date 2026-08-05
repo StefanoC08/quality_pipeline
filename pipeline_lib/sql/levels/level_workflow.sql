@@ -70,8 +70,30 @@ SELECT
     j.jobs_total,
     j.jobs_correct,
 
-    CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END AS score_label,
-    CASE WHEN j.jobs_total = 0 THEN NULL ELSE j.jobs_correct / j.jobs_total END AS score_job,
+    -- score: primary metric selected by pipeline_metric (case-insensitive); accuracy,
+    -- agreement, blank and unrecognised values all fall back to the base-dependent
+    -- job/label rule (== accuracy below, unchanged from before this metric was made
+    -- selectable).
+    CASE LOWER(TRIM(l.pipeline_metric))
+        WHEN 'f1' THEN CASE WHEN 2 * l.tp + l.fp + l.fn = 0 THEN NULL ELSE 2 * l.tp / (2 * l.tp + l.fp + l.fn) END
+        WHEN 'precision' THEN CASE WHEN l.tp + l.fp = 0 THEN NULL ELSE l.tp / (l.tp + l.fp) END
+        WHEN 'recall' THEN CASE WHEN l.tp + l.fn = 0 THEN NULL ELSE l.tp / (l.tp + l.fn) END
+        WHEN 'exact' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_exact / l.labels_total END
+        WHEN 'exact agreement' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_exact / l.labels_total END
+        WHEN 'relative' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_relative / l.labels_total END
+        WHEN 'relative agreement' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_relative / l.labels_total END
+        ELSE CASE
+            WHEN '{base}' IN ('halo', 'audit')
+            THEN COALESCE(
+                CASE WHEN j.jobs_total = 0 THEN NULL ELSE j.jobs_correct / j.jobs_total END,
+                CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
+            )
+            ELSE CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
+        END
+    END AS score,
+    -- accuracy: the named panel's base-dependent counterpart to `score` - exactly the
+    -- old ELSE branch above (score_job/score_label, no longer output as their own
+    -- columns at this level).
     CASE
         WHEN '{base}' IN ('halo', 'audit')
         THEN COALESCE(
@@ -79,10 +101,12 @@ SELECT
             CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
         )
         ELSE CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
-    END AS score,
+    END AS accuracy,
     CASE WHEN l.tp + l.fp = 0 THEN NULL ELSE l.tp / (l.tp + l.fp) END AS precision,
     CASE WHEN l.tp + l.fn = 0 THEN NULL ELSE l.tp / (l.tp + l.fn) END AS recall,
     CASE WHEN 2 * l.tp + l.fp + l.fn = 0 THEN NULL ELSE 2 * l.tp / (2 * l.tp + l.fp + l.fn) END AS f1,
+    CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_exact / l.labels_total END AS exact_agreement,
+    CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_relative / l.labels_total END AS relative_agreement,
 
     l.pipeline_base,
     l.pipeline_metric
