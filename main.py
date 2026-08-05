@@ -8,7 +8,7 @@ import pipeline_lib.ql_sync as ql_sync_module
 from pipeline_lib.rawdata_fetch import generate_rawdata_snapshot, compare_rawdata_snapshots
 from pipeline_lib.transform_rawdata import transform_enqueued_items
 from pipeline_lib.ql_sync import ql_sync
-from pipeline_lib.objective_cache import objective_sync, cache_summary
+from pipeline_lib.objective_cache import objective_sync, cache_summary, ensure_local_cache
 from pipeline_lib.queue_lookup import refresh_queue_lookup_cache
 from pipeline_lib.powerbi import powerbi_refresh
 from pipeline_lib.pipeline_utils import cleanup_snapshot_queue
@@ -85,10 +85,14 @@ def main():
         # Lookup caches: refreshed only on request (--refresh-cache) or standalone
         # (--cache-sync). A normal iteration runs on the cached data - objective/market
         # mappings are frozen into the parquet at transform time from whatever the cache
-        # holds now.
+        # holds now. Either way, ensure_local_cache() rebuilds the local sqlite mirror
+        # of the objective cache from the durable SharePoint CSVs first: the pipeline's
+        # runtime can be an ephemeral container, so the local mirror may not have
+        # survived since the last iteration even though nothing needs refreshing from Mode.
         if args.refresh_cache:
             cache_sync()
         else:
+            ensure_local_cache()
             print_cache_age()
 
         generate_rawdata_snapshot()

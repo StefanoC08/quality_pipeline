@@ -1,7 +1,6 @@
 """Project-objective and target lookup cache + the objective resolution black box.
 
-Six mappings, all sourced from Mode Analytics and materialised into a small local
-SQLite database that is rebuilt at the start of every pipeline iteration:
+Seven mappings, all sourced from Mode Analytics:
 
   A0. project      -> its project_objectives  (registry; drives the single-objective shortcut)
   A1. srt_id       -> cta_id                  (rater_id in quality data -> unique contributor)
@@ -10,6 +9,11 @@ SQLite database that is rebuilt at the start of every pipeline iteration:
   B.  market      <-> project_objective       (1:1 within a project; entry point for data
                                                that arrives already aggregated)
   C.  project_objective -> target             (the goal used to compute "raters above target")
+  D.  project      -> display name/codename   (project_name is authoritative here - Mode's
+                                               project_sl - the masterfile's _project_name is
+                                               only a transitional fallback in
+                                               ql_sync.write_ql_table while this query is
+                                               unvalidated; see lookup_project_name())
 
 Contributor resolution is NOT a single lookup but a waterfall, encapsulated by
 ObjectiveResolver (the black box): input (project_id, rater_id, rating_queue_name),
@@ -18,13 +22,30 @@ queue -> single_objective -> contributor -> unmapped_*. Fast (per-project dicts 
 once, memoised resolutions) and transparent (rule counts flow into ingestion reports).
 
 Design notes (see docs/project-objective-plan.md):
-  * The database is EPHEMERAL and LOCAL. It is not under PIPELINE_ROOT_PATH because that
-    tree is SharePoint-synced and sqlite over a file-sync is a corruption hazard.
-  * Refresh is all-or-nothing: the new database is built in a temporary file and swapped
-    into place only once every query succeeded. If Mode is unavailable the previous
-    database stays in use (stale, with a warning) instead of leaving the run with no
-    mapping at all - which would silently send every row to UNMAPPED.
-  * Lookups never hit Mode. They only read the local database.
+  * Two-tier storage. The DURABLE tier is seven CSVs (one per table below) plus a
+    manifest (refreshed_at + per-file rowcount/sha256), written to
+    `STATE_CACHE_DIR_PATH` on the SharePoint-synced PIPELINE_ROOT_PATH tree - the same
+    folder that already holds `queue_lookup_cache.csv`. The DERIVED tier is a small
+    local SQLite mirror (`CACHE_DB_PATH`, off the synced tree - sqlite over a file sync
+    is a corruption hazard) that lookups actually query. The pipeline's runtime can be
+    an ephemeral container: the local sqlite can vanish between iterations, but the
+    CSVs on SharePoint survive, so `ensure_local_cache()` just rebuilds the mirror
+    instead of needing a fresh Mode pull.
+  * Refresh (`refresh_cache`, called by `--cache-sync` / `--auto --refresh-cache`) is
+    Mode -> CSV (atomic per file, `.tmp` + `os.replace`) -> manifest written LAST -> the
+    same local rebuild as below. If Mode is unavailable the previous CSVs/manifest are
+    left untouched.
+  * Every plain iteration calls `ensure_local_cache()`: it compares the manifest's
+    `refreshed_at` against the value recorded in the local sqlite's `cache_meta`. Equal
+    -> no-op (so the sqlite's mtime, which the resolver cache is keyed on, does not
+    change for nothing). Different -> rebuild the local sqlite from the CSVs, but only
+    after verifying every CSV's sha256 + rowcount against the manifest - SharePoint
+    syncs files one at a time, so a container can otherwise observe a mixed old/new
+    set mid-sync. A verification failure keeps the previous local sqlite (stale, with a
+    warning) rather than rebuilding from a half-synced set. No manifest at all (fresh
+    SharePoint tree) keeps whatever local sqlite exists, or leaves lookups UNMAPPED if
+    there is none either - same as today's cold-start behaviour.
+  * Lookups never hit Mode or the CSVs. They only read the local sqlite mirror.
 
 The SQL lives in pipeline_lib/sql/mode/ (one file per cache table, contract documented
 there): each query only has to return the column aliases declared in the specs below,
@@ -34,6 +55,8 @@ entry point accepts the pipeline id (<mercury>-<segment>) and derives the mercur
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
 import sqlite3
@@ -51,6 +74,16 @@ DB_PATH = cfg.CACHE_DB_PATH
 
 # Folder hosting the Mode Analytics queries that populate the cache.
 MODE_SQL_DIR = Path(__file__).resolve().parent / "sql" / "mode"
+
+# Durable CSV cache on the SharePoint-synced tree: one file per table below, plus a
+# manifest written last. Prefixed so they are visually distinct from queue_lookup_cache.csv
+# in the same STATE_CACHE_DIR_PATH folder.
+CACHE_CSV_PREFIX = "objective_cache_"
+MANIFEST_FILE = "objective_cache_manifest.json"
+
+# Marker row in the local sqlite's cache_meta: holds the manifest's refreshed_at, which
+# is what ensure_local_cache() compares against to decide whether a rebuild is needed.
+_MANIFEST_META_KEY = "_manifest"
 
 # Value used when a mapping cannot be resolved. A first-class bucket, never a dropped row:
 # the project level stays the exact sum of its objectives and the coverage gap is visible.
@@ -135,7 +168,19 @@ SPEC_TARGET = CacheSpec(
     sql_file="objective_target.sql",
 )
 
-SPECS = (SPEC_PROJECT_OBJECTIVE, SPEC_SRT_CTA, SPEC_CTA_OBJECTIVE, SPEC_QUEUE, SPEC_MARKET, SPEC_TARGET)
+SPEC_PROJECT_REGISTRY = CacheSpec(
+    name="project registry (display name / codename)",
+    table="project_registry",
+    columns=("mercury_project_id", "project_name", "project_codename"),
+    key_columns=("mercury_project_id",),
+    query_index=6,
+    sql_file="project_registry.sql",
+)
+
+SPECS = (
+    SPEC_PROJECT_OBJECTIVE, SPEC_SRT_CTA, SPEC_CTA_OBJECTIVE, SPEC_QUEUE, SPEC_MARKET,
+    SPEC_TARGET, SPEC_PROJECT_REGISTRY,
+)
 
 
 # ── Normalisation ───────────────────────────────────────────────────────────
@@ -207,7 +252,10 @@ def _connect(path: str) -> sqlite3.Connection:
     return sqlite3.connect(path)
 
 
-def _write_table(conn: sqlite3.Connection, spec: CacheSpec, df: pd.DataFrame) -> int:
+def _normalize_table_df(spec: CacheSpec, df: pd.DataFrame) -> pd.DataFrame:
+    """Apply the spec's id/market/queue/target normalisation and dedup a raw Mode
+    result. Shared by the CSV writer (fresh Mode pull) - the CSV then holds exactly
+    the normalised values, so re-reading it back is a pure round-trip."""
     missing = [c for c in spec.columns if c not in df.columns]
     if missing:
         raise ValueError(
@@ -227,6 +275,12 @@ def _write_table(conn: sqlite3.Connection, spec: CacheSpec, df: pd.DataFrame) ->
 
     out = out.dropna(subset=list(spec.key_columns))
     out = out.drop_duplicates(subset=list(spec.key_columns), keep="last")
+    return out.reset_index(drop=True)
+
+
+def _insert_table(conn: sqlite3.Connection, spec: CacheSpec, df: pd.DataFrame) -> int:
+    """Write an already-normalised DataFrame into the (tmp) sqlite mirror."""
+    out = df[list(spec.columns)]
     out.to_sql(spec.table, conn, if_exists="replace", index=False)
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{spec.table} ON {spec.table} "
@@ -235,11 +289,203 @@ def _write_table(conn: sqlite3.Connection, spec: CacheSpec, df: pd.DataFrame) ->
     return len(out)
 
 
-def refresh_cache(force: bool = False) -> bool:
-    """Rebuild the whole cache from Mode. Returns True if the swap happened.
+# ── Durable CSV cache (SharePoint) ──────────────────────────────────────────
 
-    All-or-nothing: on any failure the existing database is left untouched and the run
-    continues on the previous (stale) mapping.
+def _csv_path(table: str) -> str:
+    return os.path.join(cfg.STATE_CACHE_DIR_PATH, f"{CACHE_CSV_PREFIX}{table}.csv")
+
+
+def _manifest_path() -> str:
+    return os.path.join(cfg.STATE_CACHE_DIR_PATH, MANIFEST_FILE)
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _write_csv_atomic(path: str, df: pd.DataFrame) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    df.to_csv(tmp_path, index=False, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
+def _write_manifest(manifest: dict) -> None:
+    path = _manifest_path()
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
+    os.replace(tmp_path, path)
+
+
+def _read_manifest() -> dict | None:
+    path = _manifest_path()
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError) as exc:
+        logger.error("Cannot read objective cache manifest at %s: %s", path, exc)
+        return None
+
+
+def _load_table_csv(spec: CacheSpec, path: str) -> pd.DataFrame:
+    """Read one durable-cache CSV back with an exact round-trip: every value is read as
+    a raw string (dtype=str, keep_default_na=False) so ids that look numeric, or values
+    like 'NA'/'None', are never coerced by pandas' default NA sniffing; an empty cell is
+    the CSV's NULL and is restored to None here (and to float for the numeric column)."""
+    df = pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8")
+    df = df.reindex(columns=list(spec.columns))
+    for col in spec.columns:
+        is_blank = df[col].isna() | (df[col] == "")
+        if col in spec.numeric_columns:
+            df[col] = df[col].where(~is_blank, None).map(lambda v: float(v) if v is not None else None)
+        else:
+            df[col] = df[col].where(~is_blank, None)
+    return df
+
+
+def _local_manifest_refreshed_at() -> str | None:
+    """The refreshed_at recorded in the local sqlite mirror at its last rebuild, or None
+    if there is no local mirror (or it predates this marker)."""
+    if not os.path.exists(DB_PATH):
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT refreshed_at FROM cache_meta WHERE table_name = ?", (_MANIFEST_META_KEY,)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    return row[0] if row else None
+
+
+def _rebuild_sqlite_from_csv(manifest: dict | None = None) -> bool:
+    """Rebuild the local sqlite mirror from the durable CSVs, verified against the
+    manifest first. All-or-nothing, same spirit as the old direct-from-Mode refresh:
+    built in a .tmp file and swapped in only once every CSV checks out; any mismatch
+    (missing file, sha256, or rowcount) leaves the previous local mirror untouched."""
+    if manifest is None:
+        manifest = _read_manifest()
+    if manifest is None:
+        return False
+
+    refreshed_at = manifest.get("refreshed_at")
+    tables_meta = manifest.get("tables", {})
+    if not refreshed_at:
+        logger.error("Objective cache manifest at %s is missing 'refreshed_at'", _manifest_path())
+        return False
+
+    dfs = {}
+    for spec in SPECS:
+        entry = tables_meta.get(spec.table)
+        path = _csv_path(spec.table)
+        if not entry or not os.path.exists(path):
+            logger.warning("Objective cache CSV set incomplete: %s missing at %s", spec.table, path)
+            return False
+        if _sha256_file(path) != entry.get("sha256"):
+            logger.warning(
+                "Objective cache CSV checksum mismatch for %s (SharePoint sync mid-flight?)", spec.table
+            )
+            return False
+        df = _load_table_csv(spec, path)
+        if len(df) != entry.get("rows"):
+            logger.warning(
+                "Objective cache CSV row count mismatch for %s: manifest says %s, file has %s",
+                spec.table, entry.get("rows"), len(df),
+            )
+            return False
+        dfs[spec.table] = df
+
+    tmp_path = f"{DB_PATH}.tmp"
+    if os.path.exists(tmp_path):
+        os.remove(tmp_path)
+
+    counts = {}
+    try:
+        conn = _connect(tmp_path)
+        try:
+            for spec in SPECS:
+                counts[spec.table] = _insert_table(conn, spec, dfs[spec.table])
+            conn.execute(
+                "CREATE TABLE cache_meta (table_name TEXT PRIMARY KEY, row_count INTEGER, refreshed_at TEXT)"
+            )
+            rows = [(t, n, refreshed_at) for t, n in counts.items()]
+            rows.append((_MANIFEST_META_KEY, 0, refreshed_at))
+            conn.executemany(
+                "INSERT INTO cache_meta (table_name, row_count, refreshed_at) VALUES (?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        logger.error("Objective cache local rebuild failed: %s", exc)
+        return False
+
+    os.replace(tmp_path, DB_PATH)
+    print(f"[objective_cache] local cache rebuilt from SharePoint CSVs: {counts}")
+    logger.info("Objective cache local mirror rebuilt at %s (refreshed_at=%s): %s", DB_PATH, refreshed_at, counts)
+    return True
+
+
+def ensure_local_cache() -> str:
+    """Make sure the local sqlite mirror reflects the durable CSV cache on SharePoint.
+
+    Call this at the start of every plain --auto iteration (the local mirror can be
+    wiped between iterations if the pipeline runs in an ephemeral container - the CSVs
+    on SharePoint are what survives). Cheap when there is nothing to do: if the
+    manifest's refreshed_at already matches what the local mirror was built from, this
+    is a no-op (so the sqlite file's mtime, which the per-project resolver cache is
+    keyed on, does not change for nothing).
+
+    Returns one of "up-to-date", "rebuilt", "no-manifest", "stale" (verification against
+    the manifest failed - previous local mirror, or nothing, is kept).
+    """
+    manifest = _read_manifest()
+    if manifest is None:
+        if os.path.exists(DB_PATH):
+            print("[objective_cache] no manifest on SharePoint yet - keeping existing local cache")
+        else:
+            print("[objective_cache] no manifest and no local cache - objective lookups will resolve to UNMAPPED")
+        logger.warning("Objective cache manifest not found at %s", _manifest_path())
+        return "no-manifest"
+
+    remote_refreshed_at = manifest.get("refreshed_at")
+    if remote_refreshed_at and remote_refreshed_at == _local_manifest_refreshed_at():
+        print(f"[objective_cache] local cache already up to date (refreshed {remote_refreshed_at})")
+        return "up-to-date"
+
+    if _rebuild_sqlite_from_csv(manifest):
+        return "rebuilt"
+
+    stale = " Previous local cache kept (stale)." if os.path.exists(DB_PATH) else " No local cache available."
+    print(f"[objective_cache] WARNING: SharePoint CSV set incomplete/inconsistent with manifest - not rebuilt.{stale}")
+    logger.warning("Objective cache local rebuild skipped: CSV set does not match manifest.%s", stale)
+    return "stale"
+
+
+def refresh_cache(force: bool = False) -> bool:
+    """Refresh the whole cache from Mode: Mode -> durable CSVs on SharePoint (atomic per
+    file) -> manifest (written last) -> local sqlite rebuild (same path as
+    ensure_local_cache). Returns True once the local mirror reflects the fresh pull.
+
+    All-or-nothing at each stage: a Mode failure leaves the previous CSVs/manifest/local
+    mirror untouched; a CSV-write failure leaves the previous CSVs/manifest untouched
+    too (the local mirror is only rebuilt after the manifest is written).
     """
     sql_by_table = {s.table: s.load_sql() for s in SPECS}
     pending = {s.table for s in SPECS if SQL_TODO_MARKER in sql_by_table[s.table]}
@@ -256,51 +502,49 @@ def refresh_cache(force: bool = False) -> bool:
     # as many query slots as the highest query_index in SPECS.
     client = ModeClient(os.getenv("MODE_REPORT_TOKEN", ""), label="objective_cache")
 
-    tmp_path = f"{DB_PATH}.tmp"
-    if os.path.exists(tmp_path):
-        os.remove(tmp_path)
-
-    counts = {}
+    normalized: dict[str, pd.DataFrame] = {}
     try:
-        conn = _connect(tmp_path)
-        try:
-            for spec in SPECS:
-                if spec.table in pending:
-                    df = pd.DataFrame(columns=list(spec.columns))
-                else:
-                    print(f"[objective_cache] refreshing {spec.name}...")
-                    df = client.run_sql(sql_by_table[spec.table], query_index=spec.query_index)
-                counts[spec.table] = _write_table(conn, spec, df)
-                print(f"[objective_cache]   {counts[spec.table]} rows -> {spec.table}")
-
-            conn.execute(
-                "CREATE TABLE cache_meta (table_name TEXT PRIMARY KEY, row_count INTEGER, refreshed_at TEXT)"
-            )
-            refreshed_at = pd.Timestamp.now(tz="UTC").isoformat()
-            conn.executemany(
-                "INSERT INTO cache_meta (table_name, row_count, refreshed_at) VALUES (?, ?, ?)",
-                [(t, n, refreshed_at) for t, n in counts.items()],
-            )
-            conn.commit()
-        finally:
-            conn.close()
-    except (ModeQueryError, ValueError, sqlite3.Error) as exc:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        stale = " Previous cache kept (stale)." if os.path.exists(DB_PATH) else " No cache available."
-        print(f"[objective_cache] FAILED: {exc}.{stale}")
-        logger.error("Objective cache refresh failed: %s.%s", exc, stale)
+        for spec in SPECS:
+            if spec.table in pending:
+                df = pd.DataFrame(columns=list(spec.columns))
+            else:
+                print(f"[objective_cache] refreshing {spec.name}...")
+                df = client.run_sql(sql_by_table[spec.table], query_index=spec.query_index)
+            normalized[spec.table] = _normalize_table_df(spec, df)
+            print(f"[objective_cache]   {len(normalized[spec.table])} rows -> {spec.table}")
+    except (ModeQueryError, ValueError) as exc:
+        print(f"[objective_cache] FAILED: {exc}. Previous SharePoint cache kept (stale).")
+        logger.error("Objective cache Mode refresh failed: %s", exc)
         return False
 
-    # Swap only now that every query succeeded and the file is complete.
-    os.replace(tmp_path, DB_PATH)
-    print(f"[objective_cache] cache rebuilt: {counts}")
-    logger.info("Objective cache rebuilt at %s: %s", DB_PATH, counts)
-    return True
+    try:
+        tables_meta = {}
+        for spec in SPECS:
+            path = _csv_path(spec.table)
+            _write_csv_atomic(path, normalized[spec.table])
+            tables_meta[spec.table] = {
+                "file": os.path.basename(path),
+                "rows": len(normalized[spec.table]),
+                "sha256": _sha256_file(path),
+            }
+        refreshed_at = pd.Timestamp.now(tz="UTC").isoformat()
+        _write_manifest({"refreshed_at": refreshed_at, "tables": tables_meta})
+    except OSError as exc:
+        print(f"[objective_cache] FAILED writing SharePoint CSV cache: {exc}. Previous cache kept (stale).")
+        logger.error("Objective cache CSV/manifest write failed: %s", exc)
+        return False
+
+    row_counts = {t: m["rows"] for t, m in tables_meta.items()}
+    print(f"[objective_cache] SharePoint CSV cache refreshed: {row_counts}")
+    status = ensure_local_cache()
+    ok = status in ("rebuilt", "up-to-date")
+    if not ok:
+        logger.error("Objective cache refresh: CSVs/manifest written but local rebuild status=%s", status)
+    return ok
 
 
 def cache_summary() -> dict:
-    """Row counts and refresh timestamp per table, or {} if there is no cache yet."""
+    """Row counts and refresh timestamp per table, or {} if there is no local cache yet."""
     if not os.path.exists(DB_PATH):
         return {}
     try:
@@ -308,7 +552,10 @@ def cache_summary() -> dict:
     except sqlite3.Error:
         return {}
     try:
-        rows = conn.execute("SELECT table_name, row_count, refreshed_at FROM cache_meta").fetchall()
+        rows = conn.execute(
+            "SELECT table_name, row_count, refreshed_at FROM cache_meta WHERE table_name != ?",
+            (_MANIFEST_META_KEY,),
+        ).fetchall()
     except sqlite3.Error:
         return {}
     finally:
@@ -317,11 +564,13 @@ def cache_summary() -> dict:
 
 
 def drop_cache() -> None:
-    """Delete the local cache database (it is rebuilt on the next refresh).
+    """Delete the local sqlite mirror (it is rebuilt from the SharePoint CSVs by the
+    next ensure_local_cache()/refresh_cache() call - it is a derived artifact, not the
+    durable copy of the data).
 
     A locked file is reported, not raised: on Windows an sqlite file still held open by
     another process cannot be removed, and this is a convenience utility - the next
-    refresh writes a fresh copy and swaps it in anyway.
+    rebuild writes a fresh copy and swaps it in anyway.
     """
     for path in (DB_PATH, f"{DB_PATH}.tmp"):
         if not os.path.exists(path):
@@ -494,6 +743,22 @@ def lookup_objective_targets(pipeline_project_id: str) -> dict:
         (project,),
     )
     return {r[0]: r[1] for r in rows if r[1] is not None}
+
+
+def lookup_project_name(pipeline_project_id: str) -> str | None:
+    """The project's display name from Mode's project registry (cache table D), or None
+    if unresolved (no cache, project absent, or the query is still <<FILL IN>>/unvalidated).
+
+    Authoritative source for `project_name` as written by ql_sync.write_ql_table; callers
+    fall back to the masterfile's `_project_name` column only when this returns None."""
+    project = _mercury_of(pipeline_project_id)
+    if project is None:
+        return None
+    rows = _query(
+        "SELECT project_name FROM project_registry WHERE mercury_project_id = ?",
+        (project,),
+    )
+    return rows[0][0] if rows and rows[0][0] else None
 
 
 # ── DataFrame views (for DuckDB registration in the QL runner) ──────────────

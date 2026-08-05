@@ -4,7 +4,7 @@ One `.sql` file per cache table. `objective_cache.py` reads these files at refre
 and runs each through THE Mode report of the pipeline (`MODE_REPORT_TOKEN` in `.env` —
 one token and one set of `MODE_USERNAME`/`MODE_PASSWORD` credentials for everything),
 one query slot per file (`query_index` in the specs — the slot order below; the report
-must have at least 6 query slots).
+must have at least 7 query slots).
 
 **Contract**: each query must alias its output columns to EXACTLY the names listed at
 the top of its file (lowercase). Extra columns are ignored; a missing column fails the
@@ -20,6 +20,7 @@ and the next `--objective-sync` picks it up, no code change needed.
 | 3 | `queue_objective.sql` | `queue_objective` | rating_queue_name → project_objective (scoped to the project) |
 | 4 | `market_objective.sql` | `market_objective` | market ↔ project_objective (1:1 within a project) |
 | 5 | `objective_target.sql` | `objective_target` | project_objective → weekly target goal (0-1 scale; values > 1 treated as percentages) |
+| 6 | `project_registry.sql` | `project_registry` | project → display name / codename (authoritative `project_name` for the QL ladder; masterfile is only a fallback) |
 
 ## The resolution black box
 
