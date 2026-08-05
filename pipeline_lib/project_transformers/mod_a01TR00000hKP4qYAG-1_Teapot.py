@@ -62,13 +62,17 @@ DEFAULT_FILE_PATTERN = "*Audit Data*.xlsx"
 
 # Exact output column order for each QL level (contract with the QL ladder / downstream
 # consumers - reindexed onto every produced frame regardless of source column order).
+# Must match pipeline_lib/sql/levels/level_contributor.sql and level_objective.sql
+# column-for-column (the named metric panel: score, accuracy, precision, recall, f1,
+# exact_agreement, relative_agreement - score_label/score_job dropped, project_name/
+# segment_name are NOT listed here, they are injected centrally by ql_sync.write_ql_table).
 CONTRIBUTOR_COLUMNS = [
     "mercury_project_id", "segment", "pipeline_project_id", "reporting_week", "rater_id",
     "project_objective_id", "project_objective_name", "market", "market_overridden",
     "jobs_distinct", "auditors_distinct", "audit_queues_distinct", "rating_queues_distinct",
     "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
     "weight_total", "weight_correct", "jobs_total", "jobs_correct",
-    "score_label", "score_job", "score", "precision", "recall", "f1",
+    "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
     "project_objective_target", "is_above_target",
     "pipeline_base", "pipeline_metric",
 ]
@@ -80,7 +84,7 @@ OBJECTIVE_COLUMNS = [
     "rating_queues_distinct",
     "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
     "weight_total", "weight_correct", "jobs_total", "jobs_correct",
-    "score_label", "score_job", "score", "precision", "recall", "f1",
+    "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
     "project_objective_target", "raters_above_target", "raters_evaluated",
     "pct_raters_above_target",
     "pipeline_base", "pipeline_metric",
@@ -282,12 +286,20 @@ def _generate_contributor(weekdatestr, project_metadata):
                     "weight_correct": pd.NA,
                     "jobs_total": jobs_total,
                     "jobs_correct": jobs_correct,
-                    "score_label": pd.NA,
-                    "score_job": score,
+                    # score/accuracy: this source has only job-grain pass/fail data (no
+                    # labels_exact/tp/fp/fn), so score == accuracy == the job pass rate
+                    # regardless of pipeline_metric - verified against the masterfile:
+                    # this project's _project_metric is "Accuracy", which is exactly the
+                    # level_contributor.sql CASE's ELSE (accuracy) branch for base='audit'.
+                    # precision/recall/f1/exact_agreement/relative_agreement are simply not
+                    # computable from this source (NA, not 0 - "not computed" != "zero").
                     "score": score,
+                    "accuracy": score,
                     "precision": pd.NA,
                     "recall": pd.NA,
                     "f1": pd.NA,
+                    "exact_agreement": pd.NA,
+                    "relative_agreement": pd.NA,
                     "project_objective_target": target,
                     "is_above_target": is_above_target,
                 })
@@ -340,12 +352,15 @@ def _generate_objective(weekdatestr, project_metadata):
             "weight_correct": pd.NA,
             "jobs_total": stats["total_audits"],
             "jobs_correct": stats["audits_passed"],
-            "score_label": pd.NA,
-            "score_job": score,
+            # score/accuracy: see _generate_contributor - same job-grain-only source,
+            # same "metric is Accuracy" verification.
             "score": score,
+            "accuracy": score,
             "precision": pd.NA,
             "recall": pd.NA,
             "f1": pd.NA,
+            "exact_agreement": pd.NA,
+            "relative_agreement": pd.NA,
             "project_objective_target": target,
             # This level is built from the Overview tab only - no contributor grain here,
             # and NA-not-zero is a hard design rule (a 0 would read as "no rater above

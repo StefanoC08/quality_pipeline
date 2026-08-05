@@ -9,6 +9,15 @@ For each queue item with transform_status == "transformed" and ql_sync == "":
 Every table is written twice: parquet (canonical, atomic tmp+replace) under
 Data_Tables/parquet/ and CSV (utf-8-sig, Power BI-facing) under Data_Tables/csv/.
 
+write_ql_table also injects `project_name` (and, for levels 1-5, `segment_name`) right
+after the id column - resolved at QL time from the registry, never frozen into the eval
+rows, so a masterfile rename or resegmentation is reflected on the next --ql run.
+`project_name` prefers Mode's project registry cache table (objective_cache.
+lookup_project_name); the masterfile's project_name column is only a fallback for as
+long as that query is unvalidated. An owner missing from the masterfile (e.g. deprecated
+after transform) still gets project_name from the Mode cache when possible; segment_name
+has no such fallback (it only exists in the masterfile) and is NA with a warning.
+
 Queue outcomes are honest (unlike the legacy olap marker, which marked synced even on a
 failed glob): "true" only when every level was written, "failed" on any error (re-run
 via reset_ql_sync), "no_parquet" when nothing matches the glob (e.g. AGGREGATE items,
@@ -19,6 +28,7 @@ import os
 import pandas as pd
 
 import pipeline_lib.config as cfg
+import pipeline_lib.objective_cache as objective_cache
 import pipeline_lib.pipeline_utils as pu
 from pipeline_lib.queues import TransformationQueueManager
 from pipeline_lib.sql.levels import runner
@@ -38,12 +48,17 @@ PER_ITEM_LEVELS = tuple(level for level in cfg.QL_LEVELS if level != "project")
 
 
 def mercury_id_of(project_id: str) -> str:
-    """The mercury project id of a masterfile row (registry column; the id itself when
-    the row is not in the masterfile)."""
+    """The mercury project id of a masterfile row (registry column). When the row is not
+    in the masterfile (e.g. deprecated after transform) falls back to stripping the
+    pipeline id's trailing '-<segment>' - same convention as objective_cache._mercury_of -
+    so Mode-cache lookups (keyed by mercury id) still work for rows the registry no
+    longer carries."""
     match = project_list_df[project_list_df["project_id"].astype(str) == str(project_id)]
     if not match.empty:
         return str(match.iloc[0]["mercury_project_id"])
-    return str(project_id)
+    s = str(project_id)
+    mercury, sep, segment = s.rpartition("-")
+    return mercury if sep and segment.isdigit() else s
 
 
 def sibling_project_ids(project_id: str) -> list:
@@ -61,8 +76,67 @@ def _write_parquet_atomic(df, output_path):
     os.replace(tmp_path, output_path)
 
 
+def _masterfile_row(id_column: str, owner_id: str):
+    """The masterfile row for an owner id (project_id for levels 1-5, mercury_project_id
+    for ql-project), or None when the owner isn't in the registry (e.g. deprecated after
+    transform - load_project_info() always excludes Hidden/Deprecated rows)."""
+    match = project_list_df[project_list_df[id_column].astype(str) == str(owner_id)]
+    return None if match.empty else match.iloc[0]
+
+
+def _resolve_project_name(mercury_id: str, masterfile_row) -> object:
+    """project_name: Mode's project registry cache table (objective_cache.
+    lookup_project_name) is authoritative; the masterfile's project_name column is only
+    a transitional fallback while that query is unvalidated / the cache doesn't have the
+    project yet. NA (not raised) when neither resolves."""
+    name = objective_cache.lookup_project_name(mercury_id) if mercury_id else None
+    if name:
+        return name
+    if masterfile_row is not None:
+        fallback = masterfile_row.get("project_name")
+        if pd.notna(fallback) and str(fallback).strip():
+            return fallback
+    return pd.NA
+
+
 def write_ql_table(df: pd.DataFrame, owner_id: str, week_str: str, level: str) -> None:
-    """Dual write: Data_Tables/parquet/... and Data_Tables/csv/... with identical names."""
+    """Dual write: Data_Tables/parquet/... and Data_Tables/csv/... with identical names.
+
+    Also injects project_name (and, for levels 1-5, segment_name) right after the id
+    column - resolved at QL time from the registry/Mode cache, never frozen into the
+    eval rows (see module docstring)."""
+    df = df.copy()
+    if level == "project":
+        id_col = "mercury_project_id"
+        row = _masterfile_row("mercury_project_id", owner_id)
+        if row is None:
+            logger.warning(
+                "write_ql_table: mercury project %s not in masterfile registry - "
+                "project_name falls back to the Mode cache only", owner_id,
+            )
+        extra_cols = {"project_name": _resolve_project_name(str(owner_id), row)}
+    else:
+        id_col = "pipeline_project_id"
+        row = _masterfile_row("project_id", owner_id)
+        mercury_id = mercury_id_of(owner_id)
+        if row is None:
+            logger.warning(
+                "write_ql_table: owner %s not in masterfile registry - project_name "
+                "falls back to the Mode cache only, segment_name is NA (masterfile-only "
+                "field)", owner_id,
+            )
+            segment_name = pd.NA
+        else:
+            segment_name = row.get("pipeline_segment_name", pd.NA)
+        extra_cols = {
+            "project_name": _resolve_project_name(mercury_id, row),
+            "segment_name": segment_name,
+        }
+
+    insert_at = df.columns.get_loc(id_col) + 1 if id_col in df.columns else 0
+    for offset, (col, value) in enumerate(extra_cols.items()):
+        df.insert(insert_at + offset, col, value)
+
     filename = f"{owner_id}_{week_str}_ql-{level}"
 
     parquet_dir = os.path.join(cfg.QL_PARQUET_DIR_PATH, owner_id, week_str)
