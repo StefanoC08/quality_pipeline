@@ -2,14 +2,15 @@ import pandas as pd
 from pandas.errors import ParserError
 import numpy as np
 import csv
+import glob
 import json
 import re
 import os
 import ast
 import hashlib
 from datetime import datetime, timedelta, timezone
-from pipeline_lib.config import DATASET_HEADER, DATA_LOG_DIR_PATH, START_DATE_DEFAULT
-from pipeline_lib.config import UQ_V2_DTYPES
+from pipeline_lib.config import DATASET_HEADER, DATA_LOG_DIR_PATH, START_DATE_DEFAULT, QL_LEVELS
+from pipeline_lib.config import EVAL_DTYPES
 from pipeline_lib.config import SNAPSHOT_FILE_PATH
 from pipeline_lib.queues import SnapshotManager
 from pipeline_lib.queue_lookup import lookup_queue_names, lookup_queue_ids
@@ -28,13 +29,83 @@ def load_project_info(filepath, sheet_name="Project List", active_only=False):
     underscore_columns = [col for col in df.columns if col.startswith("_")]
     df_selected = df[underscore_columns].copy()
     df_selected.columns = [col[1:] for col in df_selected.columns] # Removes prefix _
+
+    # Granularity: the grain the project's SOURCE DATA arrives at (the entry level of
+    # the QL ladder - Label is the finest). Human-maintained list column; normalised to
+    # lowercase to match config.QL_LEVELS. Unknown values are warned and treated as NA.
+    if "Granularity" in df.columns:
+        gran = df["Granularity"].astype("string").str.strip().str.lower()
+        unknown = gran.dropna()[~gran.dropna().isin(QL_LEVELS)]
+        if len(unknown):
+            logger.warning("Masterfile Granularity value(s) outside %s: %s", QL_LEVELS, sorted(set(unknown)))
+            gran = gran.where(gran.isin(QL_LEVELS))
+        df_selected["granularity"] = gran
+    else:
+        df_selected["granularity"] = pd.NA
+
     df = df_selected.copy()
-    
+
+    # Registry model (project_master_list.xlsx): one row per project-segment with
+    # explicit mercury/segment columns. The pipeline identity is the full segment id
+    # and its format is an INVARIANT: <mercury_project_id>-<segment>, always, even for
+    # single-segment projects (segment 0). Exposed as `project_id` for every downstream
+    # consumer; rows violating the invariant are excluded loudly (processing them would
+    # scatter malformed ids into queues, filenames and frozen parquet columns).
+    if "pipeline_full_segment_id" in df.columns:
+        df["project_id"] = df["pipeline_full_segment_id"].astype(str).str.strip()
+        df["pipeline_segment"] = df["pipeline_segment"].fillna(0).astype(int).astype(str)
+
+        # Mercury ids are 18-char Salesforce ids; the object prefix VARIES (a01, a0A, ...)
+        # so it is not part of the invariant.
+        expected = df["mercury_project_id"].astype(str).str.strip() + "-" + df["pipeline_segment"]
+        well_formed = df["project_id"].str.fullmatch(r"[A-Za-z0-9]{18}-\d+") & (df["project_id"] == expected)
+        if (~well_formed).any():
+            bad = df.loc[~well_formed, "project_id"].tolist()
+            logger.error(
+                "Masterfile rows EXCLUDED - pipeline_full_segment_id must be "
+                "<mercury_project_id>-<segment> and match the mercury/segment columns: %s", bad,
+            )
+            print(f"[ERROR] Masterfile rows excluded (malformed full segment id): {bad}")
+            df = df[well_formed]
+
+        # Soft guard on the raw folder convention: <project_id>_<clean_name>_<segment_name>.
+        # Non-conforming names are only WARNED about (the row still loads) - but folder
+        # discovery is a prefix match on <project_id>_, so those folders won't be found
+        # until the masterfile column is regenerated.
+        if "raw_folder_name" in df.columns:
+            rfn = df["raw_folder_name"].astype(str).str.strip()
+            conforming = pd.Series(
+                [name.startswith(pid + "_") or name in ("", "nan", "None")
+                 for name, pid in zip(rfn, df["project_id"])],
+                index=df.index,
+            )
+            if (~conforming).any():
+                bad_rfn = df.loc[~conforming, "project_id"].tolist()
+                logger.warning(
+                    "%d masterfile raw_folder_name value(s) do not start with '<project_id>_' "
+                    "(convention: <mercury>-<segment>_<clean_name>_<segment_name>) - folder "
+                    "discovery will not find them: %s%s",
+                    len(bad_rfn), bad_rfn[:5], "..." if len(bad_rfn) > 5 else "",
+                )
+    else:
+        # Legacy masterfile (project_masterfile.xlsx): derive the explicit columns from
+        # the old n<digit> segment-suffix convention so downstream code sees one model.
+        s = df["project_id"].astype(str).str.strip()
+        parsed = s.str.extract(r'^(.*)n(\d)$')
+        df["mercury_project_id"] = parsed[0].fillna(s)
+        df["pipeline_segment"] = parsed[1].fillna("0")
+        df["pipeline_full_segment_id"] = df["project_id"]
+    if "pipeline_segment_name" not in df.columns:
+        df["pipeline_segment_name"] = pd.NA
+    if "project_target" not in df.columns:
+        # Targets moved to the objective cache (Mode); no masterfile fallback available.
+        df["project_target"] = pd.NA
+
     df = df[~df["project_status"].isin(["Hidden", "Deprecated"])] # Do not include Hidden or Deprecated projects
-    
+
     if active_only:
         df = df[df["project_status"] == "Active"]  # Use only active projects
-    
+
     logger.debug(f"Returning Project List")
     return df
 
@@ -57,12 +128,23 @@ def get_project_metadata(project_id, project_list):
 
     metadata = {}
     metadata["project_id"] = project_row.get("project_id")
+    metadata["mercury_project_id"] = project_row.get("mercury_project_id")
+    metadata["pipeline_segment"] = str(project_row.get("pipeline_segment", "0"))
+    metadata["pipeline_segment_name"] = project_row.get("pipeline_segment_name")
     metadata["project_name"] = project_row.get("project_name")
     metadata["project_codename"] = project_row.get("project_codename")
     metadata["project_config"] = project_row.get("project_config")
     metadata["project_status"] = project_row.get("project_status")
     metadata["project_is_active"] = project_row.get("project_is_active", False).astype(bool)
     metadata["raw_folder_name"] = project_row.get("raw_folder_name", None)
+
+    # Source-data grain (QL ladder entry level). Missing -> assume the finest ('label')
+    # with a warning: granular processing is the safe default.
+    granularity = project_row.get("granularity")
+    if granularity is None or pd.isna(granularity):
+        logger.warning("No Granularity set in the masterfile for %s - assuming 'label'", project_id)
+        granularity = "label"
+    metadata["granularity"] = str(granularity)
 
     start_date = pd.to_datetime(project_row.get("project_start_date"), errors='coerce')
     data_start_date = pd.to_datetime(START_DATE_DEFAULT)
@@ -80,16 +162,20 @@ def get_project_metadata(project_id, project_list):
     else:
         metadata["project_end_date"] = pd.to_datetime(end_date, errors='coerce')
 
+    # Target: gone from the new registry (it comes from the objective cache); parse it
+    # only when a legacy masterfile still provides one, otherwise None.
     raw_target = project_row.get("project_target", None)
-    # String with %
-    if isinstance(raw_target, str) and raw_target.strip().endswith('%'):
-        target_goal = float(raw_target.strip().replace('%', '')) / 100.0
-    else:
-        # If numeric string (decimal)
-        target_goal = float(raw_target)
-        # If > 1, probably in percent format (eg. 90)
-        if target_goal > 1:
-            target_goal = target_goal / 100.0
+    target_goal = None
+    if raw_target is not None and not pd.isna(raw_target):
+        try:
+            if isinstance(raw_target, str) and raw_target.strip().endswith('%'):
+                target_goal = float(raw_target.strip().replace('%', '')) / 100.0
+            else:
+                target_goal = float(raw_target)
+                if target_goal > 1:
+                    target_goal = target_goal / 100.0
+        except (TypeError, ValueError):
+            logger.error(f"Invalid project_target for '{project_id}': {raw_target!r}")
     metadata["project_target"] = target_goal
 
     metadata["project_methodology"] = project_row.get("project_methodology", None)
@@ -159,6 +245,9 @@ def get_project_target(project_id, project_list):
         return None
     
     raw_target = match["project_target"].iloc[0]
+    if raw_target is None or pd.isna(raw_target):
+        # No masterfile target in the new registry: the objective cache is the source.
+        return None
 
     try:
         # String with %
@@ -554,8 +643,11 @@ def get_project_folder(project_id, rawdata_root):
         logger.error(f"Root folder not found: {rawdata_root}")
         raise FileNotFoundError(f"Root folder not found: {rawdata_root}")
 
-    # Filter folders that start with the given project_id
-    project_folders = [f for f in folders if f.startswith(f"{project_id}_")]
+    # Raw folder naming convention: <pipeline_project_id>_<clean_name>_<segment_name>,
+    # i.e. the folder always starts with the full <mercury>-<segment> id followed by an
+    # underscore. Discovery is a plain prefix match - no id translation.
+    folder_prefix = f"{project_id}_"
+    project_folders = [f for f in folders if f.startswith(folder_prefix)]
     exists = bool(project_folders)
     logger.debug(f"Project ID: {project_id} - Project Folder exists {exists}")
 
@@ -701,47 +793,56 @@ def check_dataset_type(file_path, dataset_type):
 
 
 
-def convert_to_uqv2(df: pd.DataFrame, project_base=None, project_methodology=None, project_metric=None, project_target=None, schema=list(UQ_V2_DTYPES.keys())) -> pd.DataFrame:
-    uqv2_df =df.copy()
+def convert_to_eval(df: pd.DataFrame, project_base=None, project_methodology=None, project_metric=None, project_target=None,
+                    mercury_project_id=None, segment=None, schema=list(EVAL_DTYPES.keys())) -> pd.DataFrame:
+    eval_df =df.copy()
 
-    # Extract mercury_project_id and segment from project_id if in format "<projectid>n<segment>"
-    s = uqv2_df["project_id"].astype("string").str.strip()
-    parsed = s.str.extract(r'^(.*)[n](\d)$')
-
-    uqv2_df["mercury_project_id"] = parsed[0].fillna(s)
-    uqv2_df["segment"] = parsed[1].fillna("0").astype(str)
-
-    # Verifica se esiste colonna "queue_id" e "queue_name" e se non esistono, le aggiunge con valori NaN
-    if "queue_id" not in uqv2_df.columns:
-        uqv2_df["queue_id"] = pd.NA
+    # mercury_project_id / segment come from the registry (explicit columns in
+    # project_master_list.xlsx, passed through project_metadata). The legacy fallback
+    # parses the old "<projectid>n<segment>" suffix convention out of project_id.
+    if mercury_project_id is not None and segment is not None:
+        eval_df["mercury_project_id"] = str(mercury_project_id)
+        eval_df["segment"] = str(segment)
     else:
-        uqv2_df["queue_id"] = uqv2_df["queue_id"].astype("string")
+        s = eval_df["project_id"].astype("string").str.strip()
+        parsed = s.str.extract(r'^(.*)[n](\d)$')
+        eval_df["mercury_project_id"] = parsed[0].fillna(s)
+        eval_df["segment"] = parsed[1].fillna("0").astype(str)
+
+    # Rating queue columns: emitted by the TRANSFORMERS with these names (each dataset
+    # declares what is a rating queue vs an audit queue - see the module docs). Missing
+    # columns are added as NA; then the id<->name gaps are filled via the Mode queue
+    # lookup cache.
+    if "rating_queue_id" not in eval_df.columns:
+        eval_df["rating_queue_id"] = pd.NA
+    else:
+        eval_df["rating_queue_id"] = eval_df["rating_queue_id"].astype("string")
         # rimuovo spazi, apici ed estraggo solo la parte numerica (es. " 1234 " -> "1234", "'5678'" -> "5678")
-        uqv2_df["queue_id"] = uqv2_df["queue_id"].str.strip().str.replace(r"[^0-9]", "", regex=True).replace("", pd.NA)
+        eval_df["rating_queue_id"] = eval_df["rating_queue_id"].str.strip().str.replace(r"[^0-9]", "", regex=True).replace("", pd.NA)
 
-    if  "queue_name" not in uqv2_df.columns:
-        uqv2_df["queue_name"] = pd.NA
-    
-    # Seleziona le righe che hanno queue_id valorizzato ma queue_name = NaN e popola queue_name
-    # facendo un lookup massivo sui soli queue_id distinti (no lookup per riga)
-    missing_queue_name = uqv2_df["queue_name"].isna() & uqv2_df["queue_id"].notna()
+    if "rating_queue_name" not in eval_df.columns:
+        eval_df["rating_queue_name"] = pd.NA
+
+    # Seleziona le righe che hanno rating_queue_id valorizzato ma rating_queue_name = NaN
+    # e popola il nome con un lookup massivo sui soli id distinti (no lookup per riga)
+    missing_queue_name = eval_df["rating_queue_name"].isna() & eval_df["rating_queue_id"].notna()
     if missing_queue_name.any():
-        id_to_name = lookup_queue_names(uqv2_df.loc[missing_queue_name, "queue_id"].unique())
-        uqv2_df.loc[missing_queue_name, "queue_name"] = uqv2_df.loc[missing_queue_name, "queue_id"].astype(str).map(id_to_name)
+        id_to_name = lookup_queue_names(eval_df.loc[missing_queue_name, "rating_queue_id"].unique())
+        eval_df.loc[missing_queue_name, "rating_queue_name"] = eval_df.loc[missing_queue_name, "rating_queue_id"].astype(str).map(id_to_name)
 
-    # Seleziona le righe che hanno queue_name valorizzato ma queue_id = NaN e popola queue_id
-    # facendo un lookup massivo sui soli queue_name distinti (no lookup per riga)
-    missing_queue_id = uqv2_df["queue_id"].isna() & uqv2_df["queue_name"].notna()
+    # Seleziona le righe che hanno rating_queue_name valorizzato ma rating_queue_id = NaN
+    # e popola l'id con un lookup massivo sui soli nomi distinti (no lookup per riga)
+    missing_queue_id = eval_df["rating_queue_id"].isna() & eval_df["rating_queue_name"].notna()
     if missing_queue_id.any():
-        name_to_id = lookup_queue_ids(uqv2_df.loc[missing_queue_id, "queue_name"].unique())
-        uqv2_df.loc[missing_queue_id, "queue_id"] = uqv2_df.loc[missing_queue_id, "queue_name"].astype(str).map(name_to_id)
+        name_to_id = lookup_queue_ids(eval_df.loc[missing_queue_id, "rating_queue_name"].unique())
+        eval_df.loc[missing_queue_id, "rating_queue_id"] = eval_df.loc[missing_queue_id, "rating_queue_name"].astype(str).map(name_to_id)
 
     # normalizza a stringa prima di salvare per evitare colonne a tipo misto e parquet incoerenti
-    uqv2_df["queue_id"] = uqv2_df["queue_id"].astype("string")
+    eval_df["rating_queue_id"] = eval_df["rating_queue_id"].astype("string")
 
 
     # Detect scoring methodology (rubric_penalties VS weighted_labels)
-    if "rubric" in uqv2_df.columns:
+    if "rubric" in eval_df.columns:
         scoring_methodology = "rubric_penalty"
     else:
         scoring_methodology = "weighted_labels"
@@ -759,45 +860,82 @@ def convert_to_uqv2(df: pd.DataFrame, project_base=None, project_methodology=Non
         remapping["rubric_score"] = "rubric_credit"
         remapping["factor"] = "weight"
 
-    uqv2_df.rename(columns=remapping, inplace=True)
+    eval_df.rename(columns=remapping, inplace=True)
 
     # HALO/GALA and the "outcome" branch of mod_generic produce a float
     # job_overall_correct (1.0/0.0, or a continuous manual score when
     # use_manual_score_as_override is set); fold it into job_override_score
     # so every module reports the job-level override through a single numeric column.
-    if "job_overall_correct" in uqv2_df.columns:
-        uqv2_df["job_override_score"] = pd.to_numeric(uqv2_df["job_overall_correct"], errors="coerce")
-        uqv2_df.drop(columns=["job_overall_correct"], inplace=True)
+    if "job_overall_correct" in eval_df.columns:
+        eval_df["job_override_score"] = pd.to_numeric(eval_df["job_overall_correct"], errors="coerce")
+        eval_df.drop(columns=["job_overall_correct"], inplace=True)
 
-    uqv2_df["scoring_methodology"] = scoring_methodology
-    uqv2_df["pipeline_base"] = project_base
-    uqv2_df["pipeline_methodology"] = project_methodology
-    uqv2_df["pipeline_metric"] = project_metric
-    uqv2_df["pipeline_project_target"] = project_target
-    uqv2_df = uqv2_df.reindex(columns=schema)
+    eval_df["scoring_methodology"] = scoring_methodology
+    eval_df["pipeline_base"] = project_base
+    eval_df["pipeline_methodology"] = project_methodology
+    eval_df["pipeline_metric"] = project_metric
+    eval_df["pipeline_project_target"] = project_target
+    eval_df = eval_df.reindex(columns=schema)
 
     # Dates/weeks are datetime64 at this point (broadcast from a single Timestamp)
     # format to a clean ISO date string before the generic dtype cast below, otherwise
     # astype("string") on a datetime64 column yields "YYYY-MM-DD 00:00:00".
     for col in ("reporting_week", "content_week", "job_date"):
-        if col in uqv2_df.columns and pd.api.types.is_datetime64_any_dtype(uqv2_df[col]):
-            uqv2_df[col] = uqv2_df[col].dt.strftime("%Y-%m-%d")
+        if col in eval_df.columns and pd.api.types.is_datetime64_any_dtype(eval_df[col]):
+            eval_df[col] = eval_df[col].dt.strftime("%Y-%m-%d")
 
-    # Enforce a fixed dtype per column so every UQv2 Parquet file shares the same
+    # Enforce a fixed dtype per column so every eval parquet file shares the same
     # physical schema, regardless of which columns the source module populated.
-    for col, dtype in UQ_V2_DTYPES.items():
-        if col in uqv2_df.columns:
+    for col, dtype in EVAL_DTYPES.items():
+        if col in eval_df.columns:
             try:
                 if dtype in ("float64", "int64"):
                     # pd.NA (e.g. inherited from a nullable boolean/string column)
                     # can't be cast directly to numpy float64/int64; coerce first.
-                    uqv2_df[col] = pd.to_numeric(uqv2_df[col], errors="coerce")
-                uqv2_df[col] = uqv2_df[col].astype(dtype)
+                    eval_df[col] = pd.to_numeric(eval_df[col], errors="coerce")
+                eval_df[col] = eval_df[col].astype(dtype)
             except (TypeError, ValueError):
-                logger.error(f"Failed to cast UQv2 column '{col}' to dtype '{dtype}'")
+                logger.error(f"Failed to cast eval column '{col}' to dtype '{dtype}'")
                 raise
 
-    return uqv2_df
+    return eval_df
+
+
+def resolve_project_module(package: str, project_id: str) -> str:
+    """Resolve the module name for a project's dedicated transformer file.
+
+    Filename convention: mod_<pipeline_project_id>_<Codename>.py, where the pipeline id
+    is the full <mercury>-<segment> form and the codename is alphanumeric (the bare
+    mod_<pipeline_project_id>.py is also accepted). The hyphen is fine here: modules are
+    loaded via importlib, which - unlike the `import` statement - has no identifier
+    restriction on the name.
+
+    Raises ImportError when nothing matches or more than one codename variant exists.
+    """
+    import importlib.util
+
+    spec = importlib.util.find_spec(package)
+    if spec is None or not spec.submodule_search_locations:
+        raise ImportError(f"Package '{package}' not found")
+    package_dir = list(spec.submodule_search_locations)[0]
+
+    bare = f"mod_{project_id}"
+    if os.path.exists(os.path.join(package_dir, bare + ".py")):
+        return f"{package}.{bare}"
+
+    matches = sorted(
+        os.path.basename(p)[:-3]
+        for p in glob.glob(os.path.join(package_dir, f"mod_{project_id}_*.py"))
+    )
+    if not matches:
+        raise ImportError(
+            f"No module file mod_{project_id}[_<codename>].py found in {package_dir}"
+        )
+    if len(matches) > 1:
+        raise ImportError(
+            f"Ambiguous module files for project {project_id} in {package_dir}: {matches}"
+        )
+    return f"{package}.{matches[0]}"
 
 
 # HASH UTILS
