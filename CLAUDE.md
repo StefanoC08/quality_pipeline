@@ -43,7 +43,10 @@ python main.py --project-sync    # sync Mercury project statuses -> masterfile (
 ```
 Cache refresh is **decoupled from the run** by design: a plain `--auto` works on the cached lookups
 (printing their age) and never calls Mode for them; refresh happens only via `--cache-sync` /
-`--refresh-cache`. The transform stage does NOT refresh the queue lookup cache anymore.
+`--refresh-cache`. The transform stage does NOT refresh the queue lookup cache anymore. A plain
+`--auto` does call `objective_cache.ensure_local_cache()` first, though — no Mode round-trip, just
+rebuilding the local SQLite mirror of the objective cache from its durable SharePoint CSVs if needed
+(see the objective/target lookup cache section below).
 ```bash
 ```
 
@@ -93,7 +96,10 @@ time.
    new/changed files into the transformation queue with status `enqueued`.
 3. **Cache sync** (`main.cache_sync`: `objective_cache.objective_sync` + queue lookup refresh) — NOT
    part of a plain `--auto`: runs standalone (`--cache-sync`) or on request (`--auto --refresh-cache`).
-   Mappings are frozen into the parquet at transform time from whatever the cache holds.
+   Mappings are frozen into the parquet at transform time from whatever the cache holds. A plain
+   `--auto` instead calls `objective_cache.ensure_local_cache()`, which rebuilds the local SQLite
+   mirror from the durable SharePoint CSVs if the two are out of sync (e.g. after a container
+   restart) — never a Mode call.
 4. **Transform** (`transform_rawdata.transform_enqueued_items`) — loads each queued raw file, applies
    DSL pre-processing, dispatches to a `project_transformers/mod_*.py` module, **freezes
    `project_objective_id`/`project_objective_name`/`market` into the rows** (UNMAPPED when the cache
@@ -125,6 +131,15 @@ as attributes at QL levels 0–2 and as `rating_queues_distinct`/`audit_queues_d
 Naming traps: the QL "workflow" level is the **masterfile segment**, NOT `audit_queue_name`. Level 6 is
 recomputed from all sibling segments on every item (idempotent overwrite; converges as segments arrive).
 
+`ql_sync.write_ql_table` — the single write path for both the SQL levels and the AGGREGATE path
+(e.g. Teapot) — injects `project_name` and (levels 1–5 only) `segment_name` right after the id column,
+resolved at **QL time**, never frozen into eval. `project_name` prefers Mode's project registry cache
+table (`objective_cache.lookup_project_name`); the masterfile's `_project_name` column is only a
+fallback while that query is unvalidated or the cache doesn't have the project. `segment_name` comes
+from the masterfile only (`_pipeline_segment_name` — it doesn't exist at the `ql-project` grain). An
+owner missing from the masterfile (e.g. deprecated after transform) still gets `project_name` from the
+Mode cache when possible; `segment_name` is NA with a warning in that case (no fallback source exists).
+
 Output layout:
 ```
 Data_Tables/parquet/<owner>/<week>/  <owner>_<week>_<label>_C<cw>_ql-eval.parquet   (level 0, transform output, parquet-only)
@@ -143,8 +158,10 @@ counts *scorable* jobs) + 6 shared base-agnostic level projections (`level_<leve
 renders them with a **strict** renderer that raises on unknown placeholders, normalises the input schema
 (pre-freezing parquet lacks the objective columns), and registers the objective cache as DuckDB views.
 Score rule: job-based (`job_override_score`) with label fallback for halo/audit; label-based
-(weighted) for multi/ordm. Targets are per-objective (cache C, masterfile `_project_target` fallback);
-`is_above_target` is inclusive (>=) and NULL — never 0 — when no target resolves.
+(weighted) for multi/ordm — this is the fallback rule `score` uses when `pipeline_metric` is
+blank/unrecognised (see "QL score semantics" below for the primary-metric selection). Targets
+are per-objective (cache C, masterfile `_project_target` fallback); `is_above_target` is
+inclusive (>=) and NULL — never 0 — when no target resolves.
 
 **Queue tracking**: `transformation_queue.csv` has a `ql_sync` column — `""` (ready once transformed),
 `true`, `failed` (re-run via `TransformationQueueManager.reset_ql_sync`), `no_parquet`, `aggregate`
@@ -180,32 +197,52 @@ All transformer output is reindexed to the fixed `EVAL_DTYPES` schema (`pipeline
 When adding an eval column it must be added there with an explicit dtype, never left to inference
 (absent columns otherwise infer float64-all-NaN and break multi-file DuckDB reads).
 
-**Objective/target lookup cache** (`objective_cache.py`): six Mode-sourced mappings (project→objectives
-registry, srt→cta, cta→assignments, queue→objective, market↔objective 1:1, objective→target) in a local
-SQLite file at `.cache/objective_cache.sqlite` (override `CACHE_DB_PATH`; deliberately NOT under the
-SharePoint-synced `PIPELINE_ROOT_PATH`). All-or-nothing refresh (tmp file + swap); lookups never hit
-Mode; unresolved → first-class `UNMAPPED` bucket. **Cache tables are keyed by `mercury_project_id`**
+**Objective/target lookup cache** (`objective_cache.py`): seven Mode-sourced mappings (project→objectives
+registry, srt→cta, cta→assignments, queue→objective, market↔objective 1:1, objective→target,
+project→display name/codename). The 7th table (`project_registry`, `sql_file=project_registry.sql`) is
+what `ql_sync.write_ql_table` prefers for the QL ladder's `project_name` column (see above); its
+`project_name` column alias against Mode's `project_sl` table has not been validated against a live
+Mode connection yet — confirm at the first real `--cache-sync` after this change.
+**Two-tier storage**: the durable copy is seven CSVs (`objective_cache_<table>.csv`) plus a manifest
+(`objective_cache_manifest.json`: `refreshed_at` + per-file rowcount/sha256, written last) under
+`STATE_CACHE_DIR_PATH` on the SharePoint-synced `PIPELINE_ROOT_PATH` — same folder as
+`queue_lookup_cache.csv`, which this doesn't touch. The pipeline's runtime can be an ephemeral
+container, so the SQLite mirror at `.cache/objective_cache.sqlite` (override `CACHE_DB_PATH`,
+deliberately off the synced tree — SQLite over a file-sync is a corruption hazard) is now a
+**derived, disposable artifact** rebuilt from the CSVs, not the source of truth. `refresh_cache()`
+(`--cache-sync` / `--auto --refresh-cache`) does Mode → CSV (atomic per file, tmp+swap) → manifest →
+local rebuild. **`ensure_local_cache()` runs on every plain `--auto` iteration** (no Mode call): it
+compares the manifest's `refreshed_at` against the local mirror's — equal is a no-op (so the sqlite's
+mtime, and therefore the resolver cache keyed on it, doesn't change for nothing); different triggers a
+rebuild, but only after every CSV's sha256+rowcount is verified against the manifest (SharePoint syncs
+files one at a time, so a container can otherwise see a mixed old/new set mid-sync) — a mismatch keeps
+the previous local mirror (stale, with a warning) instead of rebuilding from a half-synced set; no
+manifest at all keeps whatever local mirror exists, or leaves lookups UNMAPPED if there's none either
+(unchanged cold-start behaviour). Lookups never hit Mode or the CSVs, only the local SQLite mirror,
+and unresolved → first-class `UNMAPPED` bucket. **Cache tables are keyed by `mercury_project_id`**
 (the warehouse doesn't know the pipeline's segments); every entry point accepts the pipeline id and
-derives the mercury id (`_mercury_of`). 4 of the 6 queries are real and validated (registry from
+derives the mercury id (`_mercury_of`). 6 of the 7 Mode queries are real and validated (registry from
 `dim_project_objective`, srt→cta from `quality_flow.dim_client_tool_account_sl`, assignments from
-`quality_flow.best_cp_sl`, quality targets from `dtl_project_objective_target`); queue→objective and
-market↔objective are still `<<FILL IN>>`. Contributor resolution is the **`ObjectiveResolver`
+`quality_flow.best_cp_sl`, quality targets from `dtl_project_objective_target`, plus queue→objective
+and market↔objective); the 7th (`project_registry.sql`, project→display name/codename) is real SQL but
+its `project_name` column alias is unvalidated (see above). Contributor resolution is the **`ObjectiveResolver`
 black box** — input `(project, rater_id, queue_name)`, waterfall `queue → single_objective →
 contributor → unmapped_*` — fast (per-project dicts loaded once + memoisation, ~700k res/sec, zero SQL
 per row) and transparent (each resolution names its rule; `objective_rule_<rule>` counters land in the
 ingestion report). Resolver instances are cached per (project, db-mtime), so a cache refresh
 invalidates them automatically. **The Mode queries live in `pipeline_lib/sql/mode/`** (one `.sql` per
-cache table, alias contract documented in its README) and are still `<<FILL IN>>` placeholders — until
-the real SQL is dropped into those files, the refresh skips with a warning and everything resolves
-UNMAPPED (the ladder works before and after; resolution flips to real objectives on newly transformed
-weeks). No code change is needed to activate them. DataFrame helpers
-(`contributor_map_df`/`market_map_df`/`target_map_df`) feed the QL runner's DuckDB views.
+cache table, alias contract documented in its README); a query still containing the `<<FILL IN>>`
+marker is skipped with a warning and its table built empty (rows then resolve UNMAPPED) — no code
+change is needed when dropping in new SQL. DataFrame helpers
+(`contributor_map_df`/`market_map_df`/`target_map_df`) feed the QL runner's DuckDB views;
+`lookup_project_name()` is a plain scalar lookup (no DuckDB view) consumed directly by
+`ql_sync.write_ql_table`.
 
 **Mode Analytics client** (`mode_client.py`): THE single Mode implementation — `queue_lookup.py`,
 `project_lookup.py` and `objective_cache.py` are thin users (SQL + caching only, zero REST plumbing).
 One report token and one set of credentials for the whole pipeline, from `.env`:
-`MODE_REPORT_TOKEN`, `MODE_USERNAME`, `MODE_PASSWORD` (the report needs ≥6 query slots — the objective
-cache uses indexes 0–5; the two lookups use slot 0). All disk-backed lookups are in-memory black boxes:
+`MODE_REPORT_TOKEN`, `MODE_USERNAME`, `MODE_PASSWORD` (the report needs ≥7 query slots — the objective
+cache uses indexes 0–6; the two lookups use slot 0). All disk-backed lookups are in-memory black boxes:
 queue maps and objective resolvers load once per file version (mtime-keyed) and serve pure-hash lookups
 (~1M+/sec), transparently invalidated when the underlying cache file is rewritten.
 
@@ -271,7 +308,35 @@ a row filter to a transformer, emit a prefixed counter or the drop is invisible.
 NEXT TO the raw files under `RAWDATA_ROOT_PATH` (`<rawfile>_report_<ts>.txt`).
 
 **QL score semantics**: `score_label` = `weight_correct/weight_total` (weighted), `score_job` =
-`jobs_correct/jobs_total` (scorable jobs only), `score` = COALESCE(job, label) for halo/audit,
-label-based for multi/ordm. A multi/ordm label with no consensus stays in `ql-label` with
+`jobs_correct/jobs_total` (scorable jobs only) — these two are internal/informative and are only
+**output** as columns at levels 1–2 (`ql-label`, `ql-job`), where the label/job distinction is the
+point. At levels 3–6 (`ql-contributor`, `ql-objective`, `ql-workflow`, `ql-project`) they are
+computed internally (still feeding `score`/`accuracy`) but dropped from the final SELECT in favour of
+a **named metric panel**, in this fixed order: `score`, `accuracy`, `precision`, `recall`, `f1`,
+`exact_agreement`, `relative_agreement`. `exact_agreement` = `labels_exact/labels_total`,
+`relative_agreement` = `labels_relative/labels_total` (renamed from `score_exact`/`score_relative` at
+every level, 1–6, for consistent naming; both NULL when their denominator is 0 — the
+`labels_exact`/`labels_relative` counters are only populated for base ordm, so these are 0.0, not
+NULL, for halo/audit/multi rows that have labels). `accuracy` is the old base-dependent job/label rule
+— `COALESCE(score_job, score_label)` for halo/audit, `score_label` for multi/ordm — now surfaced under
+its own name instead of only living inside `score`'s ELSE branch.
+`score` is the **primary metric**, selected per row by the masterfile's `_project_metric`
+(frozen into eval as `pipeline_metric`, case-insensitive, at every level 1–6): `'f1'`/`'precision'`/
+`'recall'` pick the matching column; `'exact agreement'` (or `'exact'`) picks `exact_agreement`;
+`'relative agreement'` (or `'relative'`) picks `relative_agreement`; `'accuracy'`, `'agreement'`, blank,
+and any unrecognised value all fall back to the `accuracy` rule described above (see the "SQL
+templates" Score rule above — its ELSE branch is exactly `accuracy`). `pipeline_utils.
+get_project_metadata()` warns (but does not alter the frozen passthrough value) when
+`_project_metric` is a non-blank value outside the known domain
+`{accuracy, agreement, f1, precision, recall, exact agreement, relative agreement, exact, relative}` —
+this domain now includes the bare `'exact'`/`'relative'` convenience aliases the SQL `score` CASE
+accepts, so they no longer warn spuriously. `is_above_target` (level_contributor), and `rater_score`/
+`raters_above_target`/`pct_raters_above_target` (level_objective's internal per-rater rollup)
+follow the same primary-metric selection as `score` — they are NOT still hardcoded to
+accuracy/agreement. The AGGREGATE Teapot module (`mod_a01TR00000hKP4qYAG-1_Teapot.py`) hand-builds
+`ql-contributor`/`ql-objective` rows and must match this panel column-for-column (its `score`==
+`accuracy` always, since its only source data is job-grain pass/fail and its masterfile
+`_project_metric` is `Accuracy`; `precision`/`recall`/`f1`/`exact_agreement`/`relative_agreement` are
+NA — not computable from that source). A multi/ordm label with no consensus stays in `ql-label` with
 `labels_total = 0`; a job with no determined labels has `jobs_total = 0` but still counts in
 `jobs_distinct`.

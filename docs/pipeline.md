@@ -51,7 +51,8 @@ quality_pipeline/
 │   ├── rawdata_fetch.py                 # Snapshot generation and comparison
 │   ├── transform_rawdata.py             # Transformation orchestration (+ objective freezing)
 │   ├── ql_sync.py                       # QL level-table materialisation (Data_Tables)
-│   ├── objective_cache.py               # SQLite cache of Mode objective/market/target mappings
+│   ├── objective_cache.py               # Objective/market/target cache: durable CSVs on SharePoint,
+│   │                                     # derived local SQLite mirror (see CLAUDE.md)
 │   ├── mode_client.py                   # Canonical Mode Analytics REST client
 │   ├── powerbi.py                       # Power BI webhook trigger
 │   │
