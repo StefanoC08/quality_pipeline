@@ -3,17 +3,21 @@ import sys
 from pipeline_lib.logging_config import setup_logging
 import pipeline_lib.config as cfg
 import pipeline_lib.pipeline_utils as pu
-import pipeline_lib.rawdata_fetch as rawdata_fetch
-import pipeline_lib.transform_rawdata as transform_rawdata
-import pipeline_lib.ql_sync as ql_sync_module
-from pipeline_lib.rawdata_fetch import generate_rawdata_snapshot, compare_rawdata_snapshots
-from pipeline_lib.transform_rawdata import transform_enqueued_items
-from pipeline_lib.ql_sync import ql_sync
 from pipeline_lib.objective_cache import objective_sync, cache_summary, ensure_local_cache
 from pipeline_lib.queue_lookup import refresh_queue_lookup_cache
 from pipeline_lib.powerbi import powerbi_refresh
 from pipeline_lib.pipeline_utils import cleanup_snapshot_queue
 from pipeline_lib.project_lookup import sync_project_statuses
+
+# NOTE: rawdata_fetch / transform_rawdata / ql_sync are NOT imported at module level.
+# Each of those modules loads the masterfile Excel file (pu.load_project_info(...)) as a
+# module-level side effect on import, so importing them here would make even a bare
+# `python main.py` or `python main.py --help` crash with a PermissionError whenever
+# project_master_list.xlsx is open in Excel - before argparse ever runs. They are
+# imported lazily inside main(), after argument parsing (and after the no-flag/help
+# early-exit), so parsing and --help never touch the masterfile. objective_cache,
+# queue_lookup, powerbi, project_lookup and pipeline_utils itself are verified NOT to
+# load the masterfile at import time, so they stay here.
 
 
 def cache_sync():
@@ -102,6 +106,18 @@ def main():
     if not any(getattr(args, flag) for flag in stage_flags):
         parser.print_help()
         sys.exit(0)
+
+    # Deferred stage imports: only reached once we know a real stage flag was passed, so
+    # a bare `python main.py` / `--help` never loads the masterfile. rawdata_fetch,
+    # transform_rawdata and ql_sync must be bound as module globals (not locals) because
+    # refresh_project_registry() (module-level function below) reaches them by name.
+    global rawdata_fetch, transform_rawdata, ql_sync_module
+    import pipeline_lib.rawdata_fetch as rawdata_fetch
+    import pipeline_lib.transform_rawdata as transform_rawdata
+    import pipeline_lib.ql_sync as ql_sync_module
+    from pipeline_lib.rawdata_fetch import generate_rawdata_snapshot, compare_rawdata_snapshots
+    from pipeline_lib.transform_rawdata import transform_enqueued_items
+    from pipeline_lib.ql_sync import ql_sync
 
     print("QUALITY PIPELINE - Iteration Started")
 

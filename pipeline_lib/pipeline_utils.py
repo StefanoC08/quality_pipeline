@@ -34,7 +34,12 @@ KNOWN_PROJECT_METRICS = {
 
 def load_project_info(filepath, sheet_name="Project List", active_only=False):
     logger.debug(f"Loading Project Masterfile (active_only parameter:{active_only})")
-    df = pd.read_excel(filepath, sheet_name=sheet_name, engine='openpyxl')
+    try:
+        df = pd.read_excel(filepath, sheet_name=sheet_name, engine='openpyxl')
+    except PermissionError:
+        msg = f"project_master_list.xlsx is locked (open in Excel?) - close it and retry: {filepath}"
+        logger.error(msg)
+        raise PermissionError(msg) from None
 
     underscore_columns = [col for col in df.columns if col.startswith("_")]
     df_selected = df[underscore_columns].copy()
