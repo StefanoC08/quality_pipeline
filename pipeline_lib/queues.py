@@ -200,7 +200,8 @@ class TransformationQueueManager:
             'transform_info',
             'output_filenames',
             'content_weeks',
-            'olap_sync'
+            'olap_sync',   # legacy report tracking, kept as inert history in the file
+            'ql_sync'      # QL table ladder tracking: "" | true | failed | no_parquet | aggregate | skipped_backfill
         ]
 
     def _clean_columns(self, df):
@@ -279,10 +280,10 @@ class TransformationQueueManager:
             if status in {"enqueued", "processing", "failed"}:
                 return (df["transform_status"] == status).sum()
             
-            elif status == "olap_sync_ready":
+            elif status == "ql_sync_ready":
                 transformed_series = df["transform_status"].fillna("").str.strip().str.lower()
-                olap_sync_series = df["olap_sync"].fillna("").str.strip().str.lower()
-                condition = (transformed_series == "transformed") & (olap_sync_series == "")
+                ql_sync_series = df.get("ql_sync", pd.Series("", index=df.index)).fillna("").str.strip().str.lower()
+                condition = (transformed_series == "transformed") & (ql_sync_series == "")
                 return condition.sum()
 
             else:
@@ -301,10 +302,10 @@ class TransformationQueueManager:
             if mode == "enqueued":
                 queue = df[df["transform_status"] == "enqueued"]
 
-            elif mode == "olap_sync_ready":
+            elif mode == "ql_sync_ready":
                 transformed_series = df["transform_status"].fillna("").str.strip().str.lower()
-                olap_sync_series = df["olap_sync"].fillna("").str.strip().str.lower()
-                condition = (transformed_series == "transformed") & (olap_sync_series == "")
+                ql_sync_series = df.get("ql_sync", pd.Series("", index=df.index)).fillna("").str.strip().str.lower()
+                condition = (transformed_series == "transformed") & (ql_sync_series == "")
                 queue = df[condition]
 
             else:
@@ -356,7 +357,12 @@ class TransformationQueueManager:
             self.lock.release()
 
 
-    def mark_olap_synced(self, record_id):
+    def mark_ql_sync(self, record_id, value="true"):
+        """Record the QL-stage outcome for an item. Unlike the legacy olap marker this is
+        honest about failure modes: "true" (all levels written), "failed" (re-runnable via
+        reset_ql_sync), "no_parquet" (nothing to derive - e.g. AGGREGATE items),
+        "aggregate" (marked at transform time), "skipped_backfill" (historical rows
+        excluded from the first run by decision)."""
         self.lock.acquire()
         try:
             if not os.path.exists(self.filepath):
@@ -366,29 +372,55 @@ class TransformationQueueManager:
             if not (df["item_id"] == record_id).any():
                 return False
 
-            df.loc[df["item_id"] == record_id, "olap_sync"] = 'true'
+            if "ql_sync" not in df.columns:
+                df["ql_sync"] = ""
+            df.loc[df["item_id"] == record_id, "ql_sync"] = str(value)
             df = self._clean_columns(df)
             df.to_csv(self.filepath, index=False)
             return True
         finally:
             self.lock.release()
 
-    def reset_olap_sync(self, item_ids=None):
-        """Clear "olap_sync" back to NULL so olap_sync_ready picks the affected
-        rows up again and regenerates their report CSVs from scratch. Goes
-        through the same lock as every other write so it's safe to call while
-        the pipeline is running. item_ids=None resets every row."""
+    def reset_ql_sync(self, item_ids=None):
+        """Clear "ql_sync" back to "" so ql_sync_ready picks the affected rows up again
+        and regenerates their QL tables. item_ids=None resets every row."""
         self.lock.acquire()
         try:
             if not os.path.exists(self.filepath):
                 return 0
 
             df = pd.read_csv(self.filepath, dtype=str)
+            if "ql_sync" not in df.columns:
+                df["ql_sync"] = ""
             mask = df["item_id"].isin(item_ids) if item_ids is not None else pd.Series(True, index=df.index)
-            df.loc[mask, "olap_sync"] = ""
+            df.loc[mask, "ql_sync"] = ""
             df = self._clean_columns(df)
             df.to_csv(self.filepath, index=False)
             return int(mask.sum())
         finally:
             self.lock.release()
+
+    def mark_ql_backfill_skipped(self):
+        """One-shot deploy helper: mark every already-transformed row with an empty
+        ql_sync as "skipped_backfill", so the first --ql run only picks up items
+        transformed AFTER the QL stage was introduced (no-backfill decision). Historical
+        weeks stay recoverable with reset_ql_sync(item_ids=...)."""
+        self.lock.acquire()
+        try:
+            if not os.path.exists(self.filepath):
+                return 0
+
+            df = pd.read_csv(self.filepath, dtype=str)
+            if "ql_sync" not in df.columns:
+                df["ql_sync"] = ""
+            transformed = df["transform_status"].fillna("").str.strip().str.lower() == "transformed"
+            empty = df["ql_sync"].fillna("").str.strip() == ""
+            mask = transformed & empty
+            df.loc[mask, "ql_sync"] = "skipped_backfill"
+            df = self._clean_columns(df)
+            df.to_csv(self.filepath, index=False)
+            return int(mask.sum())
+        finally:
+            self.lock.release()
+
 

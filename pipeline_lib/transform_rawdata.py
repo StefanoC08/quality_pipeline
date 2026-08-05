@@ -7,17 +7,13 @@ import glob
 
 import pipeline_lib.pipeline_utils as pu
 import pipeline_lib.config as cfg
+import pipeline_lib.objective_cache as objective_cache
 from pipeline_lib.project_transformers.dispatcher import process_dataframe
 from pipeline_lib.queues import TransformationQueueManager
-from pipeline_lib.queue_lookup import refresh_queue_lookup_cache
 from pipeline_lib.aggregate_engine import process_aggregate_item
 
 RAWDATA_BASE_DIR = cfg.RAWDATA_ROOT_PATH
-PARQUET_BASE_DIR = os.path.join(cfg.DATA_TRANSFORMED_DIR_PATH)
-UQV2_BASE_DIR = os.path.join(cfg.UQV2_DIR_PATH)
-
-OUTPUT_LEGACY = cfg.OUTPUT_LEGACY
-OUTPUT_UQV2 = cfg.OUTPUT_UQV2
+EVAL_BASE_DIR = os.path.join(cfg.EVAL_PARQUET_DIR_PATH)
 
 
 def write_parquet_atomic(df, output_path):
@@ -322,6 +318,85 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
     pass
 
 
+# --- Objective freezing (project-objective-plan.md §3.1 / §4.3)
+def apply_objective_mapping(eval_df, project_id, project_config):
+    """Freeze the project-objective mapping into the eval rows at transform time.
+
+    Resolution goes through the ObjectiveResolver black box - input (project, rater,
+    queue name), waterfall queue -> single-objective -> contributor -> UNMAPPED - so a
+    row's queue_name participates when present. Unresolved rows land in the first-class
+    UNMAPPED bucket, never dropped. `market` is derived from the frozen objective via
+    the 1:1 market <-> objective mapping (cache B). With no cache on disk every row
+    gets UNMAPPED - the coverage gap stays measurable downstream.
+
+    Returns a stats dict for the ingestion report, including a count per resolution
+    rule (objective_rule_<rule>). Mutates eval_df in place.
+    """
+    resolver = objective_cache.get_resolver(project_id)
+
+    rater_series = eval_df["rater_id"] if "rater_id" in eval_df.columns else pd.Series(pd.NA, index=eval_df.index)
+    queue_series = eval_df["rating_queue_name"] if "rating_queue_name" in eval_df.columns else pd.Series(pd.NA, index=eval_df.index)
+
+    keys = list(zip(rater_series.tolist(), queue_series.tolist()))
+    resolved = {key: resolver.resolve(*key) for key in set(keys)}
+
+    ids, names, rules = zip(*(resolved[key] for key in keys)) if keys else ((), (), ())
+    eval_df["project_objective_id"] = pd.array(ids, dtype="string")
+    eval_df["project_objective_name"] = pd.array(names, dtype="string")
+
+    b_map = objective_cache.lookup_market_objectives(project_id)  # {MARKET: (obj_id, obj_name)}
+    objective_to_market = {v[0]: m for m, v in b_map.items()}
+    eval_df["market"] = eval_df["project_objective_id"].map(objective_to_market).astype("string")
+
+    # Roster override: workflow_map projects ship a per-rater market with the raw data
+    # (the dispatcher writes it into audit_queue_name). That value is ground truth and
+    # OVERRIDES the cache-derived market; market_overridden flags where it happened.
+    module_config = (project_config or {}).get("module_config", {}) or {}
+    eval_df["market_overridden"] = False
+    if module_config.get("workflow_map") and "audit_queue_name" in eval_df.columns:
+        roster_market = eval_df["audit_queue_name"].astype("string").str.strip().str.upper()
+        overridden = roster_market.notna() & (roster_market != "") & (roster_market != "UNMAPPED")
+        eval_df.loc[overridden, "market"] = roster_market[overridden]
+        eval_df["market_overridden"] = overridden.fillna(False)
+    eval_df["market_overridden"] = eval_df["market_overridden"].astype("boolean")
+
+    unmapped = int((eval_df["project_objective_id"] == objective_cache.UNMAPPED).sum())
+    stats = {
+        "objective_mapped_rows": int(len(eval_df) - unmapped),
+        "objective_unmapped_rows": unmapped,
+    }
+    # Transparency: how many rows each waterfall rule decided.
+    rule_counts = pd.Series(rules).value_counts() if rules else pd.Series(dtype=int)
+    for rule, count in rule_counts.items():
+        stats[f"objective_rule_{rule}"] = int(count)
+    overridden_rows = int(eval_df["market_overridden"].sum())
+    if overridden_rows:
+        stats["market_overridden_rows"] = overridden_rows
+
+    # §4.1 cross-consistency check (log-only): for workflow_map projects the dispatcher
+    # wrote the market into the workflow column (now audit_queue_name in the eval
+    # schema), so resolution via contributor and via B (market -> objective) can
+    # disagree - the kind of error that otherwise surfaces as wrong dashboard numbers
+    # weeks later.
+    module_config = (project_config or {}).get("module_config", {}) or {}
+    if b_map and module_config.get("workflow_map"):
+        wf_objective = (
+            eval_df["audit_queue_name"].astype("string").str.strip().str.upper()
+            .map({m: v[0] for m, v in b_map.items()})
+        )
+        comparable = wf_objective.notna() & (eval_df["project_objective_id"] != objective_cache.UNMAPPED)
+        conflicts = int((comparable & (wf_objective != eval_df["project_objective_id"])).sum())
+        if conflicts:
+            logger.warning(
+                "Objective mapping conflict for project %s: %d/%d rows resolve to a different "
+                "objective via contributor (cache A) than via market (cache B)",
+                project_id, conflicts, int(comparable.sum()),
+            )
+            stats["objective_ab_conflict_rows"] = conflicts
+
+    return stats
+
+
 # --- Process file by selecting the proper transformer and saves it to an output path as transformed
 def process_file(raw_file_path, project_metadata, data_week):
     logger.debug(f"Processing file path: {raw_file_path}")
@@ -412,26 +487,31 @@ def process_file(raw_file_path, project_metadata, data_week):
         name_label = pu.clean_filename(raw_filename)
         data_week_str = data_week.strftime("%Y-%m-%d")
 
-        # Transform dataframe to Universal Quality V2 schema
+        # Transform dataframe to the eval table schema
         if df_transformed is not None and not df_transformed.empty:
-            uqv2_df = pu.convert_to_uqv2(
+            eval_df = pu.convert_to_eval(
                 df_transformed.copy(),
                 project_base=project_base,
                 project_methodology=project_metadata.get("project_methodology", None),
                 project_metric=project_metadata.get("project_metric", None),
                 project_target=project_metadata.get("project_target", None),
+                mercury_project_id=project_metadata.get("mercury_project_id", None),
+                segment=project_metadata.get("pipeline_segment", None),
             )
-        
 
-        # Generate output paths
-        parquet_output_folder = os.path.join(PARQUET_BASE_DIR, project_id, data_week_str)
-        os.makedirs(parquet_output_folder, exist_ok=True)
-        
-        uqv2_output_folder = os.path.join(UQV2_BASE_DIR, project_id, data_week_str)
-        os.makedirs(uqv2_output_folder, exist_ok=True)
+            # Freeze objective/market into the eval rows (mapping is read once, at
+            # transform time - reprocessing the past requires an explicit backfill).
+            objective_stats = apply_objective_mapping(eval_df, project_id, project_config)
+            if isinstance(process_file_dict["transform_info"].get("etl"), dict):
+                process_file_dict["transform_info"]["etl"].update(objective_stats)
 
-        parquet_filenames = []
-        uqv2_filenames = []
+
+        # Generate output paths (eval only - the legacy Data_Transformed output was retired
+        # with the old report layer)
+        eval_output_folder = os.path.join(EVAL_BASE_DIR, project_id, data_week_str)
+        os.makedirs(eval_output_folder, exist_ok=True)
+
+        eval_filenames = []
         content_weeks_list = []
 
         unique_content_weeks = df_transformed['content_week'].unique().tolist()
@@ -442,28 +522,14 @@ def process_file(raw_file_path, project_metadata, data_week):
         for content_week in unique_content_weeks:
             content_weeks_list.append(content_week)
             cw_str = pd.to_datetime(content_week, errors="coerce").strftime("%Y%m%d")
-            
-            # Legacy output
-            if OUTPUT_LEGACY:
-                parquet_output_name = f"{project_id}_{data_week_str}_{name_label}_{base_code}_{cw_str}.parquet"
-                parquet_filenames.append(parquet_output_name)
-                mask = df_transformed["content_week"] == content_week
-                df_cw = df_transformed.loc[mask]
-                write_parquet_atomic(df_cw, os.path.join(parquet_output_folder, parquet_output_name))
 
-            # UQv2 output
-            if OUTPUT_UQV2:
-                uqv2_output_name = f"{project_id}_{data_week_str}_{name_label}_{cw_str}_UQv2.parquet"
-                uqv2_filenames.append(uqv2_output_name)
-                mask_uqv2 = uqv2_df["content_week"] == content_week
-                uqv2_df_cw = uqv2_df.loc[mask_uqv2]
-                write_parquet_atomic(uqv2_df_cw, os.path.join(uqv2_output_folder, uqv2_output_name))
-        
-        if OUTPUT_LEGACY:
-            process_file_dict["output_filenames"]   = parquet_filenames
-        elif OUTPUT_UQV2:
-            process_file_dict["output_filenames"]   = uqv2_filenames
+            eval_output_name = f"{project_id}_{data_week_str}_{name_label}_{cw_str}_ql-eval.parquet"
+            eval_filenames.append(eval_output_name)
+            mask_eval = eval_df["content_week"] == content_week
+            eval_df_cw = eval_df.loc[mask_eval]
+            write_parquet_atomic(eval_df_cw, os.path.join(eval_output_folder, eval_output_name))
 
+        process_file_dict["output_filenames"]   = eval_filenames
         process_file_dict["content_weeks"]      = content_weeks_list
         return True, process_file_dict
 
@@ -492,11 +558,21 @@ def process_item(item):
         process_item_dict["transform_info"] = {"transform_error": "no_metadata_provided"}
         return False, process_item_dict
 
-    # AGGREGATE projects have no granular data and never produce UQv2 parquet - they're
+    # AGGREGATE projects have no granular data and never produce eval parquet - they're
     # handled entirely by aggregate_engine, which re-globs the weekly raw folder for whatever
     # source files currently exist and writes OLAP CSVs directly.
+    # The masterfile Granularity is the declared grain of the source data: it acts as an
+    # additional decision signal - routing stays on the DSL module (a pre-aggregated file
+    # format needs the reshape path regardless of grain), but a disagreement between the
+    # two is worth a loud note in the log.
     project_config = project_metadata.get("project_config", {}) or {}
     module = project_config.get("module", None)
+    granularity = project_metadata.get("granularity", "label")
+    if module == "AGGREGATE" and granularity == "label":
+        logger.warning(
+            "Project %s: module AGGREGATE but masterfile Granularity is 'label' - "
+            "check whether the registry or the DSL config is stale", project_id,
+        )
     if module == "AGGREGATE":
         result, process_item_dict = process_aggregate_item(item, project_metadata)
 
@@ -516,7 +592,9 @@ def process_item(item):
             "transform_info": process_item_dict.get("transform_info"),
             "content_weeks": process_item_dict.get("content_weeks", ""),
             "output_filenames": process_item_dict.get("output_filenames", ""),
-            "olap_sync": "true",
+            # No parquet ever exists for AGGREGATE items: pre-mark them so the QL stage
+            # doesn't churn on them every run (they enter the ladder in a later phase).
+            "ql_sync": "aggregate",
         }
 
     # Acquire file path
@@ -562,9 +640,8 @@ def transform_enqueued_items():
     print(f"[INFO] Transforming enqueued files ({total_enqueued} files)")
     logger.info(f"Transforming enqueued files ({total_enqueued} files)")
 
-    if total_enqueued > 0:
-        refresh_queue_lookup_cache()
-        print("Queue lookup cache refreshed.")
+    # NOTE: the queue lookup cache is NOT refreshed here anymore - cache refresh is
+    # decoupled from the pipeline run (main.py --cache-sync / --auto --refresh-cache).
 
     success_count = 0
 
@@ -583,7 +660,7 @@ def transform_enqueued_items():
 
         output_filenames    = process_dict.get("output_filenames", "")
         content_weeks       = process_dict.get("content_weeks", "")
-        olap_sync           = process_dict.get("olap_sync", None)
+        ql_sync             = process_dict.get("ql_sync", None)
 
         transform_info      = process_dict.get("transform_info", {})
         transform_error     = transform_info.get("transform_error", {})
@@ -605,8 +682,8 @@ def transform_enqueued_items():
             "content_weeks": json.dumps(content_weeks),
             "transform_info": json.dumps(transform_info)
         }
-        if olap_sync:
-            updates["olap_sync"] = olap_sync
+        if ql_sync:
+            updates["ql_sync"] = ql_sync
         transformation_queue.complete_transform(enqueued_item_id, transform_result, updates)
 
         # END PROCESSING ENQUEUED ITEM

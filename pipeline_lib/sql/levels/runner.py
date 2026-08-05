@@ -1,0 +1,164 @@
+"""Runner for the QL level tables (the 6-level granularity ladder).
+
+Renders and executes the templates in this folder against the week's eval parquet:
+
+    fact_<base>.sql   -> TEMP TABLE fact      (post-consensus, one row per job x rater x label)
+    fact_job.sql      -> TEMP TABLE fact_job  (job x rater grain)
+    level_<level>.sql -> one DataFrame per level
+
+Every level is computed independently from the fact tables - never from the previous
+level - because distinct counts are not additive (docs/project-objective-plan.md §3.3).
+
+The renderer RAISES on unknown placeholders: a typo'd placeholder must fail loudly, not
+degrade into silently-malformed SQL (the failure mode of the retired SafeDict renderer).
+"""
+import glob
+import logging
+import os
+import string
+from pathlib import Path
+
+import duckdb
+import pandas as pd
+
+import pipeline_lib.config as cfg
+import pipeline_lib.objective_cache as objective_cache
+
+logger = logging.getLogger(__name__)
+
+TEMPLATE_DIR = Path(__file__).parent
+
+# Levels currently implemented; extended as the level_* templates land.
+IMPLEMENTED_LEVELS = tuple(
+    level for level in cfg.QL_LEVELS if (TEMPLATE_DIR / f"level_{level}.sql").exists()
+)
+
+KNOWN_BASES = ("halo", "multi", "audit", "ordm")
+
+
+class TemplateRenderError(ValueError):
+    """A template references a placeholder the runner did not provide."""
+
+
+def render_strict(template_text: str, params: dict, template_name: str = "<template>") -> str:
+    """format()-style rendering that raises on missing placeholders instead of leaving
+    them in the SQL as literal text (the failure mode SafeDict made silent)."""
+    fields = {field for _, field, _, _ in string.Formatter().parse(template_text) if field}
+    missing = fields - params.keys()
+    if missing:
+        raise TemplateRenderError(
+            f"{template_name}: no value provided for placeholder(s) {sorted(missing)}"
+        )
+    return template_text.format(**{k: params[k] for k in fields})
+
+
+def _load_template(name: str) -> str:
+    path = TEMPLATE_DIR / name
+    return path.read_text(encoding="utf-8")
+
+
+def eval_glob(project_id: str, reporting_week: str) -> str:
+    """Same 3-part contract as the transform stage writes: <project>/<week>/<project>_<week>_*_ql-eval.parquet"""
+    week_str = pd.to_datetime(reporting_week, errors="coerce").strftime("%Y-%m-%d")
+    return os.path.join(
+        cfg.EVAL_PARQUET_DIR_PATH, project_id, week_str, f"{project_id}_{week_str}_*_ql-eval.parquet"
+    )
+
+
+def _sql_literal_number(value) -> str:
+    """Render an optional numeric parameter as a SQL literal (NULL when absent)."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return "NULL"
+    return repr(float(value))
+
+
+# Columns frozen at transform time; parquet written before they existed lacks them
+# entirely (union_by_name only NULL-fills when at least one file in the glob has the
+# column), so the input view adds them as typed NULLs to keep the fact templates
+# schema-stable.
+FROZEN_COLUMNS = {
+    "project_objective_id": "VARCHAR",
+    "project_objective_name": "VARCHAR",
+    "market": "VARCHAR",
+    "market_overridden": "BOOLEAN",
+}
+
+
+def _create_input_view(con: duckdb.DuckDBPyConnection, read_expr: str) -> None:
+    present = {row[0] for row in con.execute(f"DESCRIBE SELECT * FROM {read_expr}").fetchall()}
+    padding = "".join(
+        f", NULL::{sql_type} AS {col}"
+        for col, sql_type in FROZEN_COLUMNS.items()
+        if col not in present
+    )
+    con.execute(f"CREATE OR REPLACE TEMP VIEW eval_input AS SELECT *{padding} FROM {read_expr}")
+
+
+def _register_maps(con: duckdb.DuckDBPyConnection, project_id: str) -> None:
+    """Expose the objective cache as DuckDB views. Note: the cache stores normalised ids,
+    so this report-time fallback is best-effort for parquet written before the freezing
+    existed - the primary resolution path is the transform-time frozen column."""
+    con.register("obj_map", objective_cache.contributor_map_df(project_id))
+    con.register("market_map", objective_cache.market_map_df(project_id))
+    con.register("target_map", objective_cache.target_map_df(project_id))
+
+
+def run_levels(
+    project_id: str,
+    reporting_week: str,
+    base: str,
+    fallback_target=None,
+    levels=None,
+    input_globs=None,
+):
+    """Compute the QL tables for one (project, week).
+
+    Returns {level: DataFrame}, or None when no eval parquet matches the glob (the
+    caller decides how to mark that - e.g. AGGREGATE projects have no parquet at all).
+    `input_globs` overrides the default single-project glob (used by the cross-segment
+    project level, which unions sibling segments).
+    Raises on template/SQL errors - a failed level must fail the item, not vanish.
+    """
+    if base not in KNOWN_BASES:
+        raise ValueError(f"unknown base '{base}' (expected one of {KNOWN_BASES})")
+
+    globs = list(input_globs) if input_globs else [eval_glob(project_id, reporting_week)]
+    matched = [path for pattern in globs for path in glob.glob(pattern)]
+    if not matched:
+        logger.warning("No eval parquet for project %s week %s (glob: %s)", project_id, reporting_week, globs)
+        return None
+
+    glob_list_sql = ", ".join("'" + p.replace("\\", "/").replace("'", "''") + "'" for p in globs)
+    read_expr = f"read_parquet([{glob_list_sql}], union_by_name=true)"
+
+    params = {
+        "input_path": "eval_input",
+        "base": base,
+        "fallback_target": _sql_literal_number(fallback_target),
+    }
+
+    requested = tuple(levels) if levels else IMPLEMENTED_LEVELS
+    unknown = [lv for lv in requested if lv not in cfg.QL_LEVELS]
+    if unknown:
+        raise ValueError(f"unknown level(s) {unknown} (expected among {cfg.QL_LEVELS})")
+
+    con = duckdb.connect()
+    try:
+        _create_input_view(con, read_expr)
+        _register_maps(con, project_id)
+
+        fact_sql = render_strict(_load_template(f"fact_{base}.sql"), params, f"fact_{base}.sql")
+        con.execute(f"CREATE OR REPLACE TEMP TABLE fact AS {fact_sql}")
+
+        fact_job_sql = render_strict(_load_template("fact_job.sql"), params, "fact_job.sql")
+        con.execute(f"CREATE OR REPLACE TEMP TABLE fact_job AS {fact_job_sql}")
+
+        results = {}
+        for level in requested:
+            name = f"level_{level}.sql"
+            level_sql = render_strict(_load_template(name), params, name)
+            results[level] = con.execute(level_sql).df()
+            logger.debug("ql level %s: %d rows (project %s week %s)", level, len(results[level]), project_id, reporting_week)
+        return results
+    finally:
+        con.close()
