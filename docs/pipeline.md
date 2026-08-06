@@ -6,7 +6,8 @@
 > - Il layer report legacy è stato **rimosso**: niente più `olap_sync.py`, `sql/queryrun.py`, i ~30
 >   template `smr-*`/`uqv2-*`/`dmp-*`, il parquet legacy in `Data_Transformed/` (congelato, non più
 >   scritto), CQR e SPOTCHECK. I CSV già scritti in `OLAP_Export/Export` restano per il dashboard
->   attuale (congelato); solo i progetti AGGREGATE continuano a scriverci.
+>   attuale (congelato, non più scritto da nessuno — anche i progetti PREAGGREGATED/legacy
+>   "AGGREGATE" ora scrivono esclusivamente nella scala QL, vedi Stage 3 sotto).
 > - Il nuovo output è la **scala QL**: 6 tabelle settimanali (label, job, contributor,
 >   objective=market, workflow=segment, project) derivate dalla tabella **eval** (ex "UQv2", ora
 >   livello 0 della scala, solo parquet, file `*_ql-eval.parquet`) via `pipeline_lib/sql/levels/`,
@@ -28,9 +29,9 @@
 
 ## Overview
 
-The Quality Pipeline is a modular, incremental ETL system that ingests raw quality-evaluation data (audits, multi-reviews, rubric-based assessments), transforms it into the standardized UQv2 schema and derives the QL level tables (parquet + CSV) for Power BI consumption.
+The Quality Pipeline is a modular, incremental ETL system that ingests raw quality-evaluation data (audits, multi-reviews, rubric-based assessments), transforms it into the canonical eval table (parquet; the schema formerly called "Universal Quality V2"/UQv2) and derives the QL level tables (parquet + CSV) for Power BI consumption.
 
-The pipeline is driven entirely by a central project registry (`project_masterfile.xlsx`) and a JSON-based DSL embedded within it that instructs each transformation module how to read and normalise every project's raw data. See [dsl-reference.md](dsl-reference.md) for the full DSL specification.
+The pipeline is driven entirely by a central project registry (`project_master_list.xlsx`) and a JSON-based DSL embedded within it that instructs each transformation module how to read and normalise every project's raw data. See [dsl-reference.md](dsl-reference.md) for the full DSL specification.
 
 ---
 
@@ -41,7 +42,8 @@ quality_pipeline/
 ├── main.py                              # CLI entry point
 ├── sql_client.py                        # Interactive DuckDB/Streamlit query tool
 ├── requirements.txt
-├── folderpath.env.local                 # Runtime paths and webhook URL
+├── .env                                  # Runtime paths and webhook URL (legacy name
+│                                          # folderpath.env.local still read as a fallback)
 │
 ├── pipeline_lib/
 │   ├── config.py                        # Central configuration (paths, schemas)
@@ -50,6 +52,8 @@ quality_pipeline/
 │   ├── queues.py                        # CSV-backed queue managers
 │   ├── rawdata_fetch.py                 # Snapshot generation and comparison
 │   ├── transform_rawdata.py             # Transformation orchestration (+ objective freezing)
+│   ├── preaggregated_engine.py          # PREAGGREGATED-module dispatch (no granular data;
+│   │                                     # formerly aggregate_engine.py)
 │   ├── ql_sync.py                       # QL level-table materialisation (Data_Tables)
 │   ├── objective_cache.py               # Objective/market/target cache: durable CSVs on SharePoint,
 │   │                                     # derived local SQLite mirror (see CLAUDE.md)
@@ -64,11 +68,14 @@ quality_pipeline/
 │   │   ├── mod_cvs.py                   # CVS transformer
 │   │   ├── mod_uqd.py                   # UQD transformer
 │   │   ├── mod_gala.py                  # GALA transformer
-│   │   └── mod_<project_id>.py          # Ad-hoc per-project transformers (ADHOC module)
+│   │   └── mod_<pipeline_project_id>_<Codename>.py   # Ad-hoc per-project transformers (ADHOC module)
+│   │                                     # AND per-project PREAGGREGATED reshape modules — same
+│   │                                     # folder/naming convention for both; no separate
+│   │                                     # aggregate_transformers/ package exists
 │   │
 │   └── sql/
 │       ├── TOFIX_query_map_info.py      # (broken by the refactor) reads the frozen legacy parquet
-│       ├── mode/                        # Mode Analytics queries for the objective cache (A/B/C)
+│       ├── mode/                        # Mode Analytics queries for the objective cache
 │       └── levels/                      # QL table ladder
 │           ├── runner.py                # Strict renderer + DuckDB assembly
 │           ├── fact_{base}.sql          # Post-consensus fact, one per base
@@ -84,8 +91,8 @@ quality_pipeline/
 ### Raw Data (`RAWDATA_ROOT_PATH`)
 
 ```
-RAWDATA_ROOT_PATH/
-└── <project_id>_<project_full_name>/
+RAWDATA_ROOT_PATH/                                          (e.g. c:\quality_raw_data)
+└── <pipeline_project_id>_<clean_name>_<segment_name>/      ← masterfile's `_raw_folder_name` column
     ├── WE 2025.01.10/
     │   ├── rawdata_file.csv
     │   └── rawdata_file_report_20250110120000.txt   ← auto-generated ingestion report
@@ -93,69 +100,58 @@ RAWDATA_ROOT_PATH/
     └── ...
 ```
 
-- Folders are named `WE YYYY.MM.DD` where the date is the **Friday** (week-ending date).
+- Top-level project folders are discovered by a plain prefix match on `<pipeline_project_id>_`
+  (the full `<mercury>-<segment>` id); a non-conforming name only produces a loader warning.
+- Week folders are named `WE YYYY.MM.DD` where the date is the **Friday** (week-ending date).
 - The pipeline creates missing week folders automatically during the snapshot stage.
 - Files containing `notused` in their name are always skipped.
 
 ### Pipeline Working Directory (`PIPELINE_ROOT_PATH`)
 
 ```
-PIPELINE_ROOT_PATH/
-├── Data_Process/
-│   ├── transformation_queue.csv         ← transformation job queue
-│   └── logs/
-│       └── pipeline.log
+PIPELINE_ROOT_PATH/                        (e.g. c:\quality_pipeline, junction into the SharePoint library)
+├── project_master_list.xlsx               ← project registry (control file, user-maintained)
 │
-├── Data_Transformed/
-│   └── <project_id>/
-│       └── <YYYY-MM-DD>/
-│           ├── <project_id>_<week>_<label>_<base_code>_<content_week>.parquet   ← legacy output
-│           └── <project_id>_<week>_<label>_<content_week>_UQv2.parquet          ← UQv2 output
+├── Data_Tables/                            the table ladder (parquet canonical + csv for Power BI)
+│   ├── parquet/
+│   │   └── <owner_id>/<yyyy-mm-dd>/
+│   │       ├── <owner_id>_<yyyy-mm-dd>_<label>_C<yyyymmdd>_ql-eval.parquet   ← level 0, transform output
+│   │       └── <owner_id>_<yyyy-mm-dd>_ql-<level>.parquet                    ← levels 1-6, --ql output
+│   └── csv/
+│       └── <owner_id>/<yyyy-mm-dd>/<owner_id>_<yyyy-mm-dd>_ql-<level>.csv    ← Power BI reads csv/ only
+│                                            (PREAGGREGATED projects write into this same layout too —
+│                                             no distinct legacy filename; see `data_origin` column)
 │
-├── UniversalQualityV2/
-│   └── <project_id>/
-│       └── <YYYY-MM-DD>/
-│
-└── OLAP_Export/
-    ├── project_masterfile.xlsx
-    ├── snapshot_rawdata_folders.csv
-    └── Export/
-        └── <project_id>/
-            └── <YYYY-MM-DD>/
-                ├── <project_id>_<week>_<base>_smr-workflow.csv
-                ├── <project_id>_<week>_<base>_smr-rater-label.csv
-                ├── <project_id>_<week>_<base>_smr-job-label.csv
-                ├── <project_id>_<week>_<base>_smr-error-contribution.csv
-                ├── <project_id>_<week>_<base>_smr-rubric-analysis.csv   ← HALO only
-                └── <project_id>_<week>_<base>_dmp-job-incorrect.csv
+└── Pipeline_State/                          mutable state
+    ├── queues/    (snapshot_rawdata_folders.csv, transformation_queue.csv)
+    ├── cache/     (queue_lookup_cache.csv, objective-cache CSVs + manifest)
+    └── logs/      (pipeline.log*)
 ```
 
-### CQR Output (`CQR_ROOT_PATH`)
+`<owner_id>` = `pipeline_project_id` (full `<mercury>-<segment>` id) for levels 0–5, and
+`mercury_project_id` for the cross-segment `ql-project` level.
 
-See `cqr.py` (not documented here).
-
-Parquet filename components:
-- `base_code`: single letter — `H` (halo), `M` (multi), `A` (audit)
-- `content_week`: `YYYYMMDD` format of the week-ending Friday of the actual job dates
-
-### CQR Output (`CQR_ROOT_PATH`)
-
-```
-CQR_ROOT_PATH/
-└── cqr_<YYYY-MM-DD>.xlsx
-```
+**Legacy layout** (`USE_PIPELINE_STATE=0`; frozen trees only — the old `c:\dashboard` /
+`c:\rawdata`, not written to anymore): state lived under `Data_Process/` (queue + logs) and
+`OLAP_Export/` (`project_masterfile.xlsx`, `snapshot_rawdata_folders.csv`, and the
+`Export/<project_id>/<week>/` CSVs — `smr-workflow.csv`, `smr-rater-label.csv`, etc. — that still
+back the frozen Power BI dashboard); the eval-equivalent parquet lived in `Data_Transformed/` and
+`UniversalQualityV2/`. See the docstring in `pipeline_lib/config.py` for the exact path
+derivations under each mode.
 
 ---
 
 ## Pipeline Stages
 
-> Stages 1–5 are documented here. The CQR stage (`cqr.py`) is not covered in this document.
+> Stages 1–5 are documented here (snapshot, enqueue, transform, QL sync, Power BI refresh). The
+> project-status-sync and cache-sync stages are covered in `CLAUDE.md` ("Pipeline stages" — Stage 0
+> and Stage 3 there).
 
 ### Stage 1 — Snapshot (`--snapshot`)
 
 **Entry point:** `rawdata_fetch.generate_rawdata_snapshot()`
 
-For every project in `project_masterfile.xlsx`, and for every week-ending date in the project's active range, the stage:
+For every project in `project_master_list.xlsx`, and for every week-ending date in the project's active range, the stage:
 
 1. Builds the expected week folder path (`WE YYYY.MM.DD`).
 2. Computes a fast MD5 hash of the folder's contents (filename + size of each CSV/Excel file).
@@ -191,7 +187,7 @@ If no previous snapshot exists, all files with valid data are enqueued.
 
 For every `enqueued` item in `transformation_queue.csv`:
 
-1. Loads project metadata (including the DSL `project_config` JSON) from `project_masterfile.xlsx`.
+1. Loads project metadata (including the DSL `project_config` JSON) from `project_master_list.xlsx`.
 2. Loads the raw file with `load_df_from_filepath()` — tries strict CSV parsing first, falls back to permissive parser, then Excel.
 3. Loads optional enrichment files if declared in `module_config`:
    - `workflow_map` → a roster CSV mapping rater IDs to market codes.
@@ -200,42 +196,55 @@ For every `enqueued` item in `transformation_queue.csv`:
 5. Dispatches the dataframe to the correct transformer module via `dispatcher.process_dataframe()`.
 6. Runs post-processing: maps rater IDs to workflow/market codes if a roster was loaded.
 7. Computes `content_week` (Friday of the week of each job date).
-8. Saves one Parquet file per unique `content_week` in the output folder (both legacy and UQv2 formats).
+8. Saves one Parquet file per unique `content_week` in the output folder — the eval table (`*_ql-eval.parquet`), level 0 of the QL ladder.
 9. Updates `transformation_queue.csv` with `transform_status = "transformed"` and records output filenames and content weeks.
 10. Writes a plain-text ingestion report (`.txt`) next to the raw file.
 
-**Key output:** Parquet files under `Data_Transformed/` and `UniversalQualityV2/`.
+**Key output:** eval Parquet files (`*_ql-eval.parquet`) under `Data_Tables/parquet/<owner>/<week>/`.
 
-**Exception — `module: "AGGREGATE"` projects:** these have no granular data and never produce
-UQv2 Parquet. `process_item()` branches before step 2 above and routes to
-`aggregate_engine.process_aggregate_item()`, which re-globs the project's weekly raw folder for
-each `file_pattern` declared in `module_config.aggregation_levels`, hands the concatenated
-result to the project's `pipeline_lib/aggregate_transformers/mod_<project_id>.py`, and writes
-the resulting OLAP report CSVs (`smr-workflow.csv`, `smr-rater-label.csv`, etc.) directly —
-skipping the dispatcher, UQv2 conversion, and Parquet output entirely. The queue item is marked
-`transform_status = "transformed"` and `olap_sync = "true"` in the same step, so Stage 4 (OLAP
-sync) never runs its SQL queries for these items. Because the engine concatenates all files
-matching a `file_pattern` into one frame (dropping the source filename), a module whose workflow
-identity lives only in the filename — one file per workflow per week — re-globs the weekly folder
-itself and emits one row per file (see `mod_a01TR00000hKP4qYAGn1.py`). See
-[dsl-reference.md](dsl-reference.md#module-aggregate) for the DSL contract.
+**Exception — `module: "PREAGGREGATED"` projects** (legacy DSL value `"AGGREGATE"`, canonicalised to
+`"PREAGGREGATED"` in `process_item()` before dispatch): these have no granular data and never produce
+eval Parquet. `process_item()` branches before step 2 above and routes to
+`preaggregated_engine.process_preaggregated_item()` (formerly `aggregate_engine.py`), which re-globs
+the project's weekly raw folder for each `file_pattern` declared in `module_config.source_grains`
+(fallback: the legacy key `aggregation_levels`, same shape) and hands the concatenated result to the
+project's `pipeline_lib/project_transformers/mod_<pipeline_project_id>_<Codename>.py` — the **same**
+package `ADHOC` uses, not a separate one. Every declared level key must be one of the six QL levels
+(`cfg.QL_LEVELS`); an unknown key is a loud, item-failing `ValueError` — there is no legacy CSV
+fallback anymore. `preaggregated_engine.build_ladder()` then cascades the declared level(s) up the
+rest of the ladder: a coarser, non-declared level is derived (first offered to the module via the
+`CASCADE_LEVELS_HANDLED` opt-in protocol, else by the generic `_rollup()`, which mirrors the four
+`level_<level>.sql` templates in Python); a level finer than every declared grain stays absent
+(logged once). `ql-project` is skipped with a warning when sibling segments are present (the SQL
+path's cross-segment recompute owns that level). Every level actually produced — declared or
+cascaded — is written as a real QL table via `ql_sync.write_ql_table` (same ladder as the
+DuckDB-derived levels, distinguished by a trailing `data_origin` column: `"preaggregated"` vs
+`"preaggregated_rollup"`). This skips the dispatcher and eval/Parquet output entirely. The queue item
+is marked `transform_status = "transformed"` and pre-marked `ql_sync = "aggregate"` in the same step
+(historical marker name, not renamed; no eval parquet either way), so it is excluded from the
+ordinary QL sync stage below. Because the engine concatenates all files matching a `file_pattern`
+into one frame (dropping the source filename), a module whose workflow identity lives only in the
+filename — one file per workflow per week — re-globs the weekly folder itself and emits one row per
+file (see `mod_a01TR00000hKP4qYAG-1_Teapot.py`). See
+[dsl-reference.md](dsl-reference.md#module-preaggregated) for the DSL contract.
 
 ---
 
-### Stage 4 — OLAP Sync (`--olap`)
+### Stage 4 — QL Sync (`--ql`)
 
-**Entry point:** `olap_sync.olap_sync()`
+> The legacy OLAP report layer (`olap_sync.py`, the ~30 per-base `smr-*`/`dmp-*` SQL templates,
+> `queryrun.py`/`SafeDict`) has been removed from the repo — see the update note at the top of this
+> document and `CLAUDE.md`. This stage is what replaced it.
 
-For every item in `transformation_queue.csv` with `transform_status = "transformed"` and empty `olap_sync`:
+**Entry point:** `ql_sync.ql_sync()`
 
-1. Resolves the project's `target` (quality threshold, 0–1) and `base` (`halo`, `multi`, or `audit`).
-2. Runs up to six DuckDB queries against the transformed Parquet files — one per report type.
-3. Saves each query result as a CSV file in `OLAP_Export/Export/<project_id>/<week>/`.
-4. Marks the queue item `olap_sync = true`.
+For every item in `transformation_queue.csv` ready for QL sync (empty `ql_sync` column), derives the
+six QL level tables — label, job, contributor, objective, workflow, project — from the
+post-consensus fact via DuckDB (`pipeline_lib/sql/levels/`); see `CLAUDE.md` for the full ladder
+definition, row keys, and score semantics. Writes parquet + CSV under `Data_Tables/`. Marks the
+queue item's `ql_sync` column `true` on success, `failed` on error (never silently skipped).
 
-The `smr-rubric-analysis` report is only generated for `base = "halo"` projects.
-
-**Key output:** CSV reports under `OLAP_Export/Export/`.
+**Key output:** Parquet + CSV under `Data_Tables/{parquet,csv}/<owner>/<week>/`.
 
 ---
 
@@ -243,7 +252,9 @@ The `smr-rubric-analysis` report is only generated for `base = "halo"` projects.
 
 **Entry point:** `powerbi.powerbi_refresh()`
 
-Sends a POST request to the webhook URL configured in `PBI_REFRESH_WEBHOOK_URL`. In `--auto` mode this stage is skipped if the OLAP sync produced zero successful updates.
+Sends a POST request to the webhook URL configured in `PBI_REFRESH_WEBHOOK_URL`. In `--auto` mode
+this stage is skipped only if both the QL sync and the transform stage produced zero successes (see
+`CLAUDE.md`, Stage 6 note, for the PREAGGREGATED-path exception).
 
 ---
 
@@ -257,17 +268,21 @@ python main.py --auto
 python main.py --snapshot
 python main.py --enqueue
 python main.py --transform
-python main.py --olap
+python main.py --ql
 python main.py --pbi
 ```
 
-In `--auto` mode, Power BI refresh is only executed if at least one OLAP sync succeeded.
+In `--auto` mode, Power BI refresh is skipped only if both the QL sync and the transform stage
+produced zero successes.
 
 ---
 
 ## Configuration
 
-### `folderpath.env.local`
+### `.env`
+
+The canonical name is `.env`, resolved relative to the repo root; the legacy name
+`folderpath.env.local` is still read as a fallback (never overriding a value already set by `.env`).
 
 ```env
 RAWDATA_ROOT_PATH=C:\rawdata
@@ -280,37 +295,53 @@ PBI_REFRESH_WEBHOOK_URL=https://...
 | Constant | Purpose |
 |---|---|
 | `START_DATE_DEFAULT` | No data before this date is ever processed (`2025-07-01`) |
-| `OUTPUT_LEGACY` | `1` = write legacy Parquet; `0` = skip |
-| `OUTPUT_UQV2` | `1` = write UQv2 Parquet; `0` = skip |
 | `DATASET_HEADER` | Maps dataset type names to their required column sets |
-| `UQ_V2_DTYPES` | Column order and fixed dtype for Universal Quality V2 Parquet output |
+| `EVAL_DTYPES` | Column order and fixed dtype for the eval table's parquet output (formerly `UQ_V2_DTYPES`) |
 | `PBI_REFRESH_WEBHOOK` | Power BI dataset refresh webhook URL (loaded from env) |
+
+The old `OUTPUT_LEGACY`/`OUTPUT_UQV2` toggles (legacy dual-format Parquet writes) no longer exist —
+today the transform stage writes a single eval parquet per `content_week`.
 
 ---
 
 ## Project Masterfile
 
-`project_masterfile.xlsx` is the central registry. The pipeline reads the **"Project List"** sheet and filters out rows with `_project_status` of `"Hidden"` or `"Deprecated"`.
+`project_master_list.xlsx` is the central registry (renamed from the legacy `project_masterfile.xlsx`,
+which only exists today under the frozen `USE_PIPELINE_STATE=0` tree). The pipeline reads the
+**"Project List"** sheet and filters out rows with `_project_status` of `"Hidden"` or `"Deprecated"`.
+One row = one project-segment: the pipeline identity everywhere in code/queues/filenames is the
+**full segment id** (`_pipeline_full_segment_id` = `<mercury>-<segment>`), not the bare Salesforce id.
+See `CLAUDE.md` ("Architecture") for the full registry/id model, including the legacy `n<digit>`
+masterfile shape `load_project_info()` still accepts and normalises.
 
 Every column used by the pipeline is prefixed with `_`; the prefix is stripped at load time.
 
 | Column | Type | Description |
 |---|---|---|
-| `_project_id` | string | Salesforce project ID (unique key) |
+| `_mercury_project_id` | string | Parent Mercury project ID |
+| `_pipeline_segment` | string | Segment number (`"0"` default when a project has no explicit segments) |
+| `_pipeline_segment_name` | string | Human-readable segment name |
+| `_pipeline_full_segment_id` | string | `<mercury>-<segment>` — the pipeline's `project_id` everywhere |
 | `_project_name` | string | Human-readable project name |
 | `_project_codename` | string | Short internal identifier |
 | `_project_status` | string | `"Active"`, `"Hidden"`, or `"Deprecated"` |
 | `_project_is_active` | boolean | Controls folder hash calculation |
 | `_project_start_date` | date | Earliest week to process (clamped to `START_DATE_DEFAULT`) |
 | `_project_end_date` | date | Latest week to process (null = ongoing) |
-| `_project_target` | number/string | Quality threshold, e.g. `0.85` or `"85%"` |
 | `_project_methodology` | string | Human label, e.g. `"Audits"`, `"Multi-Review"` |
-| `_project_metric` | string | `"agreement"` or `"accuracy"` — controls CQR column |
-| `_project_base` | string | `"halo"`, `"multi"`, or `"audit"` — controls output paths and SQL queries |
-| `_raw_folder_name` | string | Name of the raw data folder under `RAWDATA_ROOT_PATH` |
+| `_project_metric` | string | Selects the `score` primary metric at QL time — see `CLAUDE.md` ("QL score semantics") |
+| `_project_base` | string | `"halo"`, `"multi"`, `"audit"`, or `"ordm"` — selects the `fact_<base>.sql` derivation |
+| `_raw_folder_name` | string | Name of the raw data folder under `RAWDATA_ROOT_PATH` (Excel formula `=CONCAT($U2,"_",$AE2,"_",$T2)`) |
 | `_project_config` | JSON string | **DSL configuration** — see [dsl-reference.md](dsl-reference.md) |
 
-**Segment notation.** A project ID ending with `n<digit>` (e.g. `a01Hs00001ocUa0IAEn2`) indicates segment 2 of the parent project `a01Hs00001ocUa0IAE`. The CQR stage strips the suffix and records the segment number separately.
+`_project_target` no longer exists as a masterfile column: quality targets now come from the
+objective/target lookup cache (per-objective, with a masterfile fallback only inside the QL SQL —
+see `CLAUDE.md`).
+
+**Segment notation (legacy).** The old convention was a project ID ending with `n<digit>` (e.g.
+`a01Hs00001ocUa0IAEn2`) to indicate segment 2 of parent project `a01Hs00001ocUa0IAE`; this shape is
+still accepted on load and normalised to the current explicit-segment-columns model above. There is
+no more separate stage that strips the suffix — `load_project_info()` does it at load time.
 
 ---
 
@@ -353,9 +384,9 @@ A flexible transformer controlled entirely by `module_config`. Handles four sub-
 
 For audit projects with `auditor_column_type = "agreement"` or `"disagreement"`, the rater response is synthesised from the auditor's boolean answer rather than read from a separate column.
 
-### `mod_uqd.py` / `mod_cvs.py` / `mod_gala.py` / `mod_spotcheck.py`
+### `mod_uqd.py` / `mod_cvs.py` / `mod_gala.py`
 
-Domain-specific transformers for the UQD, CVS, GALA, and Spotcheck data sources respectively. Each handles the idiosyncratic column layout of its source system and maps data to the common intermediate schema.
+Domain-specific transformers for the UQD, CVS, and GALA data sources respectively. Each handles the idiosyncratic column layout of its source system and maps data to the common intermediate schema. (A `mod_spotcheck.py` existed here historically; the SPOTCHECK module was removed in 2026-08 — no active or deprecated project used it — see [dsl-reference.md](dsl-reference.md#module-spotcheck--removed-2026-08).)
 
 ### Ad-hoc (`ADHOC`)
 
@@ -363,18 +394,24 @@ Setting `"module": "ADHOC"` in the DSL instructs the dispatcher to dynamically i
 
 ---
 
-## Universal Quality V2 (UQv2) Schema
+## Eval Table Schema (formerly "Universal Quality V2" / UQv2)
 
-All transformed data is mapped to the following canonical schema before being written as `_UQv2.parquet`:
+All transformed data is mapped to the following canonical schema before being written as the eval
+parquet (`*_ql-eval.parquet`, level 0 of the QL ladder — see `CLAUDE.md`). The authoritative,
+always-current list is `EVAL_DTYPES` in `pipeline_lib/config.py`; the table below covers the core
+columns common to every transformer, but is not exhaustive (it omits the objective/market columns
+frozen in from the objective cache at transform time, and a few pass-through masterfile fields —
+see `EVAL_DTYPES` for those):
 
 | Column | Description |
 |---|---|
 | `mercury_project_id` | Parent project ID (stripped of segment suffix) |
-| `segment` | Segment number extracted from project ID (default `"1"`) |
-| `pipeline_project_id` | Original project ID as used in the pipeline |
+| `segment` | Segment number extracted from project ID (default `"0"`) |
+| `pipeline_project_id` | Full `<mercury>-<segment>` id, as used everywhere in the pipeline |
 | `reporting_week` | Friday of the data delivery week |
 | `content_week` | Friday of the week the job was performed |
-| `workflow` | Queue / market / workflow identifier |
+| `rating_queue_id` / `rating_queue_name` | Queue the rater worked in (declared per-transformer; the objective resolver's signal) |
+| `audit_queue_name` | Where the audit happened (kept for reference; NOT the QL "workflow" level, which is the masterfile segment) |
 | `job_date` | Date the job was submitted (ISO `YYYY-MM-DD`) |
 | `rater_id` | Contributor ID |
 | `auditor_id` | Auditor/QA reviewer ID |
@@ -384,7 +421,7 @@ All transformed data is mapped to the following canonical schema before being wr
 | `label` | Label name or rubric entry name |
 | `rater_response` | Rater's answer for this label |
 | `auditor_response` | Auditor's answer for this label |
-| `is_correct` | Boolean correctness for this label row |
+| `is_label_correct` | Boolean correctness for this label row |
 | `is_label_binary` | True if a binary positive value is defined for the label |
 | `confusion_type` | `TP`, `FP`, `TN`, `FN`, or empty |
 | `weight` | Label weight (default 1.0) |
@@ -428,27 +465,32 @@ Each row represents one raw file to be transformed.
 | `transform_status` | `enqueued` → `processing` → `transformed` or `failed` |
 | `output_filenames` | JSON list of output Parquet filenames |
 | `content_weeks` | JSON list of content weeks found in the data |
-| `olap_sync` | Empty until OLAP is generated, then `true` |
 
 ---
 
-## OLAP Reports
+## OLAP Reports (removed)
 
-Reports are generated by `queryrun.py`, which renders parameterised SQL templates with DuckDB. Template placeholders:
+The legacy report layer has been removed from the repo: `olap_sync.py`, `queryrun.py` (which
+rendered parameterised SQL templates with DuckDB, using `SafeDict` so unknown placeholders were
+left as-is instead of raising `KeyError`), and the ~30 per-base `smr-*`/`dmp-*`/`uqv2-*` SQL
+templates it rendered are all gone. The report names below are kept only as a historical record of
+what those templates produced.
 
-| Placeholder | Value |
-|---|---|
-| `{input_path}` | Glob path to the week's Parquet files |
-| `{project_id}` | Project ID string |
-| `{reporting_week}` | ISO week-ending date string |
-| `{target}` | Float quality threshold |
-| `{base}` | `"halo"`, `"multi"`, or `"audit"` |
+**Important distinction (superseded 2026-08-06):** the `smr-*`/`dmp-*` strings used to also live on,
+unrelated to the removed templates, as valid `aggregation_levels` dict keys in AGGREGATE (now
+PREAGGREGATED) projects' DSL config, mapped to a legacy `agg-<level>` CSV output. That fallback path
+has been **removed**: `source_grains`/`aggregation_levels` keys must now be one of the six QL levels
+(`cfg.QL_LEVELS`) — a historical `smr-*`/`dmp-*`/`uqv2-*` key today raises a loud `ValueError` at
+transform time instead of silently producing a legacy CSV. See
+[dsl-reference.md](dsl-reference.md#module-preaggregated).
 
-SQL templates use `SafeDict` so that unknown placeholders are left as-is rather than raising a `KeyError`.
+The current derivation path is `pipeline_lib/sql/levels/runner.py` — a **strict** renderer that
+raises on unknown placeholders (the opposite of `SafeDict`'s permissive behaviour) — feeding the QL
+table ladder described in `CLAUDE.md`.
 
-### Report Types
+### Report Types (historical)
 
-| Report | Key metrics |
+| Report (removed) | Key metrics it produced |
 |---|---|
 | `smr-workflow` | Per-workflow: rater count, audited jobs, pass rate, F1, precision, recall, raters above target |
 | `smr-rater-label` | Per-rater per-label: weighted label counts, accuracy, F1, precision, recall |
@@ -456,8 +498,6 @@ SQL templates use `SafeDict` so that unknown placeholders are left as-is rather 
 | `smr-rubric-analysis` | HALO only: per-rubric entry F1, precision, recall, error counts |
 | `smr-error-contribution` | Attribution of errors per error category |
 | `dmp-job-incorrect` | Dump of all failed jobs with full label details |
-
-All queries deduplicate rows by `(project_id, job_id, rater_id, parent_label)` using `ROW_NUMBER()`.
 
 ---
 
@@ -511,7 +551,7 @@ Features: project/base/week selector, SQL editor with `{input_path}` placeholder
 
 ### Adding a new standard project
 
-1. Add a row to `project_masterfile.xlsx` with a valid `_project_config` JSON.
+1. Add a row to `project_master_list.xlsx` with a valid `_project_config` JSON.
 2. Ensure the raw data folder exists under `RAWDATA_ROOT_PATH` or let the snapshot stage create it.
 3. Run `python main.py --auto`.
 
@@ -528,5 +568,8 @@ Features: project/base/week selector, SQL editor with `{input_path}` placeholder
 
 ### Adding a new OLAP report
 
-1. Write `pipeline_lib/sql/<report_name>_<base>.sql` with the standard template placeholders.
-2. Add the report name to the loop in `olap_sync.generate_olap_reports()`.
+The legacy OLAP report layer (`olap_sync.py`, the per-base `smr-*`/`dmp-*` SQL templates,
+`queryrun.py`) has been removed from the repo. New reporting output goes through the QL table
+ladder instead — see the "SQL templates" section of `CLAUDE.md` for how the six `level_<level>.sql`
+projections and the per-base `fact_<base>.sql` derivations are structured, and add to those rather
+than reintroducing a standalone OLAP report.

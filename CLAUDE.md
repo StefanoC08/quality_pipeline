@@ -13,8 +13,8 @@ refresh. There is no historical backfill — only incremental forward processing
 **Transition state (2026-08)**: the legacy report layer (~30 per-base OLAP SQL templates, `olap_sync`,
 `queryrun`/SafeDict, the legacy `Data_Transformed` parquet, CQR, SPOTCHECK) has been **removed from this
 repo**. The old Power BI dashboard is frozen on the CSVs already written under `OLAP_Export/Export`; a
-new dashboard is being built on the QL tables. The AGGREGATE path still writes its report CSVs into the
-old `OLAP_Export` area until it is reworked to feed the QL ladder.
+new dashboard is being built on the QL tables. The PREAGGREGATED path (legacy DSL name "AGGREGATE") now
+writes exclusively into the QL ladder too — the legacy `agg-<level>` CSV output has been removed.
 
 Full technical documentation — **read these before making non-trivial changes**:
 - [docs/pipeline.md](docs/pipeline.md) — pipeline stages, schemas, queue formats, filesystem layout
@@ -107,8 +107,8 @@ time.
 5. **QL sync** (`ql_sync.ql_sync`) — derives the six QL tables per transformed item via DuckDB
    (`pipeline_lib/sql/levels/`), writes parquet + CSV under `Data_Tables`.
 6. **Power BI refresh** (`powerbi.powerbi_refresh`) — POSTs to the webhook; skipped in `--auto` only if
-   both the QL sync and the transform stage produced zero successes (a successful AGGREGATE transform
-   writes its CSVs without the QL stage, so it alone triggers the refresh).
+   both the QL sync and the transform stage produced zero successes (a successful PREAGGREGATED
+   transform writes its QL tables directly, without the `--ql` stage, so it alone triggers the refresh).
 
 **The QL table ladder** (six levels, each computed independently from the post-consensus fact — never
 from the previous level, because distinct counts are not additive):
@@ -131,7 +131,7 @@ as attributes at QL levels 0–2 and as `rating_queues_distinct`/`audit_queues_d
 Naming traps: the QL "workflow" level is the **masterfile segment**, NOT `audit_queue_name`. Level 6 is
 recomputed from all sibling segments on every item (idempotent overwrite; converges as segments arrive).
 
-`ql_sync.write_ql_table` — the single write path for both the SQL levels and the AGGREGATE path
+`ql_sync.write_ql_table` — the single write path for both the SQL levels and the PREAGGREGATED path
 (e.g. Teapot) — injects `project_name` and (levels 1–5 only) `segment_name` right after the id column,
 resolved at **QL time**, never frozen into eval. `project_name` prefers Mode's project registry cache
 table (`objective_cache.lookup_project_name`); the masterfile's `_project_name` column is only a
@@ -139,14 +139,20 @@ fallback while that query is unvalidated or the cache doesn't have the project. 
 from the masterfile only (`_pipeline_segment_name` — it doesn't exist at the `ql-project` grain). An
 owner missing from the masterfile (e.g. deprecated after transform) still gets `project_name` from the
 Mode cache when possible; `segment_name` is NA with a warning in that case (no fallback source exists).
+Every level 1–6 table also carries a trailing `data_origin` column (`"eval"` for the SQL/DuckDB path —
+the only value `process_ql_item` ever passes — `"preaggregated"`/`"preaggregated_rollup"` for the
+PREAGGREGATED engine's declared-vs-rolled-up levels; see that section below), appended as the last
+column by `write_ql_table` itself.
 
 Output layout:
 ```
 Data_Tables/parquet/<owner>/<week>/  <owner>_<week>_<label>_C<cw>_ql-eval.parquet   (level 0, transform output, parquet-only)
                                      <owner>_<week>_ql-<level>.parquet          (levels 1-6, --ql output)
 Data_Tables/csv/    <owner>/<week>/  <owner>_<week>_ql-<level>.csv              <- Power BI reads csv/ only
-AGGREGATE legacy CSVs land in the csv/ branch too (same structure, distinct filenames)
 ```
+PREAGGREGATED projects (Teapot, Churchill, …) write into this exact same layout via
+`ql_sync.write_ql_table` — there is no separate legacy CSV naming for them anymore (the old
+`agg-<level>` tag is gone; `data_origin` distinguishes their rows from the SQL path's instead).
 The eval table is "level 0" of the ladder — the highest-granularity table, kept parquet-only to save space
 (`EVAL_PARQUET_DIR_PATH == QL_PARQUET_DIR_PATH`; the `*_ql-eval.parquet` / `*_ql-*.parquet` name patterns never
 collide in the globs). `<owner_id>` = `pipeline_project_id` for levels 0–5, `mercury_project_id` for
@@ -169,7 +175,6 @@ inclusive (>=) and NULL — never 0 — when no target resolves.
 `failed`, not silently synced. **No-backfill decision**: QL tables start from newly transformed weeks;
 at deploy run `python utils/ql_mark_backfill_skipped.py` once (pipeline stopped) so historical rows
 don't flood the first `--ql` run. Recover specific weeks later with `reset_ql_sync(item_ids=...)`.
-The `olap_sync` column persists in the file as inert history.
 
 **Transformer modules** (`pipeline_lib/project_transformers/`) all expose:
 ```python
@@ -182,15 +187,30 @@ Routing in `dispatcher.py` via the DSL's `module` key:
   full `<mercury>-<segment>` id (e.g. `mod_a01TR00000hKP4qYAG-1_Teapot.py`; bare
   `mod_<pipeline_project_id>.py` also accepted). The hyphen is fine because loading goes through
   `importlib`, which has no identifier restriction. More than one codename variant is an error.
-  The same convention applies to `aggregate_transformers/` modules.
-- `"module": "AGGREGATE"` (routed in `transform_rawdata.process_item()` *before* the dispatcher) is for
-  projects with **no granular data**: `aggregate_engine.py` re-globs the weekly raw folder per
-  `module_config.aggregation_levels[<level>].file_pattern` and hands the data to the project's reshape
-  module (in `project_transformers/`, contract `generate_report(level, ...)`). Two output paths by
-  level key: a key in `QL_LEVELS` means the module's output IS a real QL table, written via
-  `ql_sync.write_ql_table` into the ladder (e.g. Teapot: qa-report tab → `ql-contributor`, Overview
-  tab → `ql-objective`); any other key keeps the legacy path (`agg-<level>` CSV in the csv/ branch).
-  Queue items stay pre-marked `ql_sync="aggregate"` (no eval parquet either way).
+  The same convention applies to PREAGGREGATED reshape modules — one folder
+  (`project_transformers/`), two contracts (`transform()` for ADHOC, `generate_report()` below for
+  PREAGGREGATED); there is no separate `aggregate_transformers/` package.
+- `"module": "PREAGGREGATED"` (the legacy DSL value `"AGGREGATE"` is canonicalised to this in
+  `transform_rawdata.process_item()`, *before* the dispatcher, so every log line downstream only ever
+  deals with the current name) is for projects with **no granular data**: `preaggregated_engine.py`
+  (formerly `aggregate_engine.py`) re-globs the weekly raw folder per each level in
+  `module_config.source_grains[<level>].file_pattern` (fallback: the legacy key `aggregation_levels`,
+  same shape — still what Teapot's masterfile row actually declares) and hands the data to the
+  project's reshape module (in `project_transformers/`, contract `generate_report(level, combined_df,
+  weekdatestr, project_metadata)`). Every declared level MUST be one of `cfg.QL_LEVELS` — an unknown
+  key is now a loud, item-failing `ValueError` (the old legacy-CSV fallback for non-QL keys is gone).
+  The engine then cascades the declared level(s) up the rest of the ladder itself
+  (`preaggregated_engine.build_ladder()`): a level coarser than what's declared is derived — first
+  offered to the module via the `CASCADE_LEVELS_HANDLED` opt-in protocol, else filled in by the generic
+  `_rollup()` (summed additive counters, metric panel recomputed by `_recompute_metric_panel()`, mirrors
+  the four `level_*.sql` templates — see the cross-reference comments in those files); a level *finer*
+  than every declared grain can't be derived and stays absent, logged once. `ql-project` is skipped with
+  a warning whenever sibling segments are present (the SQL path's `ql_sync.process_ql_item` owns that
+  level's cross-segment recompute). Every produced level — declared or rolled up — is written through
+  `ql_sync.write_ql_table` into the real QL ladder (e.g. Teapot: qa-report tab → `ql-contributor`,
+  Overview tab → `ql-objective`, `ql-objective`/`ql-workflow` also derivable by rollup); there is no
+  legacy CSV path left. Queue items stay pre-marked `ql_sync="aggregate"` (historical marker name, not
+  renamed; no eval parquet either way).
 - `mod_generic.py` is the flexible workhorse — prefer extending its DSL options over adding a module.
 
 All transformer output is reindexed to the fixed `EVAL_DTYPES` schema (`pipeline_lib/config.py`).
@@ -274,12 +294,12 @@ column wins; the cache is only a fallback for pre-freezing parquet (read as NULL
 schema-normalising input view — `union_by_name` alone does NOT add columns no file has). A frozen
 `UNMAPPED` stays UNMAPPED.
 
-**`dataset_type: "ANY"` skips header validation**: reserved sentinel for AGGREGATE projects; a wrong
+**`dataset_type: "ANY"` skips header validation**: reserved sentinel for PREAGGREGATED projects; a wrong
 file matching `files_filter` sails through to the transformer.
 
 **Excel sheet selection in `load_df_from_filepath()`**: tries a sheet named `spotcheck_data` (historic
 name, kept for compatibility), silently falling back to `sheet[0]`. Passing `sheet_name`
-(`module_config.sheet_name` for AGGREGATE) makes the named sheet mandatory.
+(`module_config.sheet_name` for PREAGGREGATED) makes the named sheet mandatory.
 
 **Atomic parquet writes**: `.tmp` + `os.replace()` everywhere (eval and QL) so DuckDB multi-file reads
 never see a partially-written file.
@@ -335,7 +355,7 @@ this domain now includes the bare `'exact'`/`'relative'` convenience aliases the
 accepts, so they no longer warn spuriously. `is_above_target` (level_contributor), and `rater_score`/
 `raters_above_target`/`pct_raters_above_target` (level_objective's internal per-rater rollup)
 follow the same primary-metric selection as `score` — they are NOT still hardcoded to
-accuracy/agreement. The AGGREGATE Teapot module (`mod_a01TR00000hKP4qYAG-1_Teapot.py`) hand-builds
+accuracy/agreement. The PREAGGREGATED Teapot module (`mod_a01TR00000hKP4qYAG-1_Teapot.py`) hand-builds
 `ql-contributor`/`ql-objective` rows and must match this panel column-for-column (its `score`==
 `accuracy` always, since its only source data is job-grain pass/fail and its masterfile
 `_project_metric` is `Accuracy`; `precision`/`recall`/`f1`/`exact_agreement`/`relative_agreement` are

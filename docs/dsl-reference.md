@@ -2,7 +2,7 @@
 
 ## What is the DSL?
 
-Every project registered in `project_masterfile.xlsx` carries a `_project_config` column whose value is a **JSON string**. When the pipeline loads a project, it parses this string into a Python dictionary. That dictionary is the **Project Config DSL** — the single document that tells the pipeline:
+Every project registered in `project_master_list.xlsx` carries a `_project_config` column whose value is a **JSON string**. When the pipeline loads a project, it parses this string into a Python dictionary. That dictionary is the **Project Config DSL** — the single document that tells the pipeline:
 
 - which raw files belong to this project (file filter),
 - what dataset format to expect (dataset type),
@@ -100,9 +100,9 @@ Selects which Python transformer module processes this project's data.
 | `"CVS"` | `mod_cvs.py` | Comparative Vote Survey exports |
 | `"GALA"` | `mod_gala.py` | GALA rubric audit exports |
 | `"ADHOC"` | `mod_<project_id>.py` | Per-project custom transformer (dynamically loaded) |
-| `"AGGREGATE"` | `aggregate_transformers/mod_<project_id>.py` | Per-project reshape of externally pre-aggregated metrics (no granular data, bypasses UQv2 entirely) |
+| `"PREAGGREGATED"` | `project_transformers/mod_<project_id>.py` | Per-project reshape of externally pre-aggregated metrics (no granular data, bypasses eval entirely). Legacy DSL value `"AGGREGATE"` is still accepted and canonicalised to this at dispatch time. |
 
-For `"ADHOC"`, the pipeline imports `pipeline_lib.project_transformers.mod_<project_id>` at runtime, where `<project_id>` comes from the project registry row. For `"AGGREGATE"`, see the dedicated section below — it imports from a different package (`pipeline_lib.aggregate_transformers`) and follows a different contract.
+For `"ADHOC"`, the pipeline imports `pipeline_lib.project_transformers.mod_<project_id>` at runtime, where `<project_id>` comes from the project registry row. For `"PREAGGREGATED"`, see the dedicated section below — it imports from the **same** `project_transformers/` package (there is no separate `aggregate_transformers/` package) but follows a different, per-level contract (`generate_report`, not `transform`).
 
 ---
 
@@ -527,7 +527,7 @@ A simplified pass/fail assessment where the raw data contains a single outcome c
 
 **Output schema per row:** `workflow`, `job_date`, `rater_id`, `auditor_id`, `job_id`, `job_correct`, `job_manual_score`, `rubric`, `factor`, `rubric_penalty`, `rubric_score`
 
-The output uses HALO's schema (with a synthetic `default_rubric` entry) so it can be processed by the same OLAP queries.
+The output uses HALO's schema (with a synthetic `default_rubric` entry) so it is processed by the same downstream path as HALO data (`fact_halo.sql` at QL time).
 
 ---
 
@@ -609,9 +609,9 @@ def transform(df: pd.DataFrame, project_metadata: dict) -> tuple[pd.DataFrame, d
 
 ---
 
-## Module: AGGREGATE
+## Module: PREAGGREGATED
 
-Used for projects that receive **no granular data** — only metrics already pre-aggregated externally (e.g. accuracy/F1 computed per rater per day, or per workflow per day) — and therefore can never produce UQv2 rows. Unlike every other module, `AGGREGATE` projects skip UQv2/Parquet/DuckDB entirely: the transform stage writes the OLAP report CSVs directly.
+Used for projects that receive **no granular data** — only metrics already pre-aggregated externally (e.g. accuracy/F1 computed per rater per day, or per workflow per day) — and therefore can never produce eval rows. Unlike every other module, `PREAGGREGATED` projects skip the eval table / Parquet / DuckDB entirely: the transform stage (`preaggregated_engine.py`, formerly `aggregate_engine.py`) hands each declared level straight to the project's reshape module, and every level it produces — declared or cascaded — becomes a real QL table. The legacy DSL value `"AGGREGATE"` is still accepted and canonicalised to `"PREAGGREGATED"` in `transform_rawdata.process_item()` before dispatch, so existing masterfile rows (e.g. Teapot) don't need to change to keep working.
 
 `files_filter`/`dataset_type` are still populated normally — they're what `rawdata_fetch.py` uses to detect new/changed source files and enqueue them, exactly like any other project. If the source files' header happens to match one of the existing `DATASET_HEADER` shapes (`config.py`), reuse that `dataset_type`. Otherwise use the reserved sentinel `"ANY"`, which skips the header check entirely (`pipeline_utils.check_dataset_type` short-circuits to `True`) — appropriate for externally pre-aggregated files whose columns don't resemble any of the standard platform exports.
 
@@ -619,53 +619,88 @@ Used for projects that receive **no granular data** — only metrics already pre
 {
   "files_filter":  { "contains": "structured_description_appen", "ends_with": ".csv" },
   "dataset_type":  "CVS",
-  "module":        "AGGREGATE",
+  "module":        "PREAGGREGATED",
   "module_config": {
-    "aggregation_levels": {
-      "smr-workflow": {
-        "file_pattern": "structured_description_appen_overall_stats_prod_daily_*.csv"
-      },
-      "smr-rater-label": {
+    "source_grains": {
+      "contributor": {
         "file_pattern": "structured_description_appen_rater_stats_prod_daily_*.csv"
+      },
+      "project": {
+        "file_pattern": "structured_description_appen_overall_stats_prod_weekly_*.csv"
       }
     }
   }
 }
 ```
+(This is the shape of the real Churchill project — `mod_a01Hs00001q1a2WIAQ-0_ChurchillStructured.py` —
+which declares a per-rater daily grain and the already-reviews-weighted weekly project total; see that
+module for the worked implementation.)
 
 | Key | Required | Description |
 |---|---|---|
-| `aggregation_levels` | Yes | Dict keyed by OLAP report name (`smr-workflow`, `smr-rater-label`, `smr-job-label`, `smr-error-contribution`, `smr-rubric-analysis`, `dmp-job-incorrect`, `uqv2-quality-rater`, `uqv2-quality-rater-job` — same identifiers `olap_sync.generate_olap_reports()` uses for the SQL-driven reports). Declare **only** the levels this project actually needs to produce; the rest are simply never generated for it. |
-| `aggregation_levels.<level>.file_pattern` | Yes | A glob pattern (`*` wildcard, matched with `glob.glob`) evaluated against the project's weekly raw folder (`WE yyyy.mm.dd`). Every file currently present that matches the pattern is loaded and concatenated — there is no date parsing and no "all files must be present" check. Multiple levels may share the same `file_pattern`; the matching files are then loaded once and reused across those levels. |
-| `sheet_name` | No | Project-level (not per-level) sheet name to read when a matched source file is `.xlsx`/`.xls`. Passed straight through to `pipeline_utils.load_df_from_filepath`. Omit to keep the default behaviour (try sheet `spotcheck_data`, else `sheet[0]`). Set this whenever the source workbook's tab order isn't guaranteed — a missing named sheet raises instead of silently falling back, since for AGGREGATE the tab is a hard requirement, not a best-effort guess. It's project-level rather than per-level because `file_pattern` is the cache key for loaded files; if two levels shared a pattern but declared different sheet names, only the first-loaded one would apply. |
+| `source_grains` | Yes | Dict keyed by **QL level name** (`label`, `job`, `contributor`, `objective`, `workflow`, `project` — i.e. `cfg.QL_LEVELS`; no other key is valid). Declare **only** the finest/coarsest grain(s) this project's source data actually supports — the rest of the ladder is derived by cascade (see below). The legacy key name `aggregation_levels` (same shape) is still read as a fallback when `source_grains` is absent — this is how existing rows (Teapot) keep working unrenamed. |
+| `source_grains.<level>.file_pattern` | Yes | A glob pattern (`*` wildcard, matched with `glob.glob`) evaluated against the project's weekly raw folder (`WE yyyy.mm.dd`). Every file currently present that matches the pattern is loaded and concatenated — there is no date parsing and no "all files must be present" check. Multiple levels may share the same `file_pattern`; the matching files are then loaded once and reused across those levels. |
+| `sheet_name` | No | Project-level (not per-level) sheet name to read when a matched source file is `.xlsx`/`.xls`. Passed straight through to `pipeline_utils.load_df_from_filepath`. Omit to keep the default behaviour (try sheet `spotcheck_data`, else `sheet[0]`). Set this whenever the source workbook's tab order isn't guaranteed — a missing named sheet raises instead of silently falling back, since for PREAGGREGATED the tab is a hard requirement, not a best-effort guess. It's project-level rather than per-level because `file_pattern` is the cache key for loaded files; if two levels shared a pattern but declared different sheet names, only the first-loaded one would apply. |
 
-**How it behaves:** every time a source file changes (detected by the normal snapshot/enqueue hashing), the transform stage re-globs the weekly folder for each declared `file_pattern`, hands the concatenated result to the project's reshape module, and **overwrites** the OLAP CSV for that level. There's no "pending/incomplete" state — as more daily files arrive over the week, each new enqueue event simply recomputes the aggregate over the larger set of files, converging to the final correct numbers. A run before any matching file has arrived yet produces no output for that level (not an error).
+A key in `source_grains` (or its `aggregation_levels` fallback) that is **not** one of the six QL
+levels is a loud, item-failing `ValueError` raised at transform time — there is no longer a legacy
+CSV fallback for unrecognised level names (the historical `smr-*`/`dmp-*`/`uqv2-*` OLAP report
+identifiers from the retired SQL layer are **not** valid keys anymore).
 
-The reshape logic itself is project-specific (too heterogeneous across sources to express declaratively) and lives in `pipeline_lib/aggregate_transformers/mod_<project_id>.py`, imported dynamically the same way `ADHOC` imports `mod_<project_id>.py` from `project_transformers/` — but with a different, per-level contract:
+**How it behaves:** every time a source file changes (detected by the normal snapshot/enqueue hashing), the transform stage re-globs the weekly folder for each declared `file_pattern` and hands the concatenated result to the project's reshape module. There's no "pending/incomplete" state — as more daily files arrive over the week, each new enqueue event simply recomputes the aggregate over the larger set of files, converging to the final correct numbers. A run before any matching file has arrived yet produces no output for that level (not an error).
+
+**Cascade (`preaggregated_engine.build_ladder`):** a reshape module isn't required to produce every
+level — it typically ships one or two grains, and the rest of the ladder is filled in automatically,
+walking `cfg.QL_LEVELS` finest to coarsest:
+- A **declared** level always wins outright, written as-is (`data_origin="preaggregated"`) — even
+  where a rollup could reproduce it, the module's own numbers are ground truth for its own grain.
+- A level **coarser** than at least one already-produced level but not itself declared is derived:
+  first offered to the reshape module via the `CASCADE_LEVELS_HANDLED` opt-in protocol (a
+  module-level set naming levels it wants to compute itself, called with the finest
+  already-produced ladder frame as `combined_df`; declining with `NotImplementedError`/`ValueError`
+  falls through), otherwise the generic `_rollup()` derives it (`data_origin="preaggregated_rollup"`)
+  — summed additive counters, distincts recomputed exactly where possible, the named metric panel
+  recomputed by `_recompute_metric_panel()` (mirrors the four `level_*.sql` templates — see the
+  cross-reference comments in those files).
+- A level **finer** than every declared grain can never be derived — rolling up loses information
+  that can't be un-lost — and stays absent for the item (logged once, not an error).
+- `ql-project` is skipped with a warning whenever sibling segments of the same mercury project are
+  present — the SQL path (`ql_sync.process_ql_item`) owns that level's cross-segment recompute and
+  would otherwise race this write on the same shared file.
+
+The reshape logic itself is project-specific (too heterogeneous across sources to express declaratively) and lives in `pipeline_lib/project_transformers/mod_<pipeline_project_id>_<Codename>.py` — the **same package and naming convention** `ADHOC` uses (`pipeline_utils.resolve_project_module()`), just a different, per-level contract:
 
 ```python
-# pipeline_lib/aggregate_transformers/mod_<project_id>.py
+# pipeline_lib/project_transformers/mod_<pipeline_project_id>_<Codename>.py
 import pandas as pd
 
 def generate_report(level: str, combined_df: pd.DataFrame, weekdatestr: str, project_metadata: dict) -> pd.DataFrame:
     """combined_df is the concatenation of every file currently matching this level's
-    file_pattern. Must return a DataFrame with exactly the columns the OLAP report `level`
-    is expected to have (the same columns the equivalent SQL query would produce), since
-    downstream consumers (CQR, Power BI) can't tell a SQL-generated CSV from one produced here."""
-    if level == "smr-workflow":
+    file_pattern (or, when called by the cascade under the CASCADE_LEVELS_HANDLED protocol for a
+    level this module didn't declare, the finest already-produced ladder DataFrame instead). The
+    returned DataFrame IS a real QL table for `level` (one of cfg.QL_LEVELS): it is written via
+    ql_sync.write_ql_table (dual parquet+CSV, owner_id=project_id, with the matching data_origin)
+    into the same ladder as the DuckDB-derived levels, and is consumed unchanged downstream. `level`
+    is guaranteed to be a QL_LEVELS member by the caller - raise ValueError/NotImplementedError for
+    any level this module doesn't produce (the caller falls back to the generic rollup for cascade
+    calls; for a top-level source_grains entry it fails the item)."""
+    if level == "contributor":
         ...
-    elif level == "smr-rater-label":
+    elif level == "project":
         ...
     return report_df
 ```
 
-The written CSV path/naming is identical to the standard SQL-driven output
-(`{project_id}_{week}_{project_base}_{level}.csv`), so **CQR and Power BI require no changes**
-to consume an `AGGREGATE` project.
+Every produced level lands in the QL ladder proper (`Data_Tables/{parquet,csv}/`) exactly like the
+DuckDB-derived levels, so Power BI needs no changes to consume it — there is no more legacy
+`agg-<level>` CSV output; the trailing `data_origin` column (`"preaggregated"` /
+`"preaggregated_rollup"`) is how a declared row is told apart from a cascaded one, and from the SQL
+path's own `"eval"` rows for a different project. The legacy `olap_sync`/CQR machinery that once
+consumed OLAP-named report CSVs is gone entirely.
 
 This is conceptually the same pattern previously used ad hoc for two legacy projects (which
 overrode `smr-workflow`/`smr-rater-label` on top of an otherwise-normal granular pipeline) —
-`AGGREGATE` generalizes it into a DSL-declared module for projects that have no granular pipeline
+`PREAGGREGATED` generalizes it into a DSL-declared module for projects that have no granular pipeline
 at all.
 
 ### Pattern: one file per workflow, workflow identity in the filename
@@ -674,17 +709,21 @@ Some sources deliver **one file per workflow per week** and carry the workflow/m
 only in the **filename**, not in any column (e.g. a per-market audit export where every row's
 `queue` column is a constant like `"production"`). This is the shape of project
 `a01TR00000hKP4qYAGn1` (WG Search Measurement — Page Quality Eval), whose reshape module
-`mod_a01TR00000hKP4qYAGn1.py` is the reference implementation.
+`mod_a01TR00000hKP4qYAG-1_Teapot.py` is the reference implementation: it declares `contributor`
+(from a per-audit `qa_report` tab, which does carry an `annotator_id`) and `objective` (from an
+already rater-aggregated `Overview` tab) as its two source grains — `label`/`job` stay absent for
+it (finer than every declared grain, per the cascade rule above).
 
 Two consequences shape how the module is written:
 
-- **The engine concatenates and drops the filename.** `aggregate_engine.get_combined_df()` globs
+- **The engine concatenates and drops the filename.** `preaggregated_engine.get_combined_df()` globs
   a level's `file_pattern` and `pd.concat`s every match into one frame *without* a source-file
-  column — so the passed `combined_df` cannot tell the workflows apart. The module therefore
+  column — so the passed `combined_df` cannot tell the workflows/markets apart. The module therefore
   **re-globs the weekly folder itself** (via `pipeline_utils.get_week_folder` + `glob`, reading the
-  same `file_pattern` back out of `module_config`) and emits one row per file, deriving `workflow`
-  from the filename. The engine's `combined_df` is used only as a "there is at least one matching
-  file this week" gate. This mirrors `_load_pattern` in `mod_a01Hs00001q1a2VIAQ.py`.
+  same `file_pattern` back out of `module_config`, under its legacy key name `aggregation_levels` for
+  this project) and emits one row per file, deriving `market` from the filename. The engine's
+  `combined_df` is used only as a "there is at least one matching file this week" gate. This mirrors
+  `_load_pattern` in `mod_a01Hs00001q1a2VIAQ.py`.
 - **Omit `sheet_name` on purpose.** With `sheet_name` set, the engine's gate does an *exact* sheet
   match and a casing/whitespace change in the delivered tab name fails the whole level (zero
   output). Leaving it unset lets the gate read `sheet[0]` (always present), while the module does
@@ -692,10 +731,8 @@ Two consequences shape how the module is written:
   name exactly, then fall back to a `contains` match — and its own robust header normalisation.
   Put robustness in the module, not in the engine's gate.
 
-Because the source has no contributor/rater identity, such a project declares **only**
-`smr-workflow` and consequently never appears in CQR or the rater-level UQv2 reports — expected,
-not a defect. See the worked recipe in
-[dsl-authoring-guide.md](dsl-authoring-guide.md#95-module-recipe--aggregate).
+See the worked recipe in
+[dsl-authoring-guide.md](dsl-authoring-guide.md#95-module-recipe--preaggregated).
 
 ---
 

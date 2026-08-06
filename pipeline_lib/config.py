@@ -93,9 +93,12 @@ EVAL_PARQUET_DIR_PATH = (
     else os.path.join(PIPELINE_ROOT_PATH, LEGACY_EVAL_DIR)
 )
 
-# AGGREGATE report CSVs (legacy format, until the AGGREGATE path joins the QL ladder):
-# they land in the csv branch of Data_Tables (same <project>/<week>/ structure as the
-# ql-* tables; the filename patterns never collide). Legacy layout: OLAP_Export\Export.
+# PREAGGREGATED module output area (see preaggregated_engine.process_preaggregated_item):
+# every source_grains level a reshape module declares or the engine derives via
+# build_ladder()/_rollup() is a real QL table, written via ql_sync.write_ql_table into
+# the same <project>/<week>/ structure as the SQL-derived ql-* tables (the filename
+# patterns never collide). There is no legacy CSV path left - every PREAGGREGATED level
+# key must be one of cfg.QL_LEVELS. Legacy layout: OLAP_Export\Export.
 OLAP_DIR = "OLAP_Export"
 OLAP_EXPORT_DIR_PATH = (
     QL_CSV_DIR_PATH

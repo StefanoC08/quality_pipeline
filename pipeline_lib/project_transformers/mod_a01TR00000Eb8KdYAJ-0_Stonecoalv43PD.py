@@ -2,29 +2,58 @@
 
 Source: weekly "RTC ... WoW ... .xlsx" workbook (tab "Data", see module_config.sheet_name),
 one row per (job, contributor) golden-set evaluation. Each row carries a confusion-matrix
-classification against the auditor-modified label (mTP/mFP/mTN/mFN) - there is no further
-per-label breakdown to aggregate, so this module rolls rows straight up to rater and workflow.
+classification against the auditor-modified label (mTP/mFP/mTN/mFN), a real rating queue
+(`queue_name`) and a rater/auditor pair - there is no further per-label breakdown to
+aggregate. This project declares a single `source_grains` entry, "contributor" - the
+"objective"/"workflow"/"project" QL levels are derived in cascade by the QL engine from
+it; `smr-workflow` / `smr-rater-label` / `uqv2-quality-rater` (the pre-QL legacy levels)
+are gone with no replacement.
 
-Scoring is binary accuracy off the confusion matrix (NOT the source's orig_category_match_rate,
-which is deliberately ignored): a job scores 100% when it is TP or TN, 0% when FP or FN, so the
-rolled-up accuracy is (TPs + TNs) / (TPs + TNs + FPs + FNs).
+Scoring is binary accuracy off the confusion matrix (NOT the source's
+orig_category_match_rate, which is deliberately ignored): a job scores 100% when it is
+TP or TN, 0% when FP or FN, so the rolled-up accuracy is (TPs + TNs) / (TPs + TNs + FPs +
+FNs). The masterfile's project metric for this project is "Accuracy" (base "audit"), so
+score == accuracy here.
 
 The workbook is cumulative (contains full history to date, not just the current week), so
 every row must be filtered down to the target reporting week before aggregating: WC is the
 week-commencing (Saturday) date; WE = WC + 6 days is the week-ending (Friday) date that
 matches this project's `WE yyyy.mm.dd` raw folder convention.
 
-Only `smr-workflow` and `uqv2-quality-rater` are declared in this project's
-module_config.aggregation_levels - no job/label-level report is produced.
+Contributor grain (this module's only output) is ONE ROW PER RATER, matching
+level_contributor.sql exactly: its GROUP BY is (pipeline_project_id, reporting_week,
+rater_id) only - project_objective_id is not part of the key, it is a MAX()'d attribute.
+`queue_name` is this source's real rating queue, so the objective resolver runs per
+(rater_id, queue_name) row with the "queue" rule as its most specific signal. A rater who
+worked multiple queues that resolve to different objectives is not split into multiple
+contributor rows: their confusion counts are summed across all of their rows regardless
+of objective, and the reported objective is the MAX() of the per-row resolved ids - the
+exact same collapsing rule the SQL level applies, arbitrary tie-break included.
 """
 
 import numpy as np
 import pandas as pd
 
-WORKFLOW_COLUMN = "queue_name"
+import pipeline_lib.objective_cache as objective_cache
+
+WORKFLOW_COLUMN = "queue_name"  # this source's real rating queue - the resolver's signal
 RATER_COLUMN = "contrib_id"
 AUDITOR_COLUMN = "auditor_id"
 TP_COLUMN, FP_COLUMN, TN_COLUMN, FN_COLUMN = "mTP", "mFP", "mTN", "mFN"
+
+# Exact output column order - must match pipeline_lib/sql/levels/level_contributor.sql
+# column-for-column (project_name/segment_name are injected centrally by
+# ql_sync.write_ql_table, never emitted here).
+CONTRIBUTOR_COLUMNS = [
+    "mercury_project_id", "segment", "pipeline_project_id", "reporting_week", "rater_id",
+    "project_objective_id", "project_objective_name", "market", "market_overridden",
+    "jobs_distinct", "auditors_distinct", "audit_queues_distinct", "rating_queues_distinct",
+    "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
+    "weight_total", "weight_correct", "jobs_total", "jobs_correct",
+    "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
+    "project_objective_target", "is_above_target",
+    "pipeline_base", "pipeline_metric",
+]
 
 
 def _filter_to_reporting_week(combined_df, weekdatestr):
@@ -53,170 +82,116 @@ def _f1_precision_recall(tp, fp, fn):
     return f1, precision, recall
 
 
-def _rater_rollup(df):
-    """One row per (workflow, rater) - the grain uqv2-quality-rater needs, reused as the
-    input to the workflow-level rollup in _generate_smr_workflow."""
+def _identity_columns(weekdatestr, project_metadata):
+    return {
+        "mercury_project_id": project_metadata["mercury_project_id"],
+        "segment": str(project_metadata["pipeline_segment"]),
+        "pipeline_project_id": project_metadata["project_id"],
+        "reporting_week": weekdatestr,
+        "pipeline_base": project_metadata.get("project_base"),
+        "pipeline_metric": project_metadata.get("project_metric"),
+    }
+
+
+def _generate_contributor(combined_df, weekdatestr, project_metadata):
+    project_id = project_metadata["project_id"]
+    df = _prepare(combined_df, weekdatestr)
+    if df.empty:
+        return pd.DataFrame(columns=CONTRIBUTOR_COLUMNS)
+
+    resolver = objective_cache.get_resolver(project_id)
+    targets = objective_cache.lookup_objective_targets(project_id)
+
+    # Resolve once per distinct (rater, queue) pair - resolve() memoises internally
+    # anyway, but this keeps the row-wise assignment below a plain dict lookup.
+    pairs = df[[RATER_COLUMN, WORKFLOW_COLUMN]].drop_duplicates()
+    resolved = {
+        (rater, queue): resolver.resolve(rater, rating_queue_name=queue)[:2]
+        for rater, queue in pairs.itertuples(index=False, name=None)
+    }
+    df["_objective_id"] = [
+        resolved[(r, q)][0] for r, q in zip(df[RATER_COLUMN], df[WORKFLOW_COLUMN])
+    ]
+    df["_objective_name"] = [
+        resolved[(r, q)][1] for r, q in zip(df[RATER_COLUMN], df[WORKFLOW_COLUMN])
+    ]
+
+    identity = _identity_columns(weekdatestr, project_metadata)
+
     rows = []
-    for (workflow, rater_id), g in df.groupby([WORKFLOW_COLUMN, RATER_COLUMN]):
-        tot_labels = len(g)
-        tp, fp, tn, fn = g[TP_COLUMN].sum(), g[FP_COLUMN].sum(), g[TN_COLUMN].sum(), g[FN_COLUMN].sum()
-        # Binary accuracy: a job scores 1 when TP or TN, 0 when FP or FN. correct_labels is
-        # the count of accurate jobs (TP + TN); the score is accuracy over the confusion total.
-        correct_labels = tp + tn
+    for rater_id, g in df.groupby(RATER_COLUMN):
+        tp = float(g[TP_COLUMN].sum())
+        fp = float(g[FP_COLUMN].sum())
+        tn = float(g[TN_COLUMN].sum())
+        fn = float(g[FN_COLUMN].sum())
+        # No real job-id column in this source, but each row already IS one job audit
+        # (one golden-set evaluation), so the row count is an exact job count for this
+        # rater this week, not an approximation.
+        jobs_total = len(g)
+        jobs_correct = int(tp + tn)
         confusion_total = tp + fp + tn + fn
+        accuracy = (jobs_correct / confusion_total) if confusion_total else np.nan
         f1, precision, recall = _f1_precision_recall(tp, fp, fn)
-        rows.append({
-            "workflow": workflow,
-            "rater_id": rater_id,
-            "auditor_count": g[AUDITOR_COLUMN].nunique(),
-            "queue_id": g["queue_id"].iloc[0] if "queue_id" in g.columns else pd.NA,
-            "jobs_audited": tot_labels,
-            "tot_labels": tot_labels,
-            "correct_labels": correct_labels,
-            "tp_count": tp,
-            "tn_count": tn,
-            "fp_count": fp,
-            "fn_count": fn,
-            "rater_score": correct_labels / confusion_total if confusion_total else np.nan,
-            "rater_f1score": f1,
-            "rater_precision": precision,
-            "rater_recall": recall,
-            # Whether this rater contributed at least one TP/FP/FN this week - mirrors the
-            # standard audit SQL's "is_audited_f1" gate, since f1/precision/recall are
-            # meaningless (and left NaN) for raters with only TN rows.
-            "has_confusion": bool((tp + fp + fn) > 0),
+
+        # Contributor grain is one row per rater (see level_contributor.sql: GROUP BY is
+        # pipeline_project_id/reporting_week/rater_id only - objective is MAX()'d in,
+        # not part of the key). Mirror that exactly: sum confusion counts across all of
+        # the rater's rows regardless of resolved objective, and report the MAX() of the
+        # per-row resolved ids as the row's objective.
+        obj_id = g["_objective_id"].max()
+        obj_name = g.loc[g["_objective_id"] == obj_id, "_objective_name"].iloc[0]
+        target = targets.get(obj_id)
+        score = accuracy
+        is_above_target = (
+            score >= target if target is not None and pd.notna(score) else pd.NA
+        )
+
+        row = dict(identity)
+        row.update({
+            "rater_id": str(rater_id),
+            "project_objective_id": obj_id,
+            "project_objective_name": obj_name,
+            # No market signal in this source (objective is resolved via queue, not
+            # market).
+            "market": pd.NA,
+            "market_overridden": False,
+            "jobs_distinct": jobs_total,
+            "auditors_distinct": g[AUDITOR_COLUMN].nunique(),
+            # WORKFLOW_COLUMN (queue_name) is used above as the RATING queue signal -
+            # there is no separate audit-queue column in this source.
+            "audit_queues_distinct": pd.NA,
+            "rating_queues_distinct": g[WORKFLOW_COLUMN].nunique(),
+            "labels_total": pd.NA,
+            "labels_correct": pd.NA,
+            "tp": tp, "fp": fp, "tn": tn, "fn": fn,
+            "labels_exact": pd.NA,
+            "labels_relative": pd.NA,
+            "weight_total": pd.NA,
+            "weight_correct": pd.NA,
+            "jobs_total": jobs_total,
+            "jobs_correct": jobs_correct,
+            "score": score,
+            "accuracy": accuracy,
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+            # No label-level breakdown in this source - exact/relative agreement need
+            # one, so they stay NA (not 0).
+            "exact_agreement": pd.NA,
+            "relative_agreement": pd.NA,
+            "project_objective_target": target if target is not None else pd.NA,
+            "is_above_target": is_above_target,
         })
-    return pd.DataFrame(rows)
+        rows.append(row)
 
-
-def _generate_smr_workflow(combined_df, weekdatestr, project_metadata):
-    df = _prepare(combined_df, weekdatestr)
-    if df.empty:
-        return pd.DataFrame()
-
-    project_id = project_metadata["project_id"]
-    target_goal = project_metadata.get("project_target")
-    auditor_count_by_workflow = df.groupby(WORKFLOW_COLUMN)[AUDITOR_COLUMN].nunique()
-
-    rater_rollup = _rater_rollup(df)
-
-    workflow_rows = []
-    for workflow, g in rater_rollup.groupby("workflow"):
-        has_target = pd.notna(target_goal)
-        # Comparing against NaN is always False, so these stay valid boolean Series
-        # (never None) regardless of has_target - only the reported value is gated below.
-        above_target = g["rater_score"] >= target_goal
-        above_target_f1 = g["rater_f1score"] >= target_goal
-
-        workflow_rows.append({
-            "week_ending": weekdatestr,
-            "project_id": project_id,
-            "workflow": workflow,
-            "rater_count": g["rater_id"].nunique(),
-            "auditor_count": auditor_count_by_workflow.get(workflow, 0),
-            "job_instances": int(g["tot_labels"].sum()),
-            "audited_instances": int(g["tot_labels"].sum()),
-            "audited_instances_f1": int(g.loc[g["has_confusion"], "tot_labels"].sum()),
-            "target_goal": target_goal,
-            "raters_above_target": int(above_target.sum()) if has_target else pd.NA,
-            "raters_above_target_f1": int(above_target_f1.sum()) if has_target else pd.NA,
-            "workflow_score": g["rater_score"].mean(),
-            "workflow_f1score": g["rater_f1score"].mean(),
-            "workflow_precision": g["rater_precision"].mean(),
-            "workflow_recall": g["rater_recall"].mean(),
-        })
-
-    workflow_df = pd.DataFrame(workflow_rows)
-    workflow_df["project_score"] = workflow_df["workflow_score"].mean()
-    workflow_df["project_f1score"] = workflow_df["workflow_f1score"].mean()
-    workflow_df["project_precision"] = workflow_df["workflow_precision"].mean()
-    workflow_df["project_recall"] = workflow_df["workflow_recall"].mean()
-    return workflow_df
-
-
-def _generate_smr_rater_label(combined_df, weekdatestr, project_metadata):
-    """No real label breakdown exists in the source (orig_category_match_rate is already
-    aggregated across a job's label slots) - parent_label is a static "all_labels" bucket,
-    so rater_label_* and rater_* are identical for every row."""
-    df = _prepare(combined_df, weekdatestr)
-    if df.empty:
-        return pd.DataFrame()
-
-    project_id = project_metadata["project_id"]
-    rater_rollup = _rater_rollup(df)
-
-    rows = []
-    for _, r in rater_rollup.iterrows():
-        rows.append({
-            "week_ending": weekdatestr,
-            "project_id": project_id,
-            "workflow": r["workflow"],
-            "rater_id": r["rater_id"],
-            "parent_label": "all_labels",
-            "tot_labels": r["tot_labels"],
-            "correct_labels": r["correct_labels"],
-            "tp_count": r["tp_count"],
-            "tn_count": r["tn_count"],
-            "fp_count": r["fp_count"],
-            "fn_count": r["fn_count"],
-            "rater_label_score": r["rater_score"],
-            "rater_label_f1score": r["rater_f1score"],
-            "rater_label_precision": r["rater_precision"],
-            "rater_label_recall": r["rater_recall"],
-            "rater_score": r["rater_score"],
-            "rater_f1score": r["rater_f1score"],
-            "rater_precision": r["rater_precision"],
-            "rater_recall": r["rater_recall"],
-        })
-    return pd.DataFrame(rows)
-
-
-def _generate_eval_quality_rater(combined_df, weekdatestr, project_metadata):
-    df = _prepare(combined_df, weekdatestr)
-    if df.empty:
-        return pd.DataFrame()
-
-    project_id = project_metadata["project_id"]
-    rater_rollup = _rater_rollup(df)
-
-    rows = []
-    for _, r in rater_rollup.iterrows():
-        rows.append({
-            "reporting_week": weekdatestr,
-            # Segment ID is fixed at 0 for this project (no "n<digit>" suffix on project_id).
-            "mercury_project_id": project_id,
-            "segment": "0",
-            "pipeline_project_id": project_id,
-            "content_week": weekdatestr,
-            "queue_id": r["queue_id"],
-            "queue_name": r["workflow"],
-            "workflow": r["workflow"],
-            "rater_id": r["rater_id"],
-            "auditor_count": r["auditor_count"],
-            "scoring_methodology": "weighted_labels",
-            "pipeline_base": project_metadata.get("project_base"),
-            "pipeline_methodology": project_metadata.get("project_methodology"),
-            "pipeline_metric": project_metadata.get("project_metric"),
-            "jobs_audited": r["jobs_audited"],
-            "tot_labels": r["tot_labels"],
-            "correct_labels": r["correct_labels"],
-            "tp_count": r["tp_count"],
-            "tn_count": r["tn_count"],
-            "fp_count": r["fp_count"],
-            "fn_count": r["fn_count"],
-            "rater_score": r["rater_score"],
-            "rater_f1score": r["rater_f1score"],
-            "rater_precision": r["rater_precision"],
-            "rater_recall": r["rater_recall"],
-        })
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows).reindex(columns=CONTRIBUTOR_COLUMNS)
 
 
 def generate_report(level, combined_df, weekdatestr, project_metadata):
-    if level == "smr-workflow":
-        return _generate_smr_workflow(combined_df, weekdatestr, project_metadata)
-    elif level == "smr-rater-label":
-        return _generate_smr_rater_label(combined_df, weekdatestr, project_metadata)
-    elif level == "uqv2-quality-rater":
-        return _generate_eval_quality_rater(combined_df, weekdatestr, project_metadata)
-    raise ValueError(f"Unsupported AGGREGATE level '{level}' for project a01TR00000Eb8KdYAJ")
+    if level == "contributor":
+        return _generate_contributor(combined_df, weekdatestr, project_metadata)
+    raise NotImplementedError(
+        f"AGGREGATE level '{level}' is not produced by this module for "
+        f"{project_metadata.get('project_id')}; only 'contributor' is a source grain "
+        "here - 'objective'/'workflow'/'project' are derived by the QL engine."
+    )

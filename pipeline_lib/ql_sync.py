@@ -99,13 +99,26 @@ def _resolve_project_name(mercury_id: str, masterfile_row) -> object:
     return pd.NA
 
 
-def write_ql_table(df: pd.DataFrame, owner_id: str, week_str: str, level: str) -> None:
+def write_ql_table(df: pd.DataFrame, owner_id: str, week_str: str, level: str, data_origin: str = "eval") -> None:
     """Dual write: Data_Tables/parquet/... and Data_Tables/csv/... with identical names.
 
     Also injects project_name (and, for levels 1-5, segment_name) right after the id
     column - resolved at QL time from the registry/Mode cache, never frozen into the
-    eval rows (see module docstring)."""
+    eval rows (see module docstring).
+
+    `data_origin` (levels 1-6 only) is appended as the LAST column, after
+    pipeline_metric: "eval" for the SQL/DuckDB derivation path (the default - the sole
+    caller is process_ql_item, which never overrides it), "preaggregated" /
+    "preaggregated_rollup" for the PREAGGREGATED engine's declared vs rolled-up levels
+    (see preaggregated_engine.build_ladder). If the frame already carries the column
+    (it shouldn't) it is overwritten, with a warning."""
     df = df.copy()
+    if "data_origin" in df.columns:
+        logger.warning(
+            "write_ql_table: input frame for %s_%s_ql-%s already has a data_origin "
+            "column - overwriting with '%s'", owner_id, week_str, level, data_origin,
+        )
+    df["data_origin"] = data_origin
     if level == "project":
         id_col = "mercury_project_id"
         row = _masterfile_row("mercury_project_id", owner_id)

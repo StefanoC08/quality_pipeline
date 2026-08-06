@@ -46,11 +46,12 @@ This repository provides a robust, script-driven pipeline for automating the tra
   - `powerbi.py` – Triggers Power BI dataset refresh via webhook.
   - `queues.py` – Implements CSV-based queue managers for tracking pipeline state.
   - `pipeline_utils.py` – Utility functions for loading project metadata, filtering, and more.
+  - `preaggregated_engine.py` – Dispatch for `PREAGGREGATED` projects (legacy DSL value `AGGREGATE`) whose source is already aggregated externally and carries no granular per-job/per-rater rows; re-globs the weekly raw folder per declared `source_grains` level and cascades the rest of the QL ladder from it (see `CLAUDE.md`).
   - `project_transformers/` – Contains modular transformers for each project type:
     - `dispatcher.py` – Dispatches transformation to the correct module.
     - `mod_cvs.py`, `mod_halo.py`, `mod_uqd.py`, `mod_generic.py`, etc. – Project-specific transformation logic.
+    - `mod_<pipeline_project_id>_<Codename>.py` – Per-project modules for both `ADHOC` (`transform(...)`) and `PREAGGREGATED` (`generate_report(...)`) — same folder and naming convention for both; there is no separate `aggregate_transformers/` package.
     - `transformer_utils.py` – Shared transformation utilities.
-  - `aggregate_transformers/` – Reshape modules (`mod_<project_id>.py`, contract `generate_report(...)`) for `AGGREGATE` projects whose source is already aggregated externally; driven by `aggregate_engine.py`, they write OLAP CSVs directly, bypassing UQv2/Parquet/DuckDB.
 
 - `sql_client.py`  
   Streamlit-based SQL client for querying Parquet data with DuckDB.
@@ -75,14 +76,17 @@ This repository provides a robust, script-driven pipeline for automating the tra
 
      ```
      RAWDATA_ROOT_PATH/
-       <projectid>_<projectfullname>/
+       <pipeline_project_id>_<clean_name>_<segment_name>/     # masterfile's _raw_folder_name column
          WE <yyyy.mm.dd>/
            ...
      PIPELINE_ROOT_PATH/
-       Data_Tables/                       # QL level tables (parquet/ + csv/)
-       Pipeline_State/                    # queues, cache, logs (active with USE_PIPELINE_STATE=1)
-       Data_Process/                      # legacy state location (default until migration)
-       UniversalQualityV2/
+       project_master_list.xlsx           # project registry (control file)
+       Data_Tables/                       # QL level tables incl. eval (parquet/ + csv/)
+       Pipeline_State/                    # queues, cache, logs (USE_PIPELINE_STATE=1, current default)
+
+       # Legacy layout (USE_PIPELINE_STATE=0), frozen trees only, not written anymore:
+       Data_Process/                      # old queue + log location
+       UniversalQualityV2/                # old eval-equivalent parquet
          <projectid>/<yyyy-mm-dd>/
        OLAP_Export/
          project_masterfile.xlsx
@@ -102,10 +106,10 @@ python main.py --auto
 
 #### Main pipeline options (from `main.py`):
 
-- `--auto`            Run all steps of the pipeline (snapshot → enqueue → objective-sync → transform → ql → pbi)
+- `--auto`            Run all steps of the pipeline (status-sync → snapshot → enqueue → transform → ql → pbi); add `--refresh-cache` to also refresh the Mode-backed lookup caches first
 - `--snapshot`        Only generate the raw data snapshot
 - `--enqueue`         Only compare last snapshots and enqueue new items
-- `--objective-sync`  Only rebuild the objective/target lookup cache from Mode
+- `--cache-sync`      Only rebuild the objective/target and queue lookup caches from Mode
 - `--transform`       Only transform enqueued items
 - `--ql`              Only materialise the QL level tables into Data_Tables
 - `--pbi`             Only refresh Power BI dataset
@@ -121,7 +125,7 @@ python main.py --snapshot
 
 ## Configuration
 
-All configuration options (paths, columns, etc.) are managed in `pipeline_lib/config.py` and loaded from `folderpath.env.local`.
+All configuration options (paths, columns, etc.) are managed in `pipeline_lib/config.py` and loaded from `.env` (the legacy `folderpath.env.local` name is still read as a fallback).
 
 ---
 
@@ -151,6 +155,6 @@ All required packages are listed in `requirements.txt`. Key dependencies include
 ## Troubleshooting
 
 - All logging is written to the rotating log file defined in `pipeline_lib/logging_config.py` (default: `pipeline.log` in the logs directory).
-- Ensure all required environment variables are set in `folderpath.env.local`.
+- Ensure all required environment variables are set in `.env` (or the legacy `folderpath.env.local`).
 
 ---

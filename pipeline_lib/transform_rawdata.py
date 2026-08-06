@@ -10,7 +10,7 @@ import pipeline_lib.config as cfg
 import pipeline_lib.objective_cache as objective_cache
 from pipeline_lib.project_transformers.dispatcher import process_dataframe
 from pipeline_lib.queues import TransformationQueueManager
-from pipeline_lib.aggregate_engine import process_aggregate_item
+from pipeline_lib.preaggregated_engine import process_preaggregated_item
 
 RAWDATA_BASE_DIR = cfg.RAWDATA_ROOT_PATH
 EVAL_BASE_DIR = os.path.join(cfg.EVAL_PARQUET_DIR_PATH)
@@ -18,7 +18,8 @@ EVAL_BASE_DIR = os.path.join(cfg.EVAL_PARQUET_DIR_PATH)
 
 def write_parquet_atomic(df, output_path):
     """Write to a temp file then rename onto output_path, so concurrent readers
-    (e.g. OLAP queries) never observe a partially-written/truncated Parquet file."""
+    (e.g. the QL DuckDB derivations reading the eval parquet) never observe a
+    partially-written/truncated Parquet file."""
     tmp_path = output_path + ".tmp"
     df.to_parquet(tmp_path, index=False)
     os.replace(tmp_path, output_path)
@@ -558,23 +559,27 @@ def process_item(item):
         process_item_dict["transform_info"] = {"transform_error": "no_metadata_provided"}
         return False, process_item_dict
 
-    # AGGREGATE projects have no granular data and never produce eval parquet - they're
-    # handled entirely by aggregate_engine, which re-globs the weekly raw folder for whatever
-    # source files currently exist and writes OLAP CSVs directly.
-    # The masterfile Granularity is the declared grain of the source data: it acts as an
-    # additional decision signal - routing stays on the DSL module (a pre-aggregated file
-    # format needs the reshape path regardless of grain), but a disagreement between the
-    # two is worth a loud note in the log.
+    # PREAGGREGATED projects have no granular data and never produce eval parquet -
+    # they're handled entirely by preaggregated_engine, which re-globs the weekly raw
+    # folder for whatever source files currently exist and, per declared source grain,
+    # writes a real QL-ladder table (every level is in cfg.QL_LEVELS; the module also
+    # cascades missing coarser levels via build_ladder()/_rollup() - see that module's
+    # docstring). There is no legacy CSV path anymore.
+    # "AGGREGATE" is the legacy DSL value for this module (back-compat only) -
+    # canonicalised to "PREAGGREGATED" immediately so the rest of this function (and
+    # every log line below) only ever deals with the current name.
     project_config = project_metadata.get("project_config", {}) or {}
     module = project_config.get("module", None)
+    if module == "AGGREGATE":
+        module = "PREAGGREGATED"
     granularity = project_metadata.get("granularity", "label")
-    if module == "AGGREGATE" and granularity == "label":
+    if module == "PREAGGREGATED" and granularity == "label":
         logger.warning(
-            "Project %s: module AGGREGATE but masterfile Granularity is 'label' - "
+            "Project %s: module PREAGGREGATED but masterfile Granularity is 'label' - "
             "check whether the registry or the DSL config is stale", project_id,
         )
-    if module == "AGGREGATE":
-        result, process_item_dict = process_aggregate_item(item, project_metadata)
+    if module == "PREAGGREGATED":
+        result, process_item_dict = process_preaggregated_item(item, project_metadata)
 
         generate_report(
             folder=pu.get_week_folder(data_week, project_id, RAWDATA_BASE_DIR)["path"],
@@ -592,8 +597,10 @@ def process_item(item):
             "transform_info": process_item_dict.get("transform_info"),
             "content_weeks": process_item_dict.get("content_weeks", ""),
             "output_filenames": process_item_dict.get("output_filenames", ""),
-            # No parquet ever exists for AGGREGATE items: pre-mark them so the QL stage
-            # doesn't churn on them every run (they enter the ladder in a later phase).
+            # No parquet ever exists for PREAGGREGATED items: pre-mark them so the QL
+            # stage doesn't churn on them every run (they enter the ladder in a later
+            # phase). Marker value stays "aggregate" - queues.py/the CSV column are out
+            # of scope for this rename.
             "ql_sync": "aggregate",
         }
 

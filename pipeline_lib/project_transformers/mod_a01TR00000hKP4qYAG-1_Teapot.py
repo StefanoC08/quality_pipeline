@@ -1,4 +1,7 @@
-"""AGGREGATE reshape per WG Search Measurement - Page Quality Eval (a01TR00000hKP4qYAGn1).
+"""PREAGGREGATED reshape per WG Search Measurement - Page Quality Eval (a01TR00000hKP4qYAGn1).
+(Legacy DSL name for this module: "AGGREGATE" - still what this project's masterfile
+_project_config actually says; canonicalised to "PREAGGREGATED" at dispatch time in
+transform_rawdata.process_item(), so the module contract below is unaffected.)
 
 Dati audit gia' pre-aggregati dal client, nessun grano per-job/per-rater nel senso "eval
 parquet" del resto della pipeline - ma il tab "qa_report" ha comunque una riga per audit
@@ -34,13 +37,16 @@ market pilota poi la risoluzione project_objective_id/name via objective_cache
 (market_objective, 1:1 per progetto); l'obiettivo irrisolto usa objective_cache.UNMAPPED
 mantenendo comunque il market della riga.
 
-Poiche' aggregate_engine concatena tutti i file di un livello in un unico DataFrame
-perdendo il filename, questo modulo ri-globba da se' la cartella settimana (stesso
-file_pattern dichiarato nel DSL, con fallback a DEFAULT_FILE_PATTERN quando il livello
-richiesto non ha una entry propria in module_config.aggregation_levels) per attribuire una
-riga per file - stesso approccio di _load_pattern in mod_a01Hs00001q1a2VIAQ.py. Il
-`combined_df` passato dall'engine e' ignorato di proposito: serve solo all'engine come gate
-"esiste almeno un file questa settimana".
+Poiche' preaggregated_engine (ex aggregate_engine) concatena tutti i file di un livello in
+un unico DataFrame perdendo il filename, questo modulo ri-globba da se' la cartella
+settimana (stesso file_pattern dichiarato nel DSL sotto la chiave legacy
+module_config.aggregation_levels - questo progetto non e' ancora stato rinominato alla
+chiave corrente source_grains, ma funziona identico via il fallback che
+preaggregated_engine applica in lettura -, con fallback a DEFAULT_FILE_PATTERN quando il
+livello richiesto non ha una entry propria) per attribuire una riga per file - stesso
+approccio di _load_pattern in mod_a01Hs00001q1a2VIAQ.py. Il `combined_df` passato
+dall'engine e' ignorato di proposito: serve solo all'engine come gate "esiste almeno un
+file questa settimana".
 """
 
 import glob
@@ -156,7 +162,9 @@ def _workflow_from_filename(path):
 def _file_pattern(project_metadata, level):
     """Unica fonte di verita' per il glob: il file_pattern del livello richiesto nel DSL,
     con fallback al pattern di default quando il livello non ha una entry propria in
-    module_config.aggregation_levels."""
+    module_config.aggregation_levels (chiave legacy usata da questo progetto - source_grains
+    e' il nome corrente della stessa chiave nella DSL; preaggregated_engine accetta entrambe,
+    quindi qui non e' necessario cambiarla)."""
     mc = (project_metadata.get("project_config", {}) or {}).get("module_config", {}) or {}
     lvl = (mc.get("aggregation_levels", {}) or {}).get(level, {}) or {}
     return lvl.get("file_pattern", DEFAULT_FILE_PATTERN)

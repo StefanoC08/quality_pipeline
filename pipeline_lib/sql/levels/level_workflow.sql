@@ -8,6 +8,10 @@
 -- cross-objective count is a documented future extension).
 --
 -- Reads temp tables `fact` and `fact_job`. Placeholders: {base}
+--
+-- Cross-reference: the PREAGGREGATED DSL path (pipeline_lib/preaggregated_engine.py) mirrors
+-- this level's metric-panel and rollup logic in Python (_recompute_metric_panel() / _rollup())
+-- for projects with no eval parquet - a change here should be mirrored there, and vice versa.
 WITH label_side AS (
     SELECT
         ANY_VALUE(mercury_project_id) AS mercury_project_id,

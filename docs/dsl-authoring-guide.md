@@ -1,7 +1,7 @@
 # DSL Authoring Guide — AI-Assisted Project Config
 
 > **Audience:** an LLM (or human) tasked with producing a valid `_project_config` JSON
-> value for a new project in `project_masterfile.xlsx`.
+> value for a new project in `project_master_list.xlsx`.
 >
 > **Read this with:** [`dsl-reference.md`](dsl-reference.md) (formal spec) and
 > [`pipeline.md`](pipeline.md) (pipeline context).
@@ -13,10 +13,10 @@
 
 ## 0. Mental Model — Read This First
 
-The pipeline ingests one or more weekly raw files per project, validates them,
-transforms them into a canonical schema (`UQ_V2_DTYPES`), and exports OLAP CSVs.
-Every project gets exactly one `_project_config` JSON object. That object tells the
-pipeline:
+The pipeline ingests one or more weekly raw files per project, validates them, and
+transforms them into the canonical eval table (`EVAL_DTYPES`, parquet-only), from which the
+QL table ladder (six levels, parquet + CSV) is derived for Power BI. Every project gets exactly
+one `_project_config` JSON object. That object tells the pipeline:
 
 1. **Which files to pick up** (`files_filter`).
 2. **What shape the data has** (`dataset_type`) — used to verify the file header.
@@ -51,7 +51,7 @@ file belongs to. The answer determines both `dataset_type` and (almost always)
 | ADAP unit export (has `_unit_id`, `_worker_id`, `_channel`) | `ADAP` | `GENERIC` or `ADHOC` |
 | HALO-like custom (has `Annotator ID`, `Annotation Job ID`, `Is Job Successful?`) | `HALO-LIKE` | `GENERIC` |
 | Long-format multi-review (has `job_id`, `reviewer_id`, `question`, `answer`) | `MULTI-UNPIVOTED` | `GENERIC` |
-| Pre-aggregated metrics only, no per-job/per-rater rows | `ANY` (or a matching type) | `AGGREGATE` (requires new reshape module) |
+| Pre-aggregated metrics only, no per-job/per-rater rows | `ANY` (or a matching type) | `PREAGGREGATED` (requires new reshape module) |
 | None of the above | — | `ADHOC` (requires new Python file) |
 
 **Authoritative reference for required columns:** `pipeline_lib/config.py` →
@@ -418,8 +418,8 @@ Long format — each row already has one label and one answer.
 ### 5.D Methodology `"outcome"`
 
 A single pass/fail column per job. Output uses HALO's schema (with a
-synthetic `default_rubric`) so the OLAP queries treat it like a HALO
-project.
+synthetic `default_rubric`) so it is processed downstream (`fact_halo.sql` at QL time)
+like a HALO project.
 
 ```json
 "module_config": {
@@ -487,7 +487,7 @@ Use for native UQD exports. `dataset_type` must be `"UQD"` or `"UQD-LIKE"`.
 |---|---|---|
 | `excluded_labels` | string[] | Labels to drop from the unpivoted output. |
 | `excluded_queues` | string[] | Workflow values whose rows should be dropped entirely. |
-| `binary_labels` | object[] | Marks labels as binary so the OLAP query can compute TP/FP/TN/FN. Each item: `{"label_name": "...", "binary_positive_value": "..."}`. |
+| `binary_labels` | object[] | Marks labels as binary so the QL fact derivation (`fact_*.sql`) can compute TP/FP/TN/FN. Each item: `{"label_name": "...", "binary_positive_value": "..."}`. |
 | `label_weights` | object | Per-label weight override (defaults to 1.0). |
 | `ignore_missing_auditor_id` | boolean | If true, missing auditor IDs are replaced with placeholder `999999999999` instead of dropping the row. |
 | `use_provided_job_score` | boolean | If true and the file has an `is_correct` column, use it directly as `job_correct` instead of computing per-label correctness. |
@@ -586,23 +586,26 @@ sensitive, including the `n<digit>` suffix if present).
 
 ---
 
-## 9.5. Module Recipe — `AGGREGATE`
+## 9.5. Module Recipe — `PREAGGREGATED`
 
 Use **only** when the source is **already aggregated externally** and has **no
 granular (per-job / per-rater) rows** — e.g. a weekly workbook of pre-computed
-pass rates or agreement percentages. These projects bypass UQv2 / Parquet /
-DuckDB entirely: the transform stage writes the OLAP report CSVs directly.
-Requires a code change (a reshape module). Full contract:
-[dsl-reference.md](dsl-reference.md#module-aggregate).
+pass rates or agreement percentages. These projects bypass the eval table / Parquet /
+DuckDB entirely: the transform stage (`preaggregated_engine.py`) hands each declared level to the
+reshape module, and every level it produces — declared or cascaded up the ladder — becomes a real
+QL table (see below). Requires a code change (a reshape module). The legacy DSL value `"AGGREGATE"`
+is still accepted and canonicalised to `"PREAGGREGATED"` at dispatch time — existing rows don't need
+to be edited. Full contract:
+[dsl-reference.md](dsl-reference.md#module-preaggregated).
 
 ```json
 {
   "files_filter":  { "contains": ["Audit Data"], "ends_with": ".xlsx" },
   "dataset_type":  "ANY",
-  "module":        "AGGREGATE",
+  "module":        "PREAGGREGATED",
   "module_config": {
-    "aggregation_levels": {
-      "smr-workflow": { "file_pattern": "*Audit Data*.xlsx" }
+    "source_grains": {
+      "contributor": { "file_pattern": "*Audit Data*.xlsx" }
     }
   }
 }
@@ -613,41 +616,57 @@ Requires a code change (a reshape module). Full contract:
   skips header validation (appropriate for pre-aggregated files that resemble
   no standard export). `"ANY"` means the `files_filter` is the *only* gate — a
   wrong file that matches the filter sails through to the module.
-- **`aggregation_levels`**: a dict keyed by OLAP report name (`smr-workflow`,
-  `smr-rater-label`, `uqv2-quality-rater`, …). Declare **only** the levels this
-  project can actually produce. A source with no rater identity declares just
-  `smr-workflow` — and will then **not** appear in CQR or rater-level reports
-  (expected, not a bug).
+- **`source_grains`**: a dict keyed **only** by QL level name
+  (`label`/`job`/`contributor`/`objective`/`workflow`/`project`, i.e. `cfg.QL_LEVELS`) — any other
+  key is a loud `ValueError` at transform time; the historical `smr-*`/`dmp-*`/`uqv2-*` identifiers
+  from the retired SQL report layer are **not** valid anymore. Declare **only** the finest/coarsest
+  grain(s) this project's source can actually produce — `preaggregated_engine.build_ladder()`
+  derives the rest of the ladder by cascade (coarser levels rolled up generically; finer levels than
+  every declared grain stay absent — expected, not a bug — e.g. a source with no rater identity
+  declares only `objective`/`workflow`/`project` and never appears in `ql-contributor`/`ql-label`/
+  `ql-job`). The legacy key name `aggregation_levels` (identical shape) still works as a fallback —
+  existing projects don't need to rename it.
 - **`<level>.file_pattern`**: a `glob` (not regex) evaluated against the weekly
   `WE yyyy.mm.dd` folder. Every currently-present match is loaded and
-  concatenated; re-runs **overwrite** the CSV as more daily files arrive.
+  concatenated; re-runs **overwrite** the output as more daily files arrive.
 - **`sheet_name`** (optional, project-level): named sheet for `.xlsx` sources.
   See the caveat below before setting it.
 
 To make it work, also create:
 
 ```
-pipeline_lib/aggregate_transformers/mod_<project_id>.py
+pipeline_lib/project_transformers/mod_<pipeline_project_id>_<Codename>.py
 ```
 
-exporting a **per-level** function (different signature from ADHOC):
+(the **same** package and naming convention as `ADHOC` — there is no separate
+`aggregate_transformers/` package) exporting a **per-level** function (different signature from
+ADHOC's `transform`):
 
 ```python
 def generate_report(level: str, combined_df: pd.DataFrame, weekdatestr: str,
                     project_metadata: dict) -> pd.DataFrame:
-    # Return exactly the columns the OLAP report `level` would have if produced
-    # by the equivalent SQL query (CQR / Power BI cannot tell the two apart).
+    # `level` is always one of the six QL levels here - return exactly the columns that
+    # level's ql_sync.write_ql_table call expects (see the matching level_<level>.sql /
+    # a sibling PREAGGREGATED module for the column list). Raise NotImplementedError/
+    # ValueError for a level this module doesn't produce - a top-level source_grains entry
+    # then fails the item; a cascade call (CASCADE_LEVELS_HANDLED) falls back to the
+    # generic rollup instead.
     ...
 ```
 
+Optionally, opt a module into computing one of its own cascade levels instead of the generic
+rollup by declaring `CASCADE_LEVELS_HANDLED = {"workflow", ...}` at module scope — see
+`preaggregated_engine.py`'s module docstring for the exact protocol.
+
 **Sub-pattern — one file per workflow, identity in the filename.** When the
-source delivers one file per workflow per week and the workflow name lives only
+source delivers one file per workflow per week and the workflow/market name lives only
 in the filename (not a column), the module must **re-glob the weekly folder
 itself** to attribute one row per file — the engine concatenates all matches
 into one frame and drops the filename. In that case **omit `sheet_name`** (so
 the engine's "file present?" gate reads `sheet[0]` and can't fail on a tab-name
 casing change) and do robust tab + header resolution *inside* the module.
-Reference implementation: `mod_a01TR00000hKP4qYAGn1.py`. Full rationale in
+Reference implementation: `mod_a01TR00000hKP4qYAG-1_Teapot.py` (declares `contributor` +
+`objective`). Full rationale in
 [dsl-reference.md](dsl-reference.md#pattern-one-file-per-workflow-workflow-identity-in-the-filename).
 
 ---
@@ -660,8 +679,8 @@ Before returning the JSON, walk through this list. Any **No** is a bug.
 |---|---|
 | 1 | Top-level keys are exactly `files_filter`, `dataset_type`, `module`, `module_config`. |
 | 2 | The JSON parses with `json.loads` — no trailing commas, no single quotes, no Python `True`/`False`/`None`. |
-| 3 | `dataset_type` value appears in `DATASET_HEADER` (one of: HALO, GALA, ADAP, UQD, CVS, UQD-LIKE, HALO-LIKE, MULTI-UNPIVOTED, MAHOGANY, QF, FALCON_NOTES) — or the sentinel `ANY` for an `AGGREGATE` project whose pre-aggregated header matches none of them. |
-| 4 | `module` is one of HALO, GENERIC, UQD, CVS, GALA, ADHOC, AGGREGATE. |
+| 3 | `dataset_type` value appears in `DATASET_HEADER` (one of: HALO, GALA, ADAP, UQD, CVS, UQD-LIKE, HALO-LIKE, MULTI-UNPIVOTED, MAHOGANY, QF, FALCON_NOTES) — or the sentinel `ANY` for a `PREAGGREGATED` project whose pre-aggregated header matches none of them. |
+| 4 | `module` is one of HALO, GENERIC, UQD, CVS, GALA, ADHOC, PREAGGREGATED (legacy value `AGGREGATE` also accepted). |
 | 5 | `dataset_type` is compatible with `module` (e.g. UQD module with UQD or UQD-LIKE; GENERIC pairs naturally with HALO-LIKE / ADAP / MULTI-UNPIVOTED). |
 | 6 | `files_filter` actually selects the project's raw files and excludes everything else (roster, email-map, screenshots, `*notused*`). |
 | 7 | If `module == "GENERIC"`, `quality_methodology` is set to `"audit"`, `"multi"`, or `"outcome"`. |
@@ -672,7 +691,7 @@ Before returning the JSON, walk through this list. Any **No** is a bug.
 | 12 | `excluded_labels` / `excluded_queues` use the exact strings as they appear in the raw data (case-sensitive). |
 | 13 | Regex patterns escape backslashes for JSON (`\\d`, not `\d`). |
 | 14 | `module == "ADHOC"` ⇒ flag to the user that `mod_<project_id>.py` must also be created. |
-| 15 | `module == "AGGREGATE"` ⇒ `module_config.aggregation_levels` is set (only the producible levels) and a reshape module `aggregate_transformers/mod_<project_id>.py` exposing `generate_report(level, combined_df, weekdatestr, project_metadata)` must also be created. |
+| 15 | `module == "PREAGGREGATED"` ⇒ `module_config.source_grains` is set (only the producible levels, each key one of `label`/`job`/`contributor`/`objective`/`workflow`/`project` — anything else is a `ValueError`) and a reshape module `project_transformers/mod_<pipeline_project_id>_<Codename>.py` exposing `generate_report(level, combined_df, weekdatestr, project_metadata)` must also be created. |
 | 16 | The JSON has no embedded comments (`// …` or `/* … */`). |
 
 ---
@@ -704,8 +723,8 @@ START
  │                          └── multi-rater, long format            → quality_methodology=multi, data_structure=unpivoted
  │
  ├── Pre-aggregated externally, no per-job/per-rater rows?
- │      └── YES → module=AGGREGATE, dataset_type=ANY (or a matching type)
- │              └── new aggregate_transformers/mod_<project_id>.py (generate_report per level)
+ │      └── YES → module=PREAGGREGATED, dataset_type=ANY (or a matching type)
+ │              └── new project_transformers/mod_<pipeline_project_id>_<Codename>.py (generate_report per level)
  │
  └── None of the above
         └── module=ADHOC + new mod_<project_id>.py

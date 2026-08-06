@@ -51,6 +51,21 @@ riquadro contraddice le sezioni successive, vale il riquadro.
    (`_mercury_project_id`, `_pipeline_segment`, `_pipeline_full_segment_id` = `<mercury>-<seg>`);
    `_project_target` non esiste più (la cache C è la sorgente dei target). Il livello project è
    keyato su `mercury_project_id`, niente più regex `n[0-9]$`.
+10. **Percorso pre-aggregato implementato (2026-08-06)** — corregge il punto 6: non manca più. DSL
+    `module: "PREAGGREGATED"` (valore legacy `"AGGREGATE"` canonicalizzato in retro-compat),
+    `module_config.source_grains` (fallback `aggregation_levels`, stessa forma). Engine
+    `pipeline_lib/preaggregated_engine.py` (ex `aggregate_engine.py`): il livello dichiarato dal
+    modulo `generate_report()` vince sempre; i livelli più grossolani non dichiarati vengono
+    derivati in cascata (`build_ladder()`/`_rollup()`, con opt-in `CASCADE_LEVELS_HANDLED` per farli
+    calcolare al modulo stesso), quelli più fini di ogni livello dichiarato restano assenti
+    (irrecuperabili da un rollup). Ogni livello prodotto — dichiarato o derivato — passa da
+    `ql_sync.write_ql_table` nella scala QL vera e propria; il vecchio path CSV legacy `agg-<level>`
+    e le chiavi storiche `smr-*`/`dmp-*`/`uqv2-*` sono stati rimossi (chiave non in `QL_LEVELS` ⇒
+    `ValueError`). Nuova colonna `data_origin` (`eval`/`preaggregated`/`preaggregated_rollup`), in
+    coda, sui livelli 1-6. Esempi migrati: `mod_a01Hs00001q1a2WIAQ-0_ChurchillStructured.py`
+    (contributor+project), `mod_a01TR00000Eb8KdYAJ-0_Stonecoalv43PD.py` (solo contributor); Teapot
+    (`mod_a01TR00000hKP4qYAG-1_Teapot.py`) resta sul nome DSL legacy `aggregation_levels`/
+    `AGGREGATE`, funzionante via i due fallback di retro-compat.
 
 ---
 
@@ -271,9 +286,11 @@ Consumo Power BI/CQR invariato per le tabelle vecchie; le nuove si aggiungono al
 
 Implementazione SQL: **una derivazione per base** (`halo`/`multi`/`audit`/`ordm`) che produce la
 fact post-consensus, più **5 proiezioni condivise** tra tutte le basi — 9 file invece dei 20 che
-servirebbero replicando il pattern attuale (5 report × 4 basi). `queryrun.py` resta com'è per i
-template vecchi; per i nuovi va usato un rendering che **solleva** sui placeholder sconosciuti
-(`SafeDict` oggi li lascia passare come testo e il fallimento diventa SQL malformato silenzioso).
+servirebbero replicando il pattern attuale (5 report × 4 basi). `queryrun.py` restava com'è per i
+template vecchi (poi rimosso insieme al layer legacy); per i nuovi va usato un rendering che
+**solleva** sui placeholder sconosciuti (`SafeDict` lasciava passare come testo quelli sconosciuti
+e il fallimento diventava SQL malformato silenzioso — comportamento anch'esso rimosso col layer
+legacy; il renderer attuale è `pipeline_lib/sql/levels/runner.py`, strict).
 
 ---
 
@@ -285,8 +302,8 @@ Vive in due posti con due semantiche diverse:
 
 1. `_project_target` dal masterfile → normalizzato 0-1 da `pipeline_utils.get_project_target` →
    **congelato** nella colonna UQv2 `pipeline_project_target` a transform time;
-2. lo **stesso** valore riletto **a report time** (`olap_sync.py:69`) e iniettato nei template come
-   placeholder scalare `{target}` (`queryrun.py:65`).
+2. lo **stesso** valore riletto **a report time** (`olap_sync.py:69`, rimosso col layer report
+   legacy) e iniettato nei template come placeholder scalare `{target}` (`queryrun.py:65`, idem).
 
 Una modifica del target aggiorna quindi i report rigenerati ma non i parquet già scritti: le due
 fonti divergono in silenzio. Da risolvere ora, non dopo.
