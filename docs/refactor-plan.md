@@ -883,3 +883,13 @@ pipeline stays filesystem-based.
 7. **(deciso 2026-07-09)** Sync EC2↔SharePoint a finestra scorrevole di ~13 settimane (3 mesi):
    lo storico resta su SharePoint e continua a fluire verso Databricks via DataOps. Correzioni
    a settimane fuori finestra richiedono un allargamento temporaneo della finestra.
+8. **(annotato 2026-08-06, da valutare per il codice nuovo v2)** Polars al posto di pandas per i
+   moduli scritti da zero in v2. NON un retrofit dell'esistente: il contratto dei transformer è
+   `pd.DataFrame` ovunque (dispatcher, `EVAL_DTYPES`, semantiche `pd.NA` di `mod_generic`), non
+   c'è test suite a coprire le differenze di semantica null/casting, e il lavoro CPU-bound
+   (consensus/scoring/livelli QL) vive già in DuckDB multi-thread — il guadagno su un retrofit
+   sarebbe marginale a fronte di rischio alto. Dove invece paga in v2: parsing CSV multi-thread,
+   lazy/streaming per contenere la memoria in container, interop Arrow zero-copy con DuckDB
+   (`con.register` accetta frame Polars). Nota: Polars non è una leva per la containerizzazione
+   in sé — i veri blocchi sono Excel COM/pywin32 (masterfile) e lo stato su file SharePoint,
+   già indirizzati altrove in questo piano.
