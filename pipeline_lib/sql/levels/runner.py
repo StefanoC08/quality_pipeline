@@ -123,12 +123,27 @@ def run_levels(
         raise ValueError(f"unknown base '{base}' (expected one of {KNOWN_BASES})")
 
     globs = list(input_globs) if input_globs else [eval_glob(project_id, reporting_week)]
-    matched = [path for pattern in globs for path in glob.glob(pattern)]
+    per_pattern_matches = [(pattern, glob.glob(pattern)) for pattern in globs]
+    matched = [path for _, paths in per_pattern_matches for path in paths]
     if not matched:
         logger.warning("No eval parquet for project %s week %s (glob: %s)", project_id, reporting_week, globs)
         return None
 
-    glob_list_sql = ", ".join("'" + p.replace("\\", "/").replace("'", "''") + "'" for p in globs)
+    # DuckDB's read_parquet([...]) raises IOException if ANY single pattern in the list
+    # resolves to zero files (e.g. a ql-project union across sibling segments where one
+    # segment hasn't produced eval parquet for this week yet) - so the union is built
+    # only from patterns that matched at least one file; the all-zero case above is
+    # unaffected (still a clean `None` return).
+    resolved_globs = [pattern for pattern, paths in per_pattern_matches if paths]
+    skipped_globs = [pattern for pattern, paths in per_pattern_matches if not paths]
+    if skipped_globs:
+        for pattern in skipped_globs:
+            logger.warning(
+                "%s: no eval parquet for this week - excluded from this run's union; "
+                "converges when it arrives.", pattern,
+            )
+
+    glob_list_sql = ", ".join("'" + p.replace("\\", "/").replace("'", "''") + "'" for p in resolved_globs)
     read_expr = f"read_parquet([{glob_list_sql}], union_by_name=true)"
 
     params = {

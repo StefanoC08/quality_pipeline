@@ -87,11 +87,30 @@ def uqd_format_value(value):
 
 
 # Extract labels to a list from JSON string
-def uqd_extract_labels(json_str, use_extracted):
+def uqd_extract_labels(json_str, use_extracted, diag=None):
+    """Parse one cell's decision-data JSON into a flat ['key::value', ...] list.
+
+    `diag`, when passed, is a plain dict shared across an entire column pass (see
+    `_log_uqd_extraction_summary`) used to accumulate row-level outcomes instead of
+    logging once per row - a real export can have hundreds of thousands of blank cells,
+    and logging one ERROR per cell flooded the SharePoint-synced log tree (5 rotations
+    in a single run). An empty/whitespace-only cell is legitimate "no labels" data, not
+    an error, and is never logged; a genuinely malformed (non-blank) JSON payload is
+    counted and gets at most 1-2 example values surfaced in a single end-of-column
+    summary log line, never one line per occurrence.
+    """
+    if diag is None:
+        diag = {}
+    diag["total"] = diag.get("total", 0) + 1
     try:
-        
+
         if not isinstance(json_str, str) or pd.isna(json_str):
-            logger.error("JSON is None or not a string")
+            diag["blank"] = diag.get("blank", 0) + 1
+            return []
+
+        if not json_str.strip():
+            # Explicit "no label" case: blank/whitespace-only cell, not malformed JSON.
+            diag["blank"] = diag.get("blank", 0) + 1
             return []
 
         json_str = json_str.replace("'", '"')
@@ -139,8 +158,8 @@ def uqd_extract_labels(json_str, use_extracted):
             nested_str = response_str.replace("'", '"')
             try:
                 response_data = json.loads(nested_str)
-            except json.JSONDecodeError as e:
-                logger.error(f"Nested JSON Decode Error: {e} - {nested_str}")
+            except json.JSONDecodeError:
+                _record_malformed_json(diag, nested_str)
                 return []
             
             if response_data is None:
@@ -201,13 +220,52 @@ def uqd_extract_labels(json_str, use_extracted):
             logger.error("Unknown JSON format")
             return []
 
-    except json.JSONDecodeError as e:
-        logger.error(f"JSON Decode Error: {e} - {json_str}")
+    except json.JSONDecodeError:
+        # Real malformed (non-blank) JSON - the blank/whitespace case is already
+        # returned above, before this point is ever reached. Accumulate, don't log
+        # per row; a single summary is logged after the whole column is processed
+        # (see _log_uqd_extraction_summary).
+        _record_malformed_json(diag, json_str)
         return []
     except Exception as e:
         logger.error(f"Unexpected Error: {e} - {json_str}")
         return []
 
+
+def _record_malformed_json(diag, raw_value, max_examples=2):
+    """Accumulate one malformed-JSON occurrence into a shared column-pass `diag` dict,
+    keeping at most `max_examples` sample values for the eventual summary log line."""
+    diag["malformed"] = diag.get("malformed", 0) + 1
+    examples = diag.setdefault("examples", [])
+    if len(examples) < max_examples:
+        examples.append(str(raw_value)[:200])
+
+
+def _log_uqd_extraction_summary(diag, field_label, stats):
+    """Log ONE summary line for a whole column pass instead of one ERROR per row.
+
+    `diag["blank"]` counts cells that were empty/NA/whitespace before any JSON parsing
+    was even attempted - legitimate "no labels" data, not an error. `diag["malformed"]`
+    counts cells whose non-blank content failed to parse as JSON. Both outcomes return
+    an empty label list and the row is NOT dropped by this step (`expand_label_columns`
+    reindexes to the full row set, filling with NA) - actual row drops for missing
+    labels are a separate, later check with its own `skipped_invalid_json` counter - so
+    these two are informational counters, not `skipped_*`/`rows_skipped_*` drop counters.
+    """
+    total = diag.get("total", 0)
+    blank = diag.get("blank", 0)
+    malformed = diag.get("malformed", 0)
+    if blank:
+        stats[f"rows_blank_{field_label}_json"] = blank
+    if malformed:
+        stats[f"rows_malformed_{field_label}_json"] = malformed
+        examples = diag.get("examples", [])
+        example_note = f" - examples: {examples}" if examples else ""
+        logger.warning(
+            f"uqd_extract_labels[{field_label}]: {malformed} of {total} rows had "
+            f"non-blank content that failed to parse as JSON (returned as no labels; "
+            f"summarised here, not logged per row){example_note}"
+        )
 
 
 # UQD main transformer function
@@ -344,9 +402,13 @@ def uqd_transform(df, stats, mod_config):
     
     # Parse JSON
     logger.debug("Extracting labels")
-    df['rater_labels'] = [uqd_extract_labels(x, use_extracted) for x in df["rater_parse_data"]]
+    rater_diag = {}
+    df['rater_labels'] = [uqd_extract_labels(x, use_extracted, rater_diag) for x in df["rater_parse_data"]]
+    _log_uqd_extraction_summary(rater_diag, "rater", stats)
     if needs_auditor:
-        df['auditor_labels'] = [uqd_extract_labels(x, use_extracted) for x in df["auditor_parse_data"]]
+        auditor_diag = {}
+        df['auditor_labels'] = [uqd_extract_labels(x, use_extracted, auditor_diag) for x in df["auditor_parse_data"]]
+        _log_uqd_extraction_summary(auditor_diag, "auditor", stats)
 
     #
     # Returns ['key::value', 'key::value', 'key::value']
@@ -371,9 +433,13 @@ def uqd_transform(df, stats, mod_config):
                 UQD_AUDITOR_DECISION_DATA_COL_NAME: "auditor_parse_data"
             }, inplace=True)
             # Re-applica l'estrazione sui dati originali
-            df['rater_labels'] = [uqd_extract_labels(x, False) for x in df["rater_parse_data"]]
+            rater_fallback_diag = {}
+            df['rater_labels'] = [uqd_extract_labels(x, False, rater_fallback_diag) for x in df["rater_parse_data"]]
+            _log_uqd_extraction_summary(rater_fallback_diag, "rater_fallback", stats)
             if needs_auditor:
-                df['auditor_labels'] = [uqd_extract_labels(x, False) for x in df["auditor_parse_data"]]
+                auditor_fallback_diag = {}
+                df['auditor_labels'] = [uqd_extract_labels(x, False, auditor_fallback_diag) for x in df["auditor_parse_data"]]
+                _log_uqd_extraction_summary(auditor_fallback_diag, "auditor_fallback", stats)
             
 
 

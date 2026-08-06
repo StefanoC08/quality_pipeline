@@ -77,7 +77,8 @@ CVS) and the project's `_project_base` masterfile column (`halo` / `multi` /
 ### Step 3 — Build `files_filter`
 
 Goal: pick **only** the raw files this project produces, **nothing else**.
-Filtering is case-sensitive and anchored. The three keys combine into:
+Filtering is case-sensitive by default and anchored. The three matching keys
+combine into:
 
 ```
 ^<begins_with>.*<contains[0]>.*<contains[1]>.*…<ends_with>$
@@ -89,7 +90,8 @@ Filtering is case-sensitive and anchored. The three keys combine into:
 | Two substrings in order | `"contains": ["audit", "v2"]` |
 | Restrict extension | `"ends_with": ".csv"` (or `".xlsx"` for Excel) |
 | No prefix restriction | Omit `begins_with` (matches `^.*…`) |
-| Match all files | All three keys empty or omitted |
+| Match all files | All three matching keys empty or omitted |
+| Case-insensitive matching | Add `"match_case_insensitive": true` (default `false`) |
 
 **Rules:**
 - Items in `contains` are matched **in order**. `["audit", "v2"]` matches
@@ -739,7 +741,7 @@ END
 |---|---|---|
 | Single-quoted JSON or trailing commas | Config silently parsed as `{}` → empty transformation | Use a JSON linter before committing the cell. |
 | Wrong `dataset_type` for the file | Files marked `invalid:<TYPE>` in snapshot, never enqueued | Check `config.py:DATASET_HEADER` — the declared columns must be a subset of the file header. |
-| Case-insensitive expectation on `files_filter` | Files silently skipped | The filter is case-sensitive. Match the exact filename casing. |
+| Case-insensitive expectation on `files_filter` | Files silently skipped | The filter is case-sensitive by default. Match the exact filename casing, or add `"match_case_insensitive": true` to the `files_filter` block. |
 | Forgot to escape backslashes in `replace_regex` | Regex parse error or no matches | JSON requires `\\d`, `\\s`, etc. |
 | Mixed percent / decimal in `rubric_penalty` | Penalties applied as fractions where you meant percents | Pick one notation per project. Values ≥ 1 are auto-divided by 100. |
 | `auditor_column_type: "agreement"` with `rater_label_column` declared | Module ignores the rater column and synthesises responses → unexpected output | Omit `rater_label_column` for agreement / disagreement types. |

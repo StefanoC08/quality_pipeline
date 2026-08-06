@@ -233,6 +233,11 @@ def extract_file_pattern(files_filter_dict):
     starts = files_filter_dict.get("begins_with", "")
     ends = files_filter_dict.get("ends_with", "")
     contains = files_filter_dict.get("contains", [])
+    # Optional DSL key (default absent/false = unchanged case-sensitive behaviour). When
+    # true, begins_with/contains/ends_with are all matched case-insensitively via the
+    # inline (?i) regex flag - re.compile() (the caller, rawdata_fetch.py) honours it
+    # with no other change needed on its side.
+    case_insensitive = bool(files_filter_dict.get("match_case_insensitive", False))
 
     # Normalize contains
     if isinstance(contains, str):
@@ -240,8 +245,7 @@ def extract_file_pattern(files_filter_dict):
     elif not isinstance(contains, list):
         contains = []
 
-    pattern = "^" # Case sensitive
-    #pattern = "(?i)^"  # Case insensitive
+    pattern = "(?i)^" if case_insensitive else "^"
 
     # Start pattern
     if starts:

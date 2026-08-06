@@ -29,10 +29,13 @@ Limits inherent to this source (documented inline where each field is computed):
     jobs-weighted mean of the question agreement rates (precision/recall/f1/
     exact_agreement/relative_agreement need a confusion matrix or label-level data this
     source does not have, so they stay NA too).
-  - No market or queue signal in the data: `project_objective_id`/`project_objective_name`
-    are resolved per rater via `objective_cache`'s waterfall with `rating_queue_name=None`
+  - No queue signal in the data: `project_objective_id`/`project_objective_name` are
+    resolved per rater via `objective_cache`'s waterfall with `rating_queue_name=None`
     (so the resolution rule is the project's `single_objective` shortcut or the rater's
-    `contributor` (CTA assignment) rule - never `queue`), and `market` stays NA.
+    `contributor` (CTA assignment) rule - never `queue`). `market` is then derived from
+    the resolved objective via the 1:1 market<->objective cache (cache B), same inverse-
+    lookup pattern as `transform_rawdata.apply_objective_mapping` on the granular path;
+    it stays NA when the objective doesn't resolve (UNMAPPED).
 """
 
 import numpy as np
@@ -146,6 +149,13 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
 
     resolver = objective_cache.get_resolver(project_id)
     targets = objective_cache.lookup_objective_targets(project_id)
+    # objective<->market is 1:1 (cache B); build the inverse lookup once per file, same
+    # pattern as transform_rawdata.apply_objective_mapping on the granular path. An
+    # objective that doesn't resolve (UNMAPPED, or simply absent from the map) leaves
+    # market as NA below - never the literal "UNMAPPED" string, matching what the
+    # granular path writes (pandas .map() misses -> NaN -> pd.NA on the string dtype).
+    b_map = objective_cache.lookup_market_objectives(project_id)  # {MARKET: (obj_id, obj_name)}
+    objective_to_market = {v[0]: m for m, v in b_map.items()}
 
     rows = []
     for _, r in rater_stats_agg.iterrows():
@@ -174,7 +184,7 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
             "rater_id": rater_id,
             "project_objective_id": obj_id,
             "project_objective_name": obj_name,
-            "market": pd.NA,
+            "market": objective_to_market.get(obj_id, pd.NA),
             "market_overridden": False,
             # No job-id column in this source (only aggregate daily review counts) - a
             # real distinct-job count is not computable, so this stays NA rather than

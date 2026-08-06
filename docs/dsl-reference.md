@@ -50,8 +50,9 @@ Controls which files inside a week folder are considered valid raw data for the 
 | `begins_with` | No | string | Filename must start with this literal string |
 | `contains` | No | string or array of strings | Filename must contain all listed substrings (in order) |
 | `ends_with` | No | string | Filename must end with this literal string |
+| `match_case_insensitive` | No | boolean | When `true`, `begins_with`/`contains`/`ends_with` are all matched case-insensitively. Default `false` (unchanged case-sensitive behaviour). |
 
-The three parts are combined into a single regex: `^<begins_with>.*<contains[0]>.*<contains[1]>...*<ends_with>$`. All matching is case-sensitive.
+The three parts are combined into a single regex: `^<begins_with>.*<contains[0]>.*<contains[1]>...*<ends_with>$`. Matching is case-sensitive unless `match_case_insensitive` is `true`.
 
 **Examples:**
 
@@ -65,7 +66,12 @@ The three parts are combined into a single regex: `^<begins_with>.*<contains[0]>
 ```
 → matches `audit_2025_en-us_w01.xlsx`
 
-If all three keys are omitted or empty, the filter matches every file in the folder (`.*`).
+```json
+{ "contains": ["OLD"], "match_case_insensitive": true }
+```
+→ matches both `Weekly_Old.csv` and `Weekly_OLD.csv`
+
+If all three matching keys (`begins_with`/`contains`/`ends_with`) are omitted or empty, the filter matches every file in the folder (`.*`).
 
 ---
 
