@@ -200,7 +200,6 @@ class TransformationQueueManager:
             'transform_info',
             'output_filenames',
             'content_weeks',
-            'olap_sync',   # legacy report tracking, kept as inert history in the file
             'ql_sync'      # QL table ladder tracking: "" | true | failed | no_parquet | aggregate | skipped_backfill
         ]
 
@@ -238,10 +237,6 @@ class TransformationQueueManager:
         try:
             file_exists = os.path.exists(self.filepath)
 
-            for col in self.columns:
-                if col not in record_dict:
-                    record_dict[col] = ""
-
             record = {
                 "item_id": self._generate_id(),
                 "timestamp": self._generate_timestamp(),
@@ -254,14 +249,30 @@ class TransformationQueueManager:
                 "transform_info": "",
                 "output_filenames": "",
                 "content_weeks": "",
-                "olap_sync": ""
-                #**{col: str(record_dict[col]) for col in self.required_columns},
+                "ql_sync": "",
             }
+            for col in self.columns:
+                if col not in record:
+                    record[col] = ""
 
-            df = pd.DataFrame([record])
+            if file_exists:
+                # Align to whatever header is already on disk - an older file
+                # can still carry the retired "olap_sync" column - so the
+                # appended row never lands a value under the wrong header by
+                # position. A full rewrite (pop/complete_transform/mark_ql_sync)
+                # normalises the header to self.columns afterwards.
+                file_columns = list(pd.read_csv(self.filepath, nrows=0).columns)
+                for col in file_columns:
+                    if col not in record:
+                        record[col] = ""
+                columns = file_columns
+            else:
+                columns = self.columns
+
+            df = pd.DataFrame([{col: record[col] for col in columns}], columns=columns)
             with open(self.filepath, "a", newline="") as f:
                 df.to_csv(f, header=not file_exists, index=False)
-            
+
             return record["item_id"]
         finally:
             self.lock.release()
@@ -358,8 +369,8 @@ class TransformationQueueManager:
 
 
     def mark_ql_sync(self, record_id, value="true"):
-        """Record the QL-stage outcome for an item. Unlike the legacy olap marker this is
-        honest about failure modes: "true" (all levels written), "failed" (re-runnable via
+        """Record the QL-stage outcome for an item, honest about failure modes:
+        "true" (all levels written), "failed" (re-runnable via
         reset_ql_sync), "no_parquet" (nothing to derive - e.g. AGGREGATE items),
         "aggregate" (marked at transform time), "skipped_backfill" (historical rows
         excluded from the first run by decision)."""
