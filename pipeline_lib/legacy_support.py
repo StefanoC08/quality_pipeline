@@ -14,16 +14,20 @@ Gating (both are required; either missing = silent no-op, never a warning):
   1. `cfg.LEGACY_OUTPUT_ROOT_PATH` (.env `LEGACY_OUTPUT_ROOT_PATH`) is set.
   2. The masterfile row for the project has a non-blank `_legacy_output_path` cell - the
      OLD-format id for that project-segment (`<mercury_id>` for segment 0,
-     `<mercury_id>n<segment>` for segments >= 1), user-maintained. The column itself can
-     be entirely absent from the workbook (pre-rollout masterfiles): that is tolerated the
-     same as a blank cell, feature off, zero warnings - `load_project_info()` only
-     surfaces `_`-prefixed columns that exist, so this is a plain `in df.columns` check.
+     `<mercury_id>n<segment>` for segments >= 1), user-maintained. The user fills the
+     column as `<legacy_id>_<human name>` (mirroring the legacy raw-folder naming); only
+     the id part BEFORE the first underscore is used - legacy ids never contain one. The
+     column itself can be entirely absent from the workbook (pre-rollout masterfiles):
+     that is tolerated the same as a blank cell, feature off, zero warnings -
+     `load_project_info()` only surfaces `_`-prefixed columns that exist, so this is a
+     plain `in df.columns` check.
 
-Output layout (same 2-level layout the old `olap_sync.py` used, `<id>/<week>/`, just under
-a different root and using the legacy-format id instead of the current pipeline_project_id
-so the file names stay exactly what the frozen dashboard already expects):
+Output layout - IDENTICAL to the frozen Export tree's convention (bare legacy id for both
+the folder and the filename prefix, per explicit user decision 2026-08-06: new files must
+be indistinguishable from the historical ones so the frozen dashboard's queries pick them
+up):
 
-    LEGACY_OUTPUT_ROOT_PATH/<_legacy_output_path>/<week>/<_legacy_output_path>_<week>_<base>_<report>.csv
+    LEGACY_OUTPUT_ROOT_PATH/<legacy_id>/<week>/<legacy_id>_<week>_<base>_<report>.csv
 
 Reports generated (per `pipeline_project_target`'s "base"; see REPORTS_BY_BASE below):
     smr-workflow, smr-rater-label, smr-job-label, smr-error-contribution (all bases),
@@ -98,7 +102,13 @@ def _legacy_output_dir(project_id: str):
     if value is None or (isinstance(value, float) and pd.isna(value)):
         return None
     value = str(value).strip()
-    return value or None
+    if not value:
+        return None
+    # The user fills the column as "<legacy_id>_<human name>"; the frozen Export tree uses
+    # the bare legacy id for both folder and filename prefix, and legacy ids never contain
+    # an underscore - keep only the id part so new files are indistinguishable from the
+    # historical ones (explicit user decision 2026-08-06).
+    return value.split("_", 1)[0]
 
 
 def _write_csv_atomic(df: pd.DataFrame, path: str) -> None:
