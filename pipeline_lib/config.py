@@ -162,12 +162,16 @@ PBI_REFRESH_WEBHOOK = os.getenv("PBI_REFRESH_WEBHOOK_URL")
 
 
 # === LEGACY-SUPPORT (TEMPORARY) — remove this block when the old PBI dashboard is retired ===
-# Root folder for the smr-* legacy report stub (pipeline_lib/legacy_support.py). Feeds the
-# OLD, frozen Power BI dashboard only - unrelated to Data_Tables/the QL ladder. Default None
-# means the feature is off: no .env entry, no legacy CSVs written, no warnings. See CLAUDE.md
-# "Temporary legacy support (smr-*)" for the full gating story (masterfile
-# `_legacy_output_path` column + this var, both required).
-LEGACY_OUTPUT_ROOT_PATH = os.getenv("LEGACY_OUTPUT_ROOT_PATH") or None
+# Root folder for the smr-*/uqv2-quality-rater legacy report stub
+# (pipeline_lib/legacy_support.py). Feeds the OLD, frozen Power BI dashboard only -
+# unrelated to Data_Tables/the QL ladder. Default None means the feature is off: no
+# .env entry, no legacy CSVs written, no warnings. See CLAUDE.md "Temporary legacy
+# support (smr-*)" for the full gating story (masterfile `_legacy_id` column + this
+# var, both required).
+LEGACY_EXPORT_ROOT_PATH = os.getenv("LEGACY_EXPORT_ROOT_PATH") or None
+# `.env` also carries LEGACY_RAWDATA_ROOT_PATH - reserved for a future legacy raw-data
+# input path (masterfile `_legacy_raw_path` column, same story). NOT read here or
+# anywhere else yet: do not add code against it until that's built.
 # === LEGACY-SUPPORT END ===
 
 

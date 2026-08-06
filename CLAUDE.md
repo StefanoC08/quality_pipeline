@@ -363,17 +363,21 @@ NA — not computable from that source). A multi/ordm label with no consensus st
 `labels_total = 0`; a job with no determined labels has `jobs_total = 0` but still counts in
 `jobs_distinct`.
 
-## Temporary legacy support (smr-*)
+## Temporary legacy support (smr-*, uqv2-quality-rater)
 
 Regenerates the pre-refactor `smr-*` CSV reports (`smr-workflow`, `smr-rater-label`, `smr-job-label`,
-`smr-error-contribution`, and `smr-rubric-analysis` for base `halo` only) that the OLD, frozen Power BI
-dashboard reads — unrelated to the QL ladder. Fully opt-in and dual-gated, both required or it's a
-silent no-op: the masterfile's `_legacy_output_path` column (per project-segment row, filled as
-`<legacy_id>_<human name>` where the legacy id is `<mercury_id>` for segment 0, `<mercury_id>n<segment>`
-otherwise; only the id part before the first `_` is used; column entirely absent or blank = off,
-zero warnings) and `.env`'s `LEGACY_OUTPUT_ROOT_PATH` (default unset = off). Output uses the bare
-legacy id for folder AND filename, byte-identical to the frozen Export tree's convention:
-`LEGACY_OUTPUT_ROOT_PATH\<legacy_id>\<week>\<legacy_id>_<week>_<base>_smr-<name>.csv`.
+`smr-error-contribution`, and `smr-rubric-analysis` for base `halo` only) plus the contributor-level
+`uqv2-quality-rater` report (all four bases) that the OLD, frozen Power BI dashboard reads — unrelated
+to the QL ladder. `uqv2-quality-rater`'s job-grain counterpart (`uqv2-quality-rater-job`) is OUT OF
+SCOPE, same as `dmp-*`. Fully opt-in and dual-gated, both required or it's a silent no-op: the
+masterfile's `_legacy_id` column (per project-segment row — already the bare legacy id, e.g.
+`a01Hs00001ocUa3IAE` for segment 0 or `a01Hs00001ocUZnIAMn2` for segments >= 1; no splitting needed;
+column entirely absent or blank = off, zero warnings) and `.env`'s `LEGACY_EXPORT_ROOT_PATH` (default
+unset = off; this replaced the earlier env-var name used before the `_legacy_id` masterfile rework).
+Output uses the bare legacy id for folder AND filename, byte-identical to the frozen Export tree's convention:
+`LEGACY_EXPORT_ROOT_PATH\<legacy_id>\<week>\<legacy_id>_<week>_<base>_<smr-<name>|uqv2-quality-rater>.csv`.
+The masterfile also carries a `_legacy_raw_path` column and `.env` a sibling `LEGACY_RAWDATA_ROOT_PATH`
+— both reserved for a **future** legacy raw-data *input* path, not read by this (output-side) feature.
 Entirely isolated in `pipeline_lib/legacy_support.py` + `pipeline_lib/sql/legacy/` (templates recovered
 from git history, commit `814f4ac^`, adapted to the current eval schema — see each template's header) and
 a single best-effort hook in `transform_rawdata.py`'s granular (non-PREAGGREGATED) transform path; a
