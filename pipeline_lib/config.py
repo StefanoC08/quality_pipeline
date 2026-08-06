@@ -161,6 +161,16 @@ CACHE_DB_PATH = os.getenv("CACHE_DB_PATH") or str(
 PBI_REFRESH_WEBHOOK = os.getenv("PBI_REFRESH_WEBHOOK_URL")
 
 
+# === LEGACY-SUPPORT (TEMPORARY) — remove this block when the old PBI dashboard is retired ===
+# Root folder for the smr-* legacy report stub (pipeline_lib/legacy_support.py). Feeds the
+# OLD, frozen Power BI dashboard only - unrelated to Data_Tables/the QL ladder. Default None
+# means the feature is off: no .env entry, no legacy CSVs written, no warnings. See CLAUDE.md
+# "Temporary legacy support (smr-*)" for the full gating story (masterfile
+# `_legacy_output_path` column + this var, both required).
+LEGACY_OUTPUT_ROOT_PATH = os.getenv("LEGACY_OUTPUT_ROOT_PATH") or None
+# === LEGACY-SUPPORT END ===
+
+
 # Dataset Header
 # "ANY" is a reserved sentinel (handled in pipeline_utils.check_dataset_type, not a real
 # entry here) that skips header validation entirely - for AGGREGATE projects whose source

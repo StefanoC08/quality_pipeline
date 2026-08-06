@@ -362,3 +362,18 @@ accuracy/agreement. The PREAGGREGATED Teapot module (`mod_a01TR00000hKP4qYAG-1_T
 NA — not computable from that source). A multi/ordm label with no consensus stays in `ql-label` with
 `labels_total = 0`; a job with no determined labels has `jobs_total = 0` but still counts in
 `jobs_distinct`.
+
+## Temporary legacy support (smr-*)
+
+Regenerates the pre-refactor `smr-*` CSV reports (`smr-workflow`, `smr-rater-label`, `smr-job-label`,
+`smr-error-contribution`, and `smr-rubric-analysis` for base `halo` only) that the OLD, frozen Power BI
+dashboard reads — unrelated to the QL ladder. Fully opt-in and dual-gated, both required or it's a
+silent no-op: the masterfile's `_legacy_output_path` column (per project-segment row, old-format id:
+`<mercury_id>` for segment 0, `<mercury_id>n<segment>` otherwise; column entirely absent or blank = off,
+zero warnings) and `.env`'s `LEGACY_OUTPUT_ROOT_PATH` (default unset = off). Output:
+`LEGACY_OUTPUT_ROOT_PATH\<_legacy_output_path>\<week>\<_legacy_output_path>_<week>_<base>_smr-<name>.csv`.
+Entirely isolated in `pipeline_lib/legacy_support.py` + `pipeline_lib/sql/legacy/` (templates recovered
+from git history, commit `814f4ac^`, adapted to the current eval schema — see each template's header) and
+a single best-effort hook in `transform_rawdata.py`'s granular (non-PREAGGREGATED) transform path; a
+failure here logs a warning and never fails the transform item. Deprecated by construction — deleted
+along with the old dashboard: `grep -rn LEGACY-SUPPORT` finds every hook to cut.
