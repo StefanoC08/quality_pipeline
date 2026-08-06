@@ -359,6 +359,29 @@ def process_preaggregated_item(item, project_metadata):
         write_ql_table(level_df, owner_id, data_week_str, level, data_origin=origins[level])
         output_filenames.append(f"{owner_id}_{data_week_str}_ql-{level}")
 
+    # === LEGACY-SUPPORT (TEMPORARY) — remove this block when the old PBI dashboard is retired ===
+    # PREAGGREGATED counterpart of transform_rawdata.py's hook (see legacy_support.py /
+    # legacy_support_preagg.py). These items never produce eval parquet, so the granular
+    # hook never fires for them; the frozen dashboard still expects their smr-*/
+    # uqv2-quality-rater CSVs, historically produced by the reshape modules themselves
+    # before this PREAGGREGATED/QL-cascade refactor removed those generators.
+    # Same dual gate (LEGACY_EXPORT_ROOT_PATH + masterfile _legacy_id), same best-effort
+    # contract as the granular hook: any failure here is logged and never fails this
+    # transform item. Cheap short-circuit on the common case (feature off) before even
+    # importing the module.
+    if cfg.LEGACY_EXPORT_ROOT_PATH:
+        try:
+            import pipeline_lib.legacy_support as legacy_support
+            import pipeline_lib.legacy_support_preagg as legacy_support_preagg
+            if legacy_support._legacy_id_for(project_id):
+                legacy_support_preagg.generate_legacy_reports(project_id, data_week_str, project_metadata)
+        except Exception as e:
+            logger.warning(
+                "[LEGACY-SUPPORT] preaggregated legacy report generation failed for %s / %s: %s",
+                project_id, data_week_str, e,
+            )
+    # === LEGACY-SUPPORT END ===
+
     process_item_dict["transform_info"] = {
         "project_id": project_id,
         "project_name": project_metadata.get("project_name"),

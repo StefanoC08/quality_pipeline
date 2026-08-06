@@ -39,9 +39,16 @@ Reports generated (per `pipeline_project_target`'s "base"; see REPORTS_BY_BASE b
     counterpart `uqv2-quality-rater-job` stays OUT OF SCOPE (not requested), same as
     `dmp-*`.
 
-Scope: only the granular (eval-parquet-producing) transform path calls this. PREAGGREGATED
-projects (Teapot-style AGGREGATE modules) have no eval parquet and are NOT covered by this
-stub - out of scope, call the hook only from the granular branch of transform_rawdata.py.
+Scope: this module (SQL-template path) only covers the granular (eval-parquet-producing)
+transform path, called from transform_rawdata.py. PREAGGREGATED projects (no eval parquet)
+are covered by the sibling module `pipeline_lib/legacy_support_preagg.py` instead - same
+LEGACY-SUPPORT perimeter, same gating contract (`_legacy_id_for()` below is reused there
+directly), same output convention, but a different generation strategy (the PREAGGREGATED
+source data has no eval parquet / DuckDB-queryable fact table to template SQL over, so that
+module resurrects the per-project Python reshape generators the PREAGGREGATED migration
+removed, rather than rendering `sql/legacy/*.sql`). See that module's docstring for the
+per-project coverage (Churchill x3, Stonecoal; Teapot is smr-workflow only - no rater
+identity in its source, same as it always was).
 
 Target: the old pipeline injected a scalar `{target}` SQL placeholder. None of the
 recovered templates actually reference `{target}` in their body (verified against git
@@ -122,6 +129,22 @@ def _write_csv_atomic(df: pd.DataFrame, path: str) -> None:
     os.replace(tmp_path, path)
 
 
+def write_report_csv(df: pd.DataFrame, legacy_id: str, week_iso: str, base: str, report_name: str) -> str:
+    """Write one legacy report CSV using the shared naming/layout convention:
+
+        LEGACY_EXPORT_ROOT_PATH/<legacy_id>/<week_iso>/<legacy_id>_<week_iso>_<base>_<report_name>.csv
+
+    atomically (.tmp + os.replace). Returns the path written. The single naming/write
+    path for BOTH LEGACY-SUPPORT generation strategies - this (SQL-template) module and
+    `legacy_support_preagg.py` - so the on-disk convention lives in exactly one place."""
+    out_dir = os.path.join(cfg.LEGACY_EXPORT_ROOT_PATH, legacy_id, week_iso)
+    os.makedirs(out_dir, exist_ok=True)
+    out_name = f"{legacy_id}_{week_iso}_{base}_{report_name}.csv"
+    out_path = os.path.join(out_dir, out_name)
+    _write_csv_atomic(df, out_path)
+    return out_path
+
+
 def _template_path(report_name: str, base: str) -> str:
     return os.path.join(TEMPLATE_DIR, f"{report_name.replace('-', '_')}_{base}.sql")
 
@@ -172,9 +195,6 @@ def generate_legacy_reports(project_id: str, week_str, project_metadata: dict) -
         result["reason"] = f"no eval parquet found for {project_id} / {week_iso}"
         return result
 
-    out_dir = os.path.join(cfg.LEGACY_EXPORT_ROOT_PATH, legacy_dir, week_iso)
-    os.makedirs(out_dir, exist_ok=True)
-
     glob_list_sql = ", ".join("'" + p.replace("\\", "/").replace("'", "''") + "'" for p in matched)
     read_expr = f"read_parquet([{glob_list_sql}], union_by_name=true)"
 
@@ -197,9 +217,7 @@ def generate_legacy_reports(project_id: str, week_str, project_metadata: dict) -
                 result["reports"][report_name] = "error"
                 continue
 
-            out_name = f"{legacy_dir}_{week_iso}_{base}_{report_name}.csv"
-            out_path = os.path.join(out_dir, out_name)
-            _write_csv_atomic(report_df, out_path)
+            write_report_csv(report_df, legacy_dir, week_iso, base, report_name)
             result["reports"][report_name] = len(report_df)
     finally:
         con.close()

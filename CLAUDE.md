@@ -381,5 +381,27 @@ The masterfile also carries a `_legacy_raw_path` column and `.env` a sibling `LE
 Entirely isolated in `pipeline_lib/legacy_support.py` + `pipeline_lib/sql/legacy/` (templates recovered
 from git history, commit `814f4ac^`, adapted to the current eval schema — see each template's header) and
 a single best-effort hook in `transform_rawdata.py`'s granular (non-PREAGGREGATED) transform path; a
-failure here logs a warning and never fails the transform item. Deprecated by construction — deleted
-along with the old dashboard: `grep -rn LEGACY-SUPPORT` finds every hook to cut.
+failure here logs a warning and never fails the transform item.
+
+The PREAGGREGATED path (no eval parquet, so the SQL-template stub above can't run) is covered too, by a
+sibling module, `pipeline_lib/legacy_support_preagg.py`, with a matching hook at the end of
+`preaggregated_engine.process_preaggregated_item` (same dual gate, same best-effort contract). Rather than
+templated SQL, it resurrects the per-project Python reshape generators the PREAGGREGATED/QL-cascade
+migration (commit `be1d9f4`) removed from the reshape modules — verbatim except for one deliberate fix:
+the archived `_mercury_project_id_and_segment(project_id)` regex-split the OLD-format id and silently
+broke once `project_id` became the new `<mercury>-<segment>` full segment id (always returned segment
+"0"); replaced with `project_metadata`'s already-correct `mercury_project_id`/`pipeline_segment` plus
+`legacy_support._legacy_id_for()` for the bare legacy id. Coverage: Churchill x3
+(`a01Hs00001q1a2uIAA-0`/`a01Hs00001q1a2VIAQ-0`/`a01Hs00001q1a2WIAQ-0`, base `multi`) and Stonecoal
+(`a01TR00000Eb8KdYAJ-0`, base `audit`) get all three of `smr-workflow`/`smr-rater-label`/
+`uqv2-quality-rater`; Teapot segment 1 (`a01TR00000hKP4qYAG-1`, base `audit`) gets `smr-workflow` only —
+its source has no rater identity, so it never produced the other two, in the archived module or in the
+frozen Export tree (verified: every week has only `*_smr-workflow.csv`). None of the 5 PREAGGREGATED
+projects ever produced `smr-job-label`/`smr-error-contribution`/`smr-rubric-analysis` — no job/label
+breakdown exists in any of their sources. Known gap, unrelated to this feature: Stonecoal's live raw
+export (filename and sheet name) has drifted from what both the archived module and the current DSL
+declare — an apparent client-side format change that predates this work and affects the clean
+PREAGGREGATED path identically; not fixed here (out of scope), flagged for follow-up.
+
+Deprecated by construction — deleted along with the old dashboard: `grep -rn LEGACY-SUPPORT` finds every
+hook to cut.
