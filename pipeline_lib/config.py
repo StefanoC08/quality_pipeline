@@ -9,8 +9,8 @@ _repo_root = Path(__file__).resolve().parent.parent
 load_dotenv(dotenv_path=_repo_root / ".env")
 load_dotenv(dotenv_path=_repo_root / "folderpath.env.local", override=False)
 
-RAWDATA_ROOT_PATH = os.getenv("RAWDATA_ROOT_PATH", "C:\\rawdata")
-PIPELINE_ROOT_PATH = os.getenv("PIPELINE_ROOT_PATH", "C:\\quality_pipeline")
+RAWDATA_ROOT_PATH = os.getenv("RAWDATA_ROOT_PATH", "c:/quality_raw_data")
+PIPELINE_ROOT_PATH = os.getenv("PIPELINE_ROOT_PATH", "c:/quality_pipeline")
 
 # RawData Directory Tree
 """
@@ -205,7 +205,7 @@ DATASET_HEADER = {
 
 
 # Default Start Date for Data Processing (won't process data before this date)
-START_DATE_DEFAULT = "2025-07-01"
+START_DATE_DEFAULT = "2026-05-01"
 
 # Base Code Map
 BASE_CODE_MAP = {
