@@ -212,7 +212,7 @@ def _iter_market_files(weekdatestr, project_metadata, level):
 def _resolve_objective(project_id, market):
     """(objective_id, objective_name) for a market via the market->objective cache,
     case-insensitive on the market key. Unresolved -> objective_cache.UNMAPPED for both."""
-    import pipeline_lib.objective_cache as objective_cache
+    import pipeline_lib.lookups.objective_cache as objective_cache
 
     b_map = objective_cache.lookup_market_objectives(project_id)
     upper = {str(k).upper(): v for k, v in b_map.items()}
@@ -225,7 +225,7 @@ def _resolve_objective(project_id, market):
 def _resolve_target(project_id, objective_id, project_metadata):
     """Objective target (0-1) via objective_cache, falling back to the masterfile's
     project_target, else NA."""
-    import pipeline_lib.objective_cache as objective_cache
+    import pipeline_lib.lookups.objective_cache as objective_cache
 
     targets = objective_cache.lookup_objective_targets(project_id)
     target = targets.get(objective_id)

@@ -41,7 +41,7 @@ This repository provides a robust, script-driven pipeline for automating the tra
   - `rawdata_fetch.py` – Scans raw data folders, generates snapshots, and manages the snapshot queue.
   - `transform_rawdata.py` – Transforms enqueued raw data using project-specific logic.
   - `ql_sync.py` – Derives the QL level tables (label → job → contributor → objective → workflow → project) into `Data_Tables/`.
-  - `objective_cache.py` – Local SQLite cache of the Mode-sourced objective/market/target mappings.
+  - `lookups/objective_cache.py` – Local SQLite cache of the Mode-sourced objective/market/target mappings.
   - `sql/levels/` – DuckDB fact derivations (per base) and shared level projections + `runner.py`.
   - `powerbi.py` – Triggers Power BI dataset refresh via webhook.
   - `queues.py` – Implements CSV-based queue managers for tracking pipeline state.

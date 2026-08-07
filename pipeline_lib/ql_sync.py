@@ -28,7 +28,7 @@ import os
 import pandas as pd
 
 import pipeline_lib.config as cfg
-import pipeline_lib.objective_cache as objective_cache
+import pipeline_lib.lookups.objective_cache as objective_cache
 import pipeline_lib.pipeline_utils as pu
 from pipeline_lib.queues import TransformationQueueManager
 from pipeline_lib.sql.levels import runner

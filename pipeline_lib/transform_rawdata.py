@@ -7,7 +7,7 @@ import glob
 
 import pipeline_lib.pipeline_utils as pu
 import pipeline_lib.config as cfg
-import pipeline_lib.objective_cache as objective_cache
+import pipeline_lib.lookups.objective_cache as objective_cache
 from pipeline_lib.project_transformers.dispatcher import process_dataframe
 from pipeline_lib.queues import TransformationQueueManager
 from pipeline_lib.preaggregated_engine import process_preaggregated_item

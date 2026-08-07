@@ -6,7 +6,7 @@ Resolution order for each lookup:
      and retry.
   3. If still not found, return pd.NA.
 
-Mode access goes through pipeline_lib.mode_client (the single Mode REST client);
+Mode access goes through pipeline_lib.lookups.mode_client (the single Mode REST client);
 this module only owns the SQL, the on-disk cache and the lookup API.
 
 Required environment variables (read from .env by mode_client):
@@ -23,7 +23,7 @@ import os
 import pandas as pd
 
 from pipeline_lib.config import QUEUE_LOOKUP_CACHE_FILE_PATH
-from pipeline_lib.mode_client import ModeClient, ModeQueryError
+from pipeline_lib.lookups.mode_client import ModeClient, ModeQueryError
 from pipeline_lib.queues import FileLock
 
 logger = logging.getLogger(__name__)

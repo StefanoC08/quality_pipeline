@@ -41,7 +41,7 @@ Limits inherent to this source (documented inline where each field is computed):
 import numpy as np
 import pandas as pd
 
-import pipeline_lib.objective_cache as objective_cache
+import pipeline_lib.lookups.objective_cache as objective_cache
 
 # Shared between overall_stats (project grain) and rater_stats (contributor grain).
 QUESTION_AGREEMENT_COLUMNS = [

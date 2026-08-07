@@ -22,7 +22,7 @@ import duckdb
 import pandas as pd
 
 import pipeline_lib.config as cfg
-import pipeline_lib.objective_cache as objective_cache
+import pipeline_lib.lookups.objective_cache as objective_cache
 
 logger = logging.getLogger(__name__)
 

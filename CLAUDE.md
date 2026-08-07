@@ -217,7 +217,7 @@ All transformer output is reindexed to the fixed `EVAL_DTYPES` schema (`pipeline
 When adding an eval column it must be added there with an explicit dtype, never left to inference
 (absent columns otherwise infer float64-all-NaN and break multi-file DuckDB reads).
 
-**Objective/target lookup cache** (`objective_cache.py`): seven Mode-sourced mappings (project→objectives
+**Objective/target lookup cache** (`pipeline_lib/lookups/objective_cache.py`): seven Mode-sourced mappings (project→objectives
 registry, srt→cta, cta→assignments, queue→objective, market↔objective 1:1, objective→target,
 project→display name/codename). The 7th table (`project_registry`, `sql_file=project_registry.sql`) is
 what `ql_sync.write_ql_table` prefers for the QL ladder's `project_name` column (see above); its
@@ -260,8 +260,8 @@ change is needed when dropping in new SQL. DataFrame helpers
 `lookup_project_name()` is a plain scalar lookup (no DuckDB view) consumed directly by
 `ql_sync.write_ql_table`.
 
-**Mode Analytics client** (`mode_client.py`): THE single Mode implementation — `queue_lookup.py`,
-`project_lookup.py` and `objective_cache.py` are thin users (SQL + caching only, zero REST plumbing).
+**Mode Analytics client** (`pipeline_lib/lookups/mode_client.py`): THE single Mode implementation — `queue_lookup.py`,
+`project_lookup.py` and `objective_cache.py` (all three in `pipeline_lib/lookups/`) are thin users (SQL + caching only, zero REST plumbing).
 One report token and one set of credentials for the whole pipeline, from `.env`:
 `MODE_REPORT_TOKEN`, `MODE_USERNAME`, `MODE_PASSWORD` (the report needs ≥7 query slots — the objective
 cache uses indexes 0–6; the two lookups use slot 0). All disk-backed lookups are in-memory black boxes:
@@ -304,7 +304,7 @@ name, kept for compatibility), silently falling back to `sheet[0]`. Passing `she
 **Atomic parquet writes**: `.tmp` + `os.replace()` everywhere (eval and QL) so DuckDB multi-file reads
 never see a partially-written file.
 
-**Excel COM required for masterfile updates**: `project_lookup.py --project-sync` uses openpyxl
+**Excel COM required for masterfile updates**: `pipeline_lib/lookups/project_lookup.py --project-sync` uses openpyxl
 (read-only) then win32com (save) — openpyxl corrupts Excel's external data connections on save.
 Requires pywin32 + Excel on the machine.
 

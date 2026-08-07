@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 # Both files are loaded without override so whichever is already in the environment wins.
 load_dotenv(_REPO_ROOT / ".env", override=False)
 load_dotenv(_REPO_ROOT / "folderpath.env.local", override=False)

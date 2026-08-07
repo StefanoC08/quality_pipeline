@@ -55,9 +55,10 @@ quality_pipeline/
 │   ├── preaggregated_engine.py          # PREAGGREGATED-module dispatch (no granular data;
 │   │                                     # formerly aggregate_engine.py)
 │   ├── ql_sync.py                       # QL level-table materialisation (Data_Tables)
-│   ├── objective_cache.py               # Objective/market/target cache: durable CSVs on SharePoint,
-│   │                                     # derived local SQLite mirror (see CLAUDE.md)
-│   ├── mode_client.py                   # Canonical Mode Analytics REST client
+│   ├── lookups/
+│   │   ├── objective_cache.py           # Objective/market/target cache: durable CSVs on SharePoint,
+│   │   │                                 # derived local SQLite mirror (see CLAUDE.md)
+│   │   └── mode_client.py               # Canonical Mode Analytics REST client
 │   ├── powerbi.py                       # Power BI webhook trigger
 │   │
 │   ├── project_transformers/

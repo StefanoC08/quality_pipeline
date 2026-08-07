@@ -66,14 +66,14 @@ from pathlib import Path
 import pandas as pd
 
 import pipeline_lib.config as cfg
-from pipeline_lib.mode_client import ModeClient, ModeQueryError
+from pipeline_lib.lookups.mode_client import ModeClient, ModeQueryError
 
 logger = logging.getLogger(__name__)
 
 DB_PATH = cfg.CACHE_DB_PATH
 
 # Folder hosting the Mode Analytics queries that populate the cache.
-MODE_SQL_DIR = Path(__file__).resolve().parent / "sql" / "mode"
+MODE_SQL_DIR = Path(__file__).resolve().parent.parent / "sql" / "mode"
 
 # Durable CSV cache on the SharePoint-synced tree: one file per table below, plus a
 # manifest written last. Prefixed so they are visually distinct from queue_lookup_cache.csv

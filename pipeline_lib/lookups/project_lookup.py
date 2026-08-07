@@ -4,7 +4,7 @@ Queries dim_project for closed projects (account Appen), then flags matching
 rows in project_masterfile.xlsx as Deprecated by updating 'Integration Status'
 in place with openpyxl (cell-level, preserves all other formatting and sheets).
 
-Mode access goes through pipeline_lib.mode_client (the single Mode REST client, one
+Mode access goes through pipeline_lib.lookups.mode_client (the single Mode REST client, one
 MODE_REPORT_TOKEN + one MODE_USERNAME/MODE_PASSWORD from .env for the whole pipeline);
 this module only owns the SQL and the masterfile update.
 """
@@ -19,7 +19,7 @@ import pandas as pd
 from openpyxl import load_workbook
 
 from pipeline_lib.config import PROJECT_INFO_FILE_PATH
-from pipeline_lib.mode_client import ModeClient, ModeQueryError
+from pipeline_lib.lookups.mode_client import ModeClient, ModeQueryError
 
 try:
     import win32com.client as _win32

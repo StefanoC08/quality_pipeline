@@ -13,7 +13,7 @@ from pipeline_lib.config import DATASET_HEADER, DATA_LOG_DIR_PATH, START_DATE_DE
 from pipeline_lib.config import EVAL_DTYPES
 from pipeline_lib.config import SNAPSHOT_FILE_PATH
 from pipeline_lib.queues import SnapshotManager
-from pipeline_lib.queue_lookup import lookup_queue_names, lookup_queue_ids
+from pipeline_lib.lookups.queue_lookup import lookup_queue_names, lookup_queue_ids
 
 # --- Logger
 import logging

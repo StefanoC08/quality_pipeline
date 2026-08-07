@@ -3,11 +3,11 @@ import sys
 from pipeline_lib.logging_config import setup_logging
 import pipeline_lib.config as cfg
 import pipeline_lib.pipeline_utils as pu
-from pipeline_lib.objective_cache import objective_sync, cache_summary, ensure_local_cache
-from pipeline_lib.queue_lookup import refresh_queue_lookup_cache
+from pipeline_lib.lookups.objective_cache import objective_sync, cache_summary, ensure_local_cache
+from pipeline_lib.lookups.queue_lookup import refresh_queue_lookup_cache
 from pipeline_lib.powerbi import powerbi_refresh
 from pipeline_lib.pipeline_utils import cleanup_snapshot_queue
-from pipeline_lib.project_lookup import sync_project_statuses
+from pipeline_lib.lookups.project_lookup import sync_project_statuses
 
 # NOTE: rawdata_fetch / transform_rawdata / ql_sync are NOT imported at module level.
 # Each of those modules loads the masterfile Excel file (pu.load_project_info(...)) as a

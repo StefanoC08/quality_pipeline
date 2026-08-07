@@ -34,7 +34,7 @@ exact same collapsing rule the SQL level applies, arbitrary tie-break included.
 import numpy as np
 import pandas as pd
 
-import pipeline_lib.objective_cache as objective_cache
+import pipeline_lib.lookups.objective_cache as objective_cache
 
 WORKFLOW_COLUMN = "queue_name"  # this source's real rating queue - the resolver's signal
 RATER_COLUMN = "contrib_id"
