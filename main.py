@@ -152,7 +152,7 @@ def main():
         ql_success_count = ql_sync()
         # A successful AGGREGATE transform writes its report CSVs without touching the QL
         # stage, so transform successes alone also trigger the refresh.
-        #COMMENTATO DA STEFANO#powerbi_refresh() if ql_success_count > 0 or transform_success_count > 0 else print("Power BI refresh skipped due to no QL updates.")
+        powerbi_refresh() if ql_success_count > 0 or transform_success_count > 0 else print("Power BI refresh skipped due to no QL updates.")
         cleanup_snapshot_queue()
     elif args.snapshot:
         generate_rawdata_snapshot()
