@@ -203,7 +203,14 @@ Routing in `dispatcher.py` via the DSL's `module` key:
   (`preaggregated_engine.build_ladder()`): a level coarser than what's declared is derived — first
   offered to the module via the `CASCADE_LEVELS_HANDLED` opt-in protocol, else filled in by the generic
   `_rollup()` (summed additive counters, metric panel recomputed by `_recompute_metric_panel()`, mirrors
-  the four `level_*.sql` templates — see the cross-reference comments in those files); a level *finer*
+  the four `level_*.sql` templates — see the cross-reference comments in those files). **Job-grain-only
+  `multi` trap**: `_recompute_metric_panel()` mirrors the SQL rule exactly, and for base multi/ordm that
+  rule is label-based (`weight_correct/weight_total`) with NO job fallback — a source that only carries
+  job counters (all `labels_*`/`weight_*` NA) rolls up to `score`/`accuracy` NULL. The opt-in answer is
+  `preaggregated_engine.rollup_with_job_fallback()` (generic `_rollup` + fill NULL `score`/`accuracy`
+  with `jobs_correct/jobs_total`), called from `generate_report()` under `CASCADE_LEVELS_HANDLED` — the
+  three Churchill modules do exactly this for `objective`/`workflow`; do NOT "fix" this by patching
+  `_recompute_metric_panel`/the SQL templates (shared semantics) or by faking label counters. A level *finer*
   than every declared grain can't be derived and stays absent, logged once. `ql-project` is skipped with
   a warning whenever sibling segments are present (the SQL path's `ql_sync.process_ql_item` owns that
   level's cross-segment recompute). Every produced level — declared or rolled up — is written through

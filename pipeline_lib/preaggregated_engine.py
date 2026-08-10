@@ -36,10 +36,13 @@ CASCADE_LEVELS_HANDLED protocol: a reshape module MAY expose a module-level
 to compute itself rather than let the generic rollup handle, by also implementing
 generate_report() for those levels - called with `last_available` (the finest
 already-produced ladder DataFrame) as the `combined_df` argument, NOT raw source data.
-Absent attribute (the default - no module opts in today) or a level outside the set
-means "use the generic rollup" for that level. A module that does opt in may still
-decline case-by-case by raising NotImplementedError or ValueError from generate_report;
-the engine catches that and falls back to `_rollup()` rather than failing the item.
+Absent attribute (the default) or a level outside the set means "use the generic
+rollup" for that level. A module that does opt in may still decline case-by-case by
+raising NotImplementedError or ValueError from generate_report; the engine catches that
+and falls back to `_rollup()` rather than failing the item. Current opt-ins: the three
+Churchill modules (mod_a01Hs00001q1a2{uIAA,VIAQ,WIAQ}-0_*) claim "objective"/"workflow"
+and delegate straight to `rollup_with_job_fallback()` below - see that function's
+docstring for why base-"multi" projects with job-grain-only sources need it.
 
 `_rollup()` mirrors the shared shape of pipeline_lib/sql/levels/level_contributor.sql /
 level_objective.sql / level_workflow.sql / level_project.sql in Python: additive
@@ -654,4 +657,49 @@ def _rollup(df, from_level, to_level, project_metadata):
     if order:
         out = out.reindex(columns=list(order))
 
+    return out
+
+
+def rollup_with_job_fallback(df, from_level, to_level, project_metadata):
+    """`_rollup()` plus a job-based score/accuracy fallback, for reshape modules whose
+    source is job-grain only (jobs_total/jobs_correct populated, every label counter -
+    labels_*/weight_*/tp/fp/tn/fn - deliberately NA because the source has no per-label
+    breakdown and no confusion matrix).
+
+    Why it exists: `_recompute_metric_panel()` is a strict Python mirror of the
+    level_*.sql metric rule and must stay that way (a change there must be mirrored in
+    the SQL templates, which would alter the semantics for every project of that base).
+    That rule gives a job-based fallback - COALESCE(score_job, score_label) - to the
+    "halo"/"audit" bases only; for "multi"/"ordm", accuracy is weight_correct/
+    weight_total with NO fallback. A base-"multi" project whose preaggregated source
+    never carries weight counters (e.g. the three Churchill double-review-agreement
+    feeds) therefore rolls up to accuracy=NULL and score=NULL at every derived level,
+    even though jobs_correct/jobs_total summed perfectly well.
+
+    This function is the OPT-IN answer: it runs the generic `_rollup()` unchanged
+    (grouping, additive counters, exact nunique() distincts, raters_above_target,
+    column order - everything stays identical to the SQL contract), then fills
+    accuracy/score - and only where they came out NULL - with
+    jobs_correct/jobs_total. Semantics: at such a module's declared grain,
+    score == accuracy is *defined* as the jobs-weighted mean of the source agreement
+    rates (see e.g. the Churchill modules' _generate_contributor); the summed-counter
+    ratio sum(jobs_correct)/sum(jobs_total) is exactly that same mean propagated to the
+    coarser grain, so no new metric is being invented. `score` is filled alongside
+    `accuracy` (not routed through _METRIC_ALIASES) because for a job-grain-only source
+    every named metric other than accuracy is not computable (NA panel columns) - the
+    job ratio is the only value `score` could honestly take, matching the
+    score == accuracy convention those modules already apply at their declared grains.
+
+    Intended to be called from generate_report() under the CASCADE_LEVELS_HANDLED
+    protocol (module docstring above): `df` is the finest already-produced ladder
+    DataFrame, NOT raw source data. Do NOT use it for sources that do carry real label
+    counters - there the generic `_rollup()` already produces the correct panel, and
+    the fallback would only mask a genuine upstream data problem.
+    """
+    out = _rollup(df, from_level, to_level, project_metadata)
+    job_ratio = _safe_ratio(out["jobs_correct"], out["jobs_total"])
+    # fillna, never overwrite: a non-NULL panel value means the label counters existed
+    # after all, and the _recompute_metric_panel result is then the authoritative one.
+    out["accuracy"] = pd.to_numeric(out["accuracy"], errors="coerce").fillna(job_ratio)
+    out["score"] = pd.to_numeric(out["score"], errors="coerce").fillna(job_ratio)
     return out

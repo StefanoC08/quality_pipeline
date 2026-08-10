@@ -16,10 +16,17 @@ of each function):
     for the closed week) - one row of project-wide totals with the same 5
     question_*_agreement columns plus total_reviews/double_reviews.
 
-The "objective"/"workflow" QL levels are NOT produced by this module - they are derived
-in cascade by the QL engine from the "contributor" grain. `smr-workflow` /
-`smr-rater-label` / `uqv2-quality-rater` (the pre-QL legacy levels) are gone with no
-replacement; `smr-rater-label` in particular is retired without a successor level.
+The "objective"/"workflow" QL levels are never declared source grains here - they are
+derived in cascade from the "contributor" grain. This module opts into the engine's
+CASCADE_LEVELS_HANDLED protocol for both (see the constant below): the derivation is
+still the engine's own rollup, but through
+`preaggregated_engine.rollup_with_job_fallback()`, because this project's base is
+"multi" and the generic rollup's metric rule for that base (accuracy =
+weight_correct/weight_total, NO job-based fallback - the exact level_*.sql rule) would
+leave score/accuracy NULL at every derived level: this source carries job counts only,
+never label/weight counters. `smr-workflow` / `smr-rater-label` / `uqv2-quality-rater`
+(the pre-QL legacy levels) are gone with no replacement; `smr-rater-label` in
+particular is retired without a successor level.
 
 Limits inherent to this source (documented inline where each field is computed):
   - No job-id column: a real distinct-job count is not available, so `jobs_distinct`
@@ -42,6 +49,14 @@ import numpy as np
 import pandas as pd
 
 import pipeline_lib.lookups.objective_cache as objective_cache
+import pipeline_lib.preaggregated_engine as preaggregated_engine
+
+# Opt-in to the engine's CASCADE_LEVELS_HANDLED protocol (see the module docstring
+# above and preaggregated_engine's): "objective" and "workflow" stay engine-derived,
+# but via rollup_with_job_fallback() so the metric panel doesn't come out NULL on this
+# job-grain-only, base-"multi" source. generate_report() receives the finest
+# already-produced ladder DataFrame for these levels, not raw source data.
+CASCADE_LEVELS_HANDLED = frozenset({"objective", "workflow"})
 
 # Shared between overall_stats (project grain) and rater_stats (contributor grain).
 QUESTION_AGREEMENT_COLUMNS = [
@@ -281,8 +296,19 @@ def generate_report(level, combined_df, weekdatestr, project_metadata):
         return _generate_contributor(combined_df, weekdatestr, project_metadata)
     if level == "project":
         return _generate_project(combined_df, weekdatestr, project_metadata)
+    if level in CASCADE_LEVELS_HANDLED:
+        # Cascade call, not a declared source grain: combined_df is the finest
+        # already-produced ladder DataFrame (build_ladder walks the levels in order,
+        # so it's the "contributor" rows when deriving "objective" and the just-derived
+        # "objective" rows when deriving "workflow"). Raising here would make the
+        # engine fall back to the generic _rollup() - i.e. back to the NULL panel.
+        from_level = "contributor" if level == "objective" else "objective"
+        return preaggregated_engine.rollup_with_job_fallback(
+            combined_df, from_level, level, project_metadata
+        )
     raise NotImplementedError(
         f"AGGREGATE level '{level}' is not produced by this module for "
         f"{project_metadata.get('project_id')}; only 'contributor' and 'project' are "
-        "source grains here - 'objective'/'workflow' are derived by the QL engine."
+        "source grains here - 'objective'/'workflow' are engine-derived (see "
+        "CASCADE_LEVELS_HANDLED above)."
     )
