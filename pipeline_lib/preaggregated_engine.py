@@ -696,7 +696,11 @@ def _rollup(df, from_level, to_level, project_metadata):
             def _raters_above(s):
                 if s.isna().all():
                     return pd.NA
-                return int(s.fillna(False).sum())
+                # s is object-dtype (True/False/pd.NA): count True, NA counts as
+                # False. dropna().astype(bool) avoids the pandas FutureWarning that
+                # .fillna(False) raises on object-dtype arrays (downcasting on fillna
+                # is deprecated) without changing the count.
+                return int(s.dropna().astype(bool).sum())
 
             out["raters_above_target"] = grouped["is_above_target"].agg(_raters_above).reset_index(drop=True)
             out["raters_evaluated"] = grouped.size().reset_index(drop=True)
