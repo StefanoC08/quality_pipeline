@@ -86,6 +86,8 @@ PROJECT_COLUMNS = [
     "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
     "weight_total", "weight_correct", "jobs_total", "jobs_correct",
     "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
+    "project_objective_target", "raters_above_target", "raters_evaluated",
+    "pct_raters_above_target",
     "pipeline_base", "pipeline_metric",
 ]
 
@@ -282,6 +284,15 @@ def _generate_project(combined_df, weekdatestr, project_metadata):
         "f1": pd.NA,
         "exact_agreement": pd.NA,
         "relative_agreement": pd.NA,
+        # Not computable from this source: the weekly overall_stats file is a single
+        # project-wide total with no per-objective or per-rater breakdown at all.
+        # preaggregated_engine.build_ladder() backfills these 4 columns from the
+        # cascaded "workflow" level (numerically equivalent for a single-segment
+        # project, which is the only case this module ever writes ql-project for).
+        "project_objective_target": pd.NA,
+        "raters_above_target": pd.NA,
+        "raters_evaluated": pd.NA,
+        "pct_raters_above_target": pd.NA,
         "pipeline_base": project_metadata.get("project_base"),
         "pipeline_metric": project_metadata.get("project_metric"),
     }

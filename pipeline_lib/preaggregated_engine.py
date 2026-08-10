@@ -60,7 +60,12 @@ ql-project guard: before deriving/writing "project", the caller checks
 ql_sync.sibling_project_ids(project_id) - if it returns more than [project_id], the
 level is skipped with a warning (the SQL path, ql_sync.process_ql_item, recomputes this
 level from every sibling segment on its own schedule; a PREAGGREGATED write here would
-race it on the same shared file).
+race it on the same shared file). Since that guard makes "project" single-segment
+whenever it IS written here, build_ladder() also backfills
+project_objective_target/raters_above_target/raters_evaluated/pct_raters_above_target
+from the cascaded "workflow" row onto a *declared* "project" row when a reshape module
+couldn't compute them itself (e.g. the Churchill modules' weekly project-grain source
+has no per-objective/per-rater breakdown) - see the dedicated block in build_ladder().
 
 Re-running with more source files present simply overwrites the output with an updated
 aggregate; there is no notion of a partially-complete transform for this module. The
@@ -129,6 +134,17 @@ ROLLUP_BOOL_OR_COLUMNS = {
     "objective": ("market_overridden",),
 }
 
+# project_objective_target at "workflow"/"project" grain: a workflow (segment) or a
+# whole project spans multiple objectives with potentially different targets, so
+# "first non-null" (_first_notna, used by ROLLUP_CARRY_COLUMNS above at the
+# "objective" grain, where the group IS a single objective) would be an arbitrary pick
+# here. MAX() is the chosen rule instead (explicit user requirement) and must stay
+# mirrored in level_workflow.sql / level_project.sql's own MAX(project_objective_target).
+ROLLUP_MAX_COLUMNS = {
+    "workflow": ("project_objective_target",),
+    "project": ("project_objective_target",),
+}
+
 # Columns that exist in a level's schema but that the engine deliberately does NOT
 # derive during a rollup (per design: is_above_target at the contributor grain is the
 # reshape module's responsibility, never recomputed generically here - only
@@ -185,6 +201,8 @@ LEVEL_COLUMN_ORDER = {
         "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
         "weight_total", "weight_correct", "jobs_total", "jobs_correct",
         "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
+        "project_objective_target", "raters_above_target", "raters_evaluated",
+        "pct_raters_above_target",
         "pipeline_base", "pipeline_metric",
     ),
     "project": (
@@ -194,6 +212,8 @@ LEVEL_COLUMN_ORDER = {
         "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
         "weight_total", "weight_correct", "jobs_total", "jobs_correct",
         "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
+        "project_objective_target", "raters_above_target", "raters_evaluated",
+        "pct_raters_above_target",
         "pipeline_base", "pipeline_metric",
     ),
 }
@@ -403,6 +423,11 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
     Returns (ladder, origins):
       ladder  = {level: DataFrame} for every level actually produced (declared + derived)
       origins = {level: "preaggregated" | "preaggregated_rollup"}
+
+    Also backfills project_objective_target/raters_above_target/raters_evaluated/
+    pct_raters_above_target onto a *declared* "project" level from the cascaded
+    "workflow" level when the module couldn't compute them itself (see the dedicated
+    block below the main loop for why - single-segment equivalence).
     """
     ladder = {}
     origins = {}
@@ -453,6 +478,36 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
             "source_grain and cannot be derived by rolling up - staying absent for "
             "this item", project_id, data_week_str, below_grain,
         )
+
+    # Declared-"project"-grain backfill: a reshape module that declares "project" as its
+    # own source grain (e.g. the three Churchill modules, whose weekly overall-stats file
+    # is a single project-wide total with no per-objective/per-rater breakdown at all)
+    # cannot compute project_objective_target/raters_above_target/raters_evaluated/
+    # pct_raters_above_target from that source - those land as explicit NA in the
+    # module's own PROJECT_COLUMNS output (see e.g. _generate_project() in the Churchill
+    # modules). "project" is only ever written here for a single-segment project (the
+    # sibling guard in process_preaggregated_item skips ql-project otherwise), which
+    # means the cascaded "workflow" row (the segment) and "project" row (the whole
+    # project) describe the exact same population for these 4 columns - so backfill from
+    # workflow instead of duplicating this logic in every reshape module. Never
+    # overwrites a value the module actually declared (only fills where absent/NA).
+    backfill_cols = (
+        "project_objective_target", "raters_above_target", "raters_evaluated",
+        "pct_raters_above_target",
+    )
+    if "project" in declared and "workflow" in ladder:
+        workflow_df = ladder["workflow"]
+        project_df = ladder["project"]
+        if len(workflow_df) == 1 and len(project_df) >= 1:
+            workflow_row = workflow_df.iloc[0]
+            for col in backfill_cols:
+                if col not in project_df.columns:
+                    project_df[col] = pd.NA
+                if col in workflow_df.columns:
+                    missing = project_df[col].isna()
+                    if missing.any():
+                        project_df.loc[missing, col] = workflow_row[col]
+            ladder["project"] = project_df
 
     return ladder, origins
 
@@ -574,6 +629,14 @@ def _rollup(df, from_level, to_level, project_metadata):
     for col in ROLLUP_CARRY_COLUMNS.get(to_level, ()):
         if col in df.columns:
             out[col] = grouped[col].agg(_first_notna)
+
+    # --- project_objective_target at workflow/project grain: MAX(), not first-non-null -
+    #     see ROLLUP_MAX_COLUMNS above for why (multiple objectives, multiple targets,
+    #     no arbitrary pick). pandas .max() already skips NaN; an all-NaN group stays NaN. ---
+    for col in ROLLUP_MAX_COLUMNS.get(to_level, ()):
+        if col in df.columns:
+            out[col] = grouped[col].max()
+
     for col in ROLLUP_BOOL_OR_COLUMNS.get(to_level, ()):
         if col in df.columns:
             out[col] = grouped[col].agg(lambda s: bool(s.fillna(False).any()))
@@ -639,6 +702,35 @@ def _rollup(df, from_level, to_level, project_metadata):
             out["raters_evaluated"] = grouped.size().reset_index(drop=True)
             out["pct_raters_above_target"] = [
                 (float(above) / evaluated) if pd.notna(above) and evaluated else pd.NA
+                for above, evaluated in zip(out["raters_above_target"], out["raters_evaluated"])
+            ]
+        else:
+            out["raters_above_target"] = pd.NA
+            out["raters_evaluated"] = pd.NA
+            out["pct_raters_above_target"] = pd.NA
+    elif to_level in ("workflow", "project"):
+        # workflow/project grain: raters_above_target/raters_evaluated are SUMMED from
+        # the level immediately below (objective->workflow, workflow->project already
+        # carries them forward the same way), not recomputed from is_above_target - that
+        # column doesn't exist at these coarser grains. This deliberately deviates from
+        # the non-additivity invariant documented in
+        # docs/project-objective-plan.md ~L341-343 ("raters_above_target non e'
+        # additivo: un contributor su piu' objective viene contato piu' volte") - an
+        # explicit user requirement for these two levels specifically. The absolute
+        # counts can therefore overestimate when the same rater spans more than one
+        # objective/workflow, exactly the same documented trade-off already accepted for
+        # SUMMABLE_DISTINCT_COUNTERS above (jobs_distinct, auditors_distinct, ...).
+        # pct_raters_above_target, being a ratio of the two summed counts, still lands in
+        # [0, 1] regardless of the overestimate.
+        if "raters_above_target" in df.columns and "raters_evaluated" in df.columns:
+            out["raters_above_target"] = (
+                grouped["raters_above_target"].agg(lambda s: s.sum(min_count=1)).reset_index(drop=True)
+            )
+            out["raters_evaluated"] = (
+                grouped["raters_evaluated"].agg(lambda s: s.sum(min_count=1)).reset_index(drop=True)
+            )
+            out["pct_raters_above_target"] = [
+                (float(above) / evaluated) if pd.notna(above) and pd.notna(evaluated) and evaluated else pd.NA
                 for above, evaluated in zip(out["raters_above_target"], out["raters_evaluated"])
             ]
         else:

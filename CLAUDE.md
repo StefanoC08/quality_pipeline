@@ -362,7 +362,19 @@ this domain now includes the bare `'exact'`/`'relative'` convenience aliases the
 accepts, so they no longer warn spuriously. `is_above_target` (level_contributor), and `rater_score`/
 `raters_above_target`/`pct_raters_above_target` (level_objective's internal per-rater rollup)
 follow the same primary-metric selection as `score` — they are NOT still hardcoded to
-accuracy/agreement. The PREAGGREGATED Teapot module (`mod_a01TR00000hKP4qYAG-1_Teapot.py`) hand-builds
+accuracy/agreement. **The target panel extends to levels 5–6** (2026-08): `ql-workflow` and
+`ql-project` carry `project_objective_target` = MAX of the per-objective resolved targets in scope
+(target is per-objective; objective is not a key at these grains), plus `raters_above_target`/
+`raters_evaluated` = SUM of the per-objective counts and `pct_raters_above_target` = above/evaluated —
+all four sit between `relative_agreement` and `pipeline_base`. The SUM deliberately deviates from the
+non-additivity note in docs/project-objective-plan.md (a rater spanning objectives is counted once per
+objective at BOTH numerator and denominator — absolute counts can overstate headcount, pct stays in
+[0,1]; same accepted trade-off as `SUMMABLE_DISTINCT_COUNTERS`). An objective with no resolved target
+contributes raters to the denominator but NULL to the numerator (SUM skips it). The PREAGGREGATED
+mirror: `ROLLUP_MAX_COLUMNS` + the workflow/project raters branch in `_rollup()`, plus a
+`build_ladder()` backfill that copies the 4 columns from the cascaded workflow row onto a *declared*
+project row that couldn't compute them (Churchill's weekly overall-stats source; single-segment
+equivalence guaranteed by the ql-project sibling guard). The PREAGGREGATED Teapot module (`mod_a01TR00000hKP4qYAG-1_Teapot.py`) hand-builds
 `ql-contributor`/`ql-objective` rows and must match this panel column-for-column (its `score`==
 `accuracy` always, since its only source data is job-grain pass/fail and its masterfile
 `_project_metric` is `Accuracy`; `precision`/`recall`/`f1`/`exact_agreement`/`relative_agreement` are
