@@ -22,13 +22,23 @@ Le due tab producono due livelli della QL ladder (non piu' un solo `smr-workflow
   - "contributor": dal tab qa_report, una riga per (file/market, annotator_id) - il grano
     piu' fine disponibile in questa sorgente.
   - "objective": dal tab Overview, una riga per file/market (il tab e' gia' aggregato al
-    livello auditor_organization/batch, quindi qui non c'e' grano contributor - le colonne
-    rater-derived (raters_above_target/raters_evaluated/pct_raters_above_target) restano
-    NA per design, non 0: uno zero sarebbe indistinguibile da "nessun rater sopra target").
+    livello auditor_organization/batch, quindi le colonne core score/jobs_* vengono da
+    li'). Le tre colonne rater-derived (raters_above_target/raters_evaluated/
+    pct_raters_above_target) NON vengono pero' dall'Overview, che non ha grano
+    contributor: sono calcolate dal tab qa_report dello STESSO workbook, con lo stesso
+    filtro facebook e lo stesso raggruppamento per annotator_id usato per "contributor"
+    (helper condiviso `_rater_grouped_stats`) - cosi' il cascade dell'engine verso
+    ql-workflow (SUM per-objective, vedi preaggregated_engine._rollup) le propaga invece
+    di sommare NA per ogni riga objective. Se per quel file il tab qa_report manca, non e'
+    leggibile, o gli manca una colonna richiesta, le tre colonne restano NA con un [WARN]
+    (mai 0: uno zero sarebbe indistinguibile da "nessun rater sopra target") - la riga
+    Overview resta comunque valida per le altre colonne.
 
 Consistenza tra i due tab, verificata sul dato reale (EN_IN, WE 2026.07.31): 289 righe
 facebook nel qa_report (280 'Audit Approved', 9 'Audit Rejected', 20 annotator_id distinti)
-== la riga facebook di Overview (total_audits=289, audits_passed=280).
+== la riga facebook di Overview (total_audits=289, audits_passed=280) - lo stesso universo
+di audit che rende raters_evaluated (dal qa_report) e jobs_total/jobs_correct
+(dall'Overview) confrontabili sulla stessa riga objective.
 
 Il market NON e' presente come colonna nei dati - va ricavato dal nome file: il token tra
 il prefisso fisso "Search_Component_Page_Quality_" e il primo spazio, con '_' sostituito
@@ -245,73 +255,112 @@ def _identity_columns(weekdatestr, project_metadata):
     }
 
 
+def _rater_grouped_stats(path, project_id, target):
+    """Contributor grain shared by `_generate_contributor` and `_generate_objective`:
+    reads the qa_report tab for `path`, keeps facebook rows, groups by annotator_id and
+    returns one dict per rater (annotator_id, jobs_distinct, auditors_distinct,
+    jobs_total, jobs_correct, score, is_above_target) evaluated against `target`.
+
+    Returns None (after printing a [WARN]) if the qa_report tab is missing, unreadable,
+    or lacks a required column - the caller decides what that means for its own level
+    (skip the file entirely for contributor; fall back to NA for objective's rater-derived
+    columns while keeping the rest of the Overview-derived row).
+    """
+    try:
+        qa = _read_qa_report(path)
+    except Exception as e:
+        print(f"[WARN] {project_id}: skip file {os.path.basename(path)}: {e}")
+        return None
+
+    for col in ("annotator_id", "auditor_id", "audit_status", "instance_id"):
+        if col not in qa.columns:
+            print(f"[WARN] {project_id}: colonna '{col}' assente in {os.path.basename(path)} - skip file")
+            return None
+
+    fb = qa[qa["auditor_organization"].map(_norm) == AUDITOR_ORG_KEEP] if "auditor_organization" in qa.columns else qa.iloc[0:0]
+
+    has_target = target is not None and target is not pd.NA
+    rows = []
+    for annotator_id, grp in fb.groupby("annotator_id", dropna=False):
+        jobs_total = len(grp)
+        jobs_correct = int((grp["audit_status"].map(_norm) == "audit approved").sum())
+        score = (jobs_correct / jobs_total) if jobs_total else None
+        is_above_target = (score >= target) if (score is not None and has_target) else pd.NA
+        rows.append({
+            "annotator_id": annotator_id,
+            "jobs_distinct": grp["instance_id"].nunique(),
+            "auditors_distinct": grp["auditor_id"].nunique(),
+            "jobs_total": jobs_total,
+            "jobs_correct": jobs_correct,
+            "score": score,
+            "is_above_target": is_above_target,
+        })
+    return rows
+
+
+def _raters_above_from_rows(rater_rows):
+    """Mirrors preaggregated_engine._rollup's `_raters_above` aggregation: NA when every
+    rater's is_above_target is NA (including the empty-list case), else the count of
+    raters strictly resolved True (NA treated as not-above, same as the engine's
+    `s.dropna().astype(bool).sum()`)."""
+    vals = [r["is_above_target"] for r in rater_rows]
+    if not vals or all(pd.isna(v) for v in vals):
+        return pd.NA
+    return int(sum(1 for v in vals if pd.notna(v) and bool(v)))
+
+
 def _generate_contributor(weekdatestr, project_metadata):
     project_id = project_metadata["project_id"]
     identity = _identity_columns(weekdatestr, project_metadata)
 
     rows = []
     for path, market in _iter_market_files(weekdatestr, project_metadata, "contributor"):
-        try:
-            qa = _read_qa_report(path)
-        except Exception as e:
-            print(f"[WARN] {project_id}: skip file {os.path.basename(path)}: {e}")
+        obj_id, obj_name = _resolve_objective(project_id, market)
+        target = _resolve_target(project_id, obj_id, project_metadata)
+
+        rater_rows = _rater_grouped_stats(path, project_id, target)
+        if rater_rows is None:
             continue
 
-        for col in ("annotator_id", "auditor_id", "audit_status", "instance_id"):
-            if col not in qa.columns:
-                print(f"[WARN] {project_id}: colonna '{col}' assente in {os.path.basename(path)} - skip file")
-                break
-        else:
-            fb = qa[qa["auditor_organization"].map(_norm) == AUDITOR_ORG_KEEP] if "auditor_organization" in qa.columns else qa.iloc[0:0]
-
-            obj_id, obj_name = _resolve_objective(project_id, market)
-            target = _resolve_target(project_id, obj_id, project_metadata)
-
-            has_target = target is not None and target is not pd.NA
-            for annotator_id, grp in fb.groupby("annotator_id", dropna=False):
-                jobs_total = len(grp)
-                jobs_correct = int((grp["audit_status"].map(_norm) == "audit approved").sum())
-                score = (jobs_correct / jobs_total) if jobs_total else None
-                is_above_target = (score >= target) if (score is not None and has_target) else pd.NA
-
-                row = dict(identity)
-                row.update({
-                    "rater_id": str(annotator_id),
-                    "project_objective_id": obj_id,
-                    "project_objective_name": obj_name,
-                    "market": market,
-                    "market_overridden": False,
-                    "jobs_distinct": grp["instance_id"].nunique(),
-                    "auditors_distinct": grp["auditor_id"].nunique(),
-                    "audit_queues_distinct": pd.NA,
-                    "rating_queues_distinct": pd.NA,
-                    "labels_total": pd.NA,
-                    "labels_correct": pd.NA,
-                    "tp": pd.NA, "fp": pd.NA, "tn": pd.NA, "fn": pd.NA,
-                    "labels_exact": pd.NA,
-                    "labels_relative": pd.NA,
-                    "weight_total": pd.NA,
-                    "weight_correct": pd.NA,
-                    "jobs_total": jobs_total,
-                    "jobs_correct": jobs_correct,
-                    # score/accuracy: this source has only job-grain pass/fail data (no
-                    # labels_exact/tp/fp/fn), so score == accuracy == the job pass rate
-                    # regardless of pipeline_metric - verified against the masterfile:
-                    # this project's _project_metric is "Accuracy", which is exactly the
-                    # level_contributor.sql CASE's ELSE (accuracy) branch for base='audit'.
-                    # precision/recall/f1/exact_agreement/relative_agreement are simply not
-                    # computable from this source (NA, not 0 - "not computed" != "zero").
-                    "score": score,
-                    "accuracy": score,
-                    "precision": pd.NA,
-                    "recall": pd.NA,
-                    "f1": pd.NA,
-                    "exact_agreement": pd.NA,
-                    "relative_agreement": pd.NA,
-                    "project_objective_target": target,
-                    "is_above_target": is_above_target,
-                })
-                rows.append(row)
+        for r in rater_rows:
+            row = dict(identity)
+            row.update({
+                "rater_id": str(r["annotator_id"]),
+                "project_objective_id": obj_id,
+                "project_objective_name": obj_name,
+                "market": market,
+                "market_overridden": False,
+                "jobs_distinct": r["jobs_distinct"],
+                "auditors_distinct": r["auditors_distinct"],
+                "audit_queues_distinct": pd.NA,
+                "rating_queues_distinct": pd.NA,
+                "labels_total": pd.NA,
+                "labels_correct": pd.NA,
+                "tp": pd.NA, "fp": pd.NA, "tn": pd.NA, "fn": pd.NA,
+                "labels_exact": pd.NA,
+                "labels_relative": pd.NA,
+                "weight_total": pd.NA,
+                "weight_correct": pd.NA,
+                "jobs_total": r["jobs_total"],
+                "jobs_correct": r["jobs_correct"],
+                # score/accuracy: this source has only job-grain pass/fail data (no
+                # labels_exact/tp/fp/fn), so score == accuracy == the job pass rate
+                # regardless of pipeline_metric - verified against the masterfile:
+                # this project's _project_metric is "Accuracy", which is exactly the
+                # level_contributor.sql CASE's ELSE (accuracy) branch for base='audit'.
+                # precision/recall/f1/exact_agreement/relative_agreement are simply not
+                # computable from this source (NA, not 0 - "not computed" != "zero").
+                "score": r["score"],
+                "accuracy": r["score"],
+                "precision": pd.NA,
+                "recall": pd.NA,
+                "f1": pd.NA,
+                "exact_agreement": pd.NA,
+                "relative_agreement": pd.NA,
+                "project_objective_target": target,
+                "is_above_target": r["is_above_target"],
+            })
+            rows.append(row)
 
     if not rows:
         return pd.DataFrame(columns=CONTRIBUTOR_COLUMNS)
@@ -339,6 +388,34 @@ def _generate_objective(weekdatestr, project_metadata):
         obj_id, obj_name = _resolve_objective(project_id, market)
         target = _resolve_target(project_id, obj_id, project_metadata)
         score = stats["pass_rate"]
+
+        # raters_above_target/raters_evaluated/pct_raters_above_target: no contributor
+        # grain in Overview, so these come from the qa_report tab of this SAME workbook
+        # (same facebook filter + annotator_id grouping as _generate_contributor, via the
+        # shared _rater_grouped_stats helper) - not from Overview. raters_evaluated is the
+        # rater headcount regardless of target resolution (mirrors level_objective.sql's
+        # COUNT(DISTINCT rater_id) / preaggregated_engine._rollup's grouped.size()); NA
+        # propagates only into raters_above_target/pct when the target itself doesn't
+        # resolve (is_above_target is NA for every rater in that case, since target is
+        # uniform across all raters of a given file/market).
+        rater_rows = _rater_grouped_stats(path, project_id, target)
+        if rater_rows is None:
+            print(
+                f"[WARN] {project_id}: raters_above_target/raters_evaluated/"
+                f"pct_raters_above_target NA per {os.path.basename(path)} "
+                "(qa_report non disponibile o colonna richiesta mancante)"
+            )
+            raters_above_target = pd.NA
+            raters_evaluated = pd.NA
+            pct_raters_above_target = pd.NA
+        else:
+            raters_evaluated = len(rater_rows)
+            raters_above_target = _raters_above_from_rows(rater_rows)
+            pct_raters_above_target = (
+                float(raters_above_target) / raters_evaluated
+                if pd.notna(raters_above_target) and raters_evaluated
+                else pd.NA
+            )
 
         row = dict(identity)
         row.update({
@@ -370,12 +447,14 @@ def _generate_objective(weekdatestr, project_metadata):
             "exact_agreement": pd.NA,
             "relative_agreement": pd.NA,
             "project_objective_target": target,
-            # This level is built from the Overview tab only - no contributor grain here,
-            # and NA-not-zero is a hard design rule (a 0 would read as "no rater above
-            # target" rather than "not computable at this grain").
-            "raters_above_target": pd.NA,
-            "raters_evaluated": pd.NA,
-            "pct_raters_above_target": pd.NA,
+            # See the comment above where these three are computed - sourced from
+            # qa_report's contributor grain, not from Overview. NA-not-zero is a hard
+            # design rule (a 0 would read as "no rater above target" rather than "not
+            # computable"), preserved both when the target doesn't resolve and when
+            # qa_report itself is unavailable for this file.
+            "raters_above_target": raters_above_target,
+            "raters_evaluated": raters_evaluated,
+            "pct_raters_above_target": pct_raters_above_target,
         })
         rows.append(row)
 
