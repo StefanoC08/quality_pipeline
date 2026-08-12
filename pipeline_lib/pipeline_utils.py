@@ -27,6 +27,7 @@ KNOWN_PROJECT_METRICS = {
     "accuracy", "agreement", "f1", "precision", "recall",
     "exact agreement", "relative agreement",
     "exact", "relative",  # short aliases accepted by the same SQL CASE (level_*.sql)
+    "f1-score", "f1 score",  # common masterfile spelling, also aliased in the SQL CASE
 }
 
 

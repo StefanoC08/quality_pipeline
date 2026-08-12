@@ -200,7 +200,8 @@ class TransformationQueueManager:
             'transform_info',
             'output_filenames',
             'content_weeks',
-            'ql_sync'      # QL table ladder tracking: "" | true | failed | no_parquet | aggregate | skipped_backfill
+            'ql_sync',     # QL table ladder tracking: "" | true | failed | no_parquet | aggregate | skipped_backfill
+            'ingestion_report'  # full text of the *_report_<ts>.txt written next to the raw file
         ]
 
     def _clean_columns(self, df):
@@ -360,7 +361,12 @@ class TransformationQueueManager:
                 for key, value in updates.items():
                     if key not in df.columns:
                         raise ValueError(f"Column '{key}' not found in the table.")
-                    df.loc[df["item_id"] == record_id, key] = str(value)
+                    # NUL bytes make the stdlib csv module raise on write/read (e.g. a
+                    # freeform ingestion_report string) - strip them, same convention as
+                    # SnapshotManager.add_snapshot. Comma/quote/newline-safety is already
+                    # handled by pandas' own CSV quoting on the to_csv() call below.
+                    clean_value = str(value).replace('\x00', '')
+                    df.loc[df["item_id"] == record_id, key] = clean_value
 
             df = self._clean_columns(df)
             df.to_csv(self.filepath, index=False)

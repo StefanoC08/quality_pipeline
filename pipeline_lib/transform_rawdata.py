@@ -316,7 +316,7 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
     with open(report_file_path, "w") as report_file:
         report_file.write(str(text))
 
-    pass
+    return text
 
 
 # --- Objective freezing (project-objective-plan.md §3.1 / §4.3)
@@ -581,7 +581,7 @@ def process_item(item):
     if module == "PREAGGREGATED":
         result, process_item_dict = process_preaggregated_item(item, project_metadata)
 
-        generate_report(
+        report_text = generate_report(
             folder=pu.get_week_folder(data_week, project_id, RAWDATA_BASE_DIR)["path"],
             rawfile=raw_filename,
             ingestion_result=result,
@@ -597,6 +597,7 @@ def process_item(item):
             "transform_info": process_item_dict.get("transform_info"),
             "content_weeks": process_item_dict.get("content_weeks", ""),
             "output_filenames": process_item_dict.get("output_filenames", ""),
+            "ingestion_report": report_text,
             # No parquet ever exists for PREAGGREGATED items: pre-mark them so the QL
             # stage doesn't churn on them every run (they enter the ladder in a later
             # phase). Marker value stays "aggregate" - queues.py/the CSV column are out
@@ -620,7 +621,7 @@ def process_item(item):
     result, process_file_dict = process_file(raw_file_path, project_metadata, data_week)
 
     # Generate ingest report
-    generate_report(
+    report_text = generate_report(
             folder=raw_file_folder,
             rawfile=raw_filename,
             ingestion_result=result,
@@ -652,6 +653,7 @@ def process_item(item):
         "transform_info"    : process_file_dict.get("transform_info"),
         "content_weeks"     : process_file_dict.get("content_weeks", ""),
         "output_filenames"  : process_file_dict.get("output_filenames", ""),
+        "ingestion_report"  : report_text,
     }
 
     return result, process_item_dict
@@ -702,7 +704,8 @@ def transform_enqueued_items():
         updates = {
             "output_filenames": json.dumps(output_filenames),
             "content_weeks": json.dumps(content_weeks),
-            "transform_info": json.dumps(transform_info)
+            "transform_info": json.dumps(transform_info),
+            "ingestion_report": process_dict.get("ingestion_report", "") or "",
         }
         if ql_sync:
             updates["ql_sync"] = ql_sync
