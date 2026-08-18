@@ -6,7 +6,7 @@ project_lookup.py and objective_cache.py are thin users. One report
 (MODE_REPORT_TOKEN) and one set of credentials (MODE_USERNAME/MODE_PASSWORD),
 all from .env; callers pick their query slot via query_index.
 
-Environment variables (read from .env, or the legacy folderpath.env.local as fallback):
+Environment variables (read from .env):
   MODE_USERNAME, MODE_PASSWORD
 Optional:
   MODE_WORKSPACE  (default: 'crowdflower')
@@ -27,9 +27,8 @@ from dotenv import load_dotenv
 logger = logging.getLogger(__name__)
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-# Both files are loaded without override so whichever is already in the environment wins.
+# Loaded without override so whichever is already in the environment wins.
 load_dotenv(_REPO_ROOT / ".env", override=False)
-load_dotenv(_REPO_ROOT / "folderpath.env.local", override=False)
 
 _POLL_INTERVAL = 5    # seconds between run-status checks
 _POLL_TIMEOUT = 300   # seconds before giving up on a Mode run

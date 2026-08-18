@@ -3,21 +3,18 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 # Resolved relative to the repo root (not the CWD) so the env file is found no matter
-# which directory the pipeline is launched from. `.env` is the canonical name; the
-# legacy `folderpath.env.local` is still read as a fallback (never overriding).
+# which directory the pipeline is launched from.
 _repo_root = Path(__file__).resolve().parent.parent
 _env_path = _repo_root / ".env"
-_legacy_env_path = _repo_root / "folderpath.env.local"
 load_dotenv(dotenv_path=_env_path)
-load_dotenv(dotenv_path=_legacy_env_path, override=False)
 
-if not _env_path.exists() and not _legacy_env_path.exists():
+if not _env_path.exists():
     # RAWDATA_ROOT_PATH/PIPELINE_ROOT_PATH fall back to defaults below that often match
     # the real junctions, so a missing .env can otherwise go unnoticed for a long time -
     # MODE_* creds silently stay unset, --cache-sync silently fails, and every objective
     # lookup silently resolves to UNMAPPED. Loud on purpose.
     print(
-        f"[config] WARNING: no .env or folderpath.env.local found at {_repo_root} - "
+        f"[config] WARNING: no .env found at {_repo_root} - "
         "MODE_* credentials and PBI_REFRESH_WEBHOOK_URL are unset; the objective/target "
         "cache cannot refresh from Mode and every lookup will resolve to UNMAPPED."
     )
@@ -48,34 +45,24 @@ PIPELINE_ROOT_PATH                   (c:\quality_pipeline -> junction to the Sha
 │   └── csv
 │       └── <owner_id>/<yyyy-mm-dd>/<owner_id>_<yyyy-mm-dd>_ql-<level>.csv   (levels 1-6 only:
 │                                    the eval table stays parquet-only to save space)
-│                                    + AGGREGATE report CSVs (legacy format, temporary)
 │
 └── Pipeline_State                   mutable state
     ├── queues                       (snapshot_rawdata_folders.csv, transformation_queue.csv)
     ├── cache                        (queue_lookup_cache.csv)
     └── logs                         (pipeline.log*)
-
-Legacy tree (frozen, c:\dashboard - reachable with USE_PIPELINE_STATE=0):
-  Data_Process/ (queue+logs), Data_Transformed/ (legacy parquet), UniversalQualityV2/,
-  OLAP_Export/{project_masterfile.xlsx, snapshot_rawdata_folders.csv, Export/}
 """
 
-DATA_PROCESS_DIR = "Data_Process"
-
-# State area (Pipeline_State) - the DEFAULT layout since the move to the new
-# PIPELINE_ROOT (c:\quality_pipeline junction -> SharePoint "Quality Pipeline" library).
-# Set USE_PIPELINE_STATE=0 only to run against an old-style tree (e.g. the frozen
-# c:\dashboard): there the state files live in OLAP_Export/ and Data_Process/. A missing
-# snapshot file at the active path silently restarts the snapshot lineage at
-# snapshot_id=1 and compare_rawdata_snapshots() re-enqueues the entire raw-data history.
+# State area (Pipeline_State), under the PIPELINE_ROOT (c:\quality_pipeline junction ->
+# SharePoint "Quality Pipeline" library). A missing snapshot file here silently restarts
+# the snapshot lineage at snapshot_id=1 and compare_rawdata_snapshots() re-enqueues the
+# entire raw-data history.
 PIPELINE_STATE_DIR = "Pipeline_State"
 PIPELINE_STATE_PATH = os.getenv("PIPELINE_STATE_PATH") or os.path.join(PIPELINE_ROOT_PATH, PIPELINE_STATE_DIR)
 QUEUES_DIR_PATH = os.path.join(PIPELINE_STATE_PATH, "queues")
 STATE_CACHE_DIR_PATH = os.path.join(PIPELINE_STATE_PATH, "cache")
 STATE_LOGS_DIR_PATH = os.path.join(PIPELINE_STATE_PATH, "logs")
-USE_PIPELINE_STATE = os.getenv("USE_PIPELINE_STATE", "1") == "1"
 
-DATA_LOG_DIR_PATH = STATE_LOGS_DIR_PATH if USE_PIPELINE_STATE else os.path.join(PIPELINE_ROOT_PATH, DATA_PROCESS_DIR)
+DATA_LOG_DIR_PATH = STATE_LOGS_DIR_PATH
 
 # QL table ladder output area (Data_Tables). Constants are inert until the --ql stage
 # runs: nothing creates these folders at import time.
@@ -87,76 +74,39 @@ QL_CSV_DIR_PATH = os.path.join(DATA_TABLES_DIR_PATH, "csv")
 # QL levels, finest to coarsest. File tag = f"ql-{level}".
 QL_LEVELS = ("label", "job", "contributor", "objective", "workflow", "project")
 
-# Legacy parquet area: no longer written (retired with the old report layer). The
-# constants remain only for the ad-hoc readers of the frozen history
-# (sql/TOFIX_query_map_info.py, utils/TOFIX_map_workflow_label.py).
-DATA_TRANSFORMED_DIR = "Data_Transformed"
-DATA_TRANSFORMED_DIR_PATH = os.path.join(PIPELINE_ROOT_PATH, DATA_TRANSFORMED_DIR)
-DATA_PARQUET_DIR_PATH = os.path.join(DATA_TRANSFORMED_DIR_PATH)
-
 # Eval table: the highest-granularity table of the ladder ("level 0"). Its parquet lives in
 # the same canonical branch as the ql-* tables (Data_Tables\parquet - the *_ql-eval.parquet
 # and *_ql-*.parquet name patterns never collide in the globs). PARQUET ONLY, no CSV
-# twin (space-saving decision). The legacy tree keeps the old UniversalQualityV2 folder
-# for reading frozen history with USE_PIPELINE_STATE=0.
-LEGACY_EVAL_DIR = "UniversalQualityV2"
-EVAL_PARQUET_DIR_PATH = (
-    QL_PARQUET_DIR_PATH
-    if USE_PIPELINE_STATE
-    else os.path.join(PIPELINE_ROOT_PATH, LEGACY_EVAL_DIR)
-)
+# twin (space-saving decision).
+EVAL_PARQUET_DIR_PATH = QL_PARQUET_DIR_PATH
 
 # PREAGGREGATED module output area (see preaggregated_engine.process_preaggregated_item):
 # every source_grains level a reshape module declares or the engine derives via
 # build_ladder()/_rollup() is a real QL table, written via ql_sync.write_ql_table into
 # the same <project>/<week>/ structure as the SQL-derived ql-* tables (the filename
 # patterns never collide). There is no legacy CSV path left - every PREAGGREGATED level
-# key must be one of cfg.QL_LEVELS. Legacy layout: OLAP_Export\Export.
-OLAP_DIR = "OLAP_Export"
-OLAP_EXPORT_DIR_PATH = (
-    QL_CSV_DIR_PATH
-    if USE_PIPELINE_STATE
-    else os.path.join(PIPELINE_ROOT_PATH, OLAP_DIR, "Export")
-)
+# key must be one of cfg.QL_LEVELS.
+OLAP_EXPORT_DIR_PATH = QL_CSV_DIR_PATH
 
 
 # Project Masterfile
-# New layout: project_master_list.xlsx at the ROOT of the pipeline tree (user-placed).
-# Legacy layout (USE_PIPELINE_STATE=0): the old project_masterfile.xlsx in OLAP_Export.
-# Read at import time by several modules and written via Excel COM by project_lookup.py.
+# project_master_list.xlsx at the ROOT of the pipeline tree (user-placed). Read at
+# import time by several modules and written via Excel COM by project_lookup.py.
 
 PROJECT_INFO_FILE = "project_master_list.xlsx"
-PROJECT_INFO_FILE_PATH = (
-    os.path.join(PIPELINE_ROOT_PATH, PROJECT_INFO_FILE)
-    if USE_PIPELINE_STATE
-    else os.path.join(PIPELINE_ROOT_PATH, OLAP_DIR, "project_masterfile.xlsx")
-)
+PROJECT_INFO_FILE_PATH = os.path.join(PIPELINE_ROOT_PATH, PROJECT_INFO_FILE)
 
 
 # Queues and Buffers
-# Legacy locations by default; Pipeline_State/ locations once USE_PIPELINE_STATE=1
-# (see the migration note above — copy the files BEFORE flipping the switch).
 
 SNAPSHOT_FILE = "snapshot_rawdata_folders.csv"
-SNAPSHOT_FILE_PATH = (
-    os.path.join(QUEUES_DIR_PATH, SNAPSHOT_FILE)
-    if USE_PIPELINE_STATE
-    else os.path.join(PIPELINE_ROOT_PATH, OLAP_DIR, SNAPSHOT_FILE)
-)
+SNAPSHOT_FILE_PATH = os.path.join(QUEUES_DIR_PATH, SNAPSHOT_FILE)
 
 QUEUE_TRANSFORMATION_FILE = "transformation_queue.csv"
-QUEUE_TRANSFORMATION_FILE_PATH = (
-    os.path.join(QUEUES_DIR_PATH, QUEUE_TRANSFORMATION_FILE)
-    if USE_PIPELINE_STATE
-    else os.path.join(PIPELINE_ROOT_PATH, DATA_PROCESS_DIR, QUEUE_TRANSFORMATION_FILE)
-)
+QUEUE_TRANSFORMATION_FILE_PATH = os.path.join(QUEUES_DIR_PATH, QUEUE_TRANSFORMATION_FILE)
 
 QUEUE_LOOKUP_CACHE_FILE = "queue_lookup_cache.csv"
-QUEUE_LOOKUP_CACHE_FILE_PATH = (
-    os.path.join(STATE_CACHE_DIR_PATH, QUEUE_LOOKUP_CACHE_FILE)
-    if USE_PIPELINE_STATE
-    else os.path.join(PIPELINE_ROOT_PATH, OLAP_DIR, QUEUE_LOOKUP_CACHE_FILE)
-)
+QUEUE_LOOKUP_CACHE_FILE_PATH = os.path.join(STATE_CACHE_DIR_PATH, QUEUE_LOOKUP_CACHE_FILE)
 
 
 # Objective / Target Lookup Cache (SQLite)
@@ -172,20 +122,6 @@ CACHE_DB_PATH = os.getenv("CACHE_DB_PATH") or str(
 
 # PowerBI Refresh Webhook
 PBI_REFRESH_WEBHOOK = os.getenv("PBI_REFRESH_WEBHOOK_URL")
-
-
-# === LEGACY-SUPPORT (TEMPORARY) — remove this block when the old PBI dashboard is retired ===
-# Root folder for the smr-*/uqv2-quality-rater legacy report stub
-# (pipeline_lib/legacy_support.py). Feeds the OLD, frozen Power BI dashboard only -
-# unrelated to Data_Tables/the QL ladder. Default None means the feature is off: no
-# .env entry, no legacy CSVs written, no warnings. See CLAUDE.md "Temporary legacy
-# support (smr-*)" for the full gating story (masterfile `_legacy_id` column + this
-# var, both required).
-LEGACY_EXPORT_ROOT_PATH = os.getenv("LEGACY_EXPORT_ROOT_PATH") or None
-# `.env` also carries LEGACY_RAWDATA_ROOT_PATH - reserved for a future legacy raw-data
-# input path (masterfile `_legacy_raw_path` column, same story). NOT read here or
-# anywhere else yet: do not add code against it until that's built.
-# === LEGACY-SUPPORT END ===
 
 
 # Dataset Header

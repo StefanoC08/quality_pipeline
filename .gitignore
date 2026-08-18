@@ -1,6 +1,5 @@
 *.csv
 *.log
-folderpath.env.local
 
 .venv/
 .vscode/

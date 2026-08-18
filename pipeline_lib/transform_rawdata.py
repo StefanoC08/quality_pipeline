@@ -634,21 +634,6 @@ def process_item(item):
             content_weeks=process_file_dict.get("content_weeks"),
     )
 
-    # === LEGACY-SUPPORT (TEMPORARY) — remove this block when the old PBI dashboard is retired ===
-    # Regenerates the old smr-*/uqv2-quality-rater CSV reports for the frozen legacy Power
-    # BI dashboard, for projects opted in via the masterfile (see
-    # pipeline_lib/legacy_support.py). Gated on cfg.LEGACY_EXPORT_ROOT_PATH so the common
-    # case (feature off) never even imports the module. Best-effort: any failure here is
-    # logged and never fails this transform item - this is a temporary bridge to a
-    # dashboard being retired, not part of the real pipeline.
-    if result and cfg.LEGACY_EXPORT_ROOT_PATH:
-        try:
-            import pipeline_lib.legacy_support as legacy_support
-            legacy_support.generate_legacy_reports(project_id, data_week, project_metadata)
-        except Exception as e:
-            logger.warning(f"[LEGACY-SUPPORT] legacy report generation failed for {project_id} / {data_week}: {e}")
-    # === LEGACY-SUPPORT END ===
-
     process_item_dict = {
         "transform_info"    : process_file_dict.get("transform_info"),
         "content_weeks"     : process_file_dict.get("content_weeks", ""),

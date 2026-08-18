@@ -5,9 +5,11 @@
 > (riquadro di aggiornamento in testa). In sintesi:
 > - Il layer report legacy è stato **rimosso**: niente più `olap_sync.py`, `sql/queryrun.py`, i ~30
 >   template `smr-*`/`uqv2-*`/`dmp-*`, il parquet legacy in `Data_Transformed/` (congelato, non più
->   scritto), CQR e SPOTCHECK. I CSV già scritti in `OLAP_Export/Export` restano per il dashboard
->   attuale (congelato, non più scritto da nessuno — anche i progetti PREAGGREGATED/legacy
->   "AGGREGATE" ora scrivono esclusivamente nella scala QL, vedi Stage 3 sotto).
+>   scritto), CQR e SPOTCHECK. Anche il bridge temporaneo che rigenerava `smr-*`/`uqv2-quality-rater`
+>   per la vecchia dashboard PBI (`legacy_support.py`/`legacy_support_preagg.py`) è stato rimosso: la
+>   vecchia dashboard, congelata sui CSV già scritti in `OLAP_Export/Export`, non riceve più nulla di
+>   nuovo — anche i progetti PREAGGREGATED/legacy "AGGREGATE" ora scrivono esclusivamente nella scala
+>   QL, vedi Stage 3 sotto).
 > - Il nuovo output è la **scala QL**: 6 tabelle settimanali (label, job, contributor,
 >   objective=market, workflow=segment, project) derivate dalla tabella **eval** (ex "UQv2", ora
 >   livello 0 della scala, solo parquet, file `*_ql-eval.parquet`) via `pipeline_lib/sql/levels/`,
@@ -18,12 +20,14 @@
 >   `RAWDATA_ROOT_PATH=c:\quality_raw_data` (cartelle `<mercury>-<seg>_<nome_pulito>_<segment_name>`,
 >   cioè prefisso = pipeline_project_id; formato id validato dal loader, righe malformate escluse).
 >   Moduli dedicati: `mod_<pipeline_project_id>_<Codename>.py` (trattino ok, si carica via importlib).
->   Gli alberi vecchi (c:\dashboard, c:\rawdata) sono storia congelata.
+>   Gli alberi vecchi (c:\dashboard, c:\rawdata, incl. `OLAP_Export/`, `Data_Process/`,
+>   `Data_Transformed/`, `UniversalQualityV2/`) sono stati **completamente deprecati**: il toggle
+>   `USE_PIPELINE_STATE` che permetteva di puntarci non esiste più, la pipeline conosce solo il
+>   layout attuale.
 > - Stage: `--auto` = snapshot → enqueue → objective-sync → transform → **ql** → pbi. La coda usa la
 >   colonna `ql_sync`.
-> - Nuove aree sotto `PIPELINE_ROOT`: `Data_Tables/` e `Pipeline_State/{queues,cache,logs}`
->   (attiva con `USE_PIPELINE_STATE=1` dopo aver copiato i file di stato — vedi il docstring di
->   `pipeline_lib/config.py` per la procedura di migrazione).
+> - Aree sotto `PIPELINE_ROOT`: `Data_Tables/` e `Pipeline_State/{queues,cache,logs}` — layout unico,
+>   nessuna alternativa legacy.
 > - Correzioni a questo documento: il log è in `Data_Process/pipeline.log` (non `Data_Process/logs/`),
 >   il default del `segment` per progetti senza suffisso è `"0"` (non `"1"`).
 
@@ -42,8 +46,7 @@ quality_pipeline/
 ├── main.py                              # CLI entry point
 ├── sql_client.py                        # Interactive DuckDB/Streamlit query tool
 ├── requirements.txt
-├── .env                                  # Runtime paths and webhook URL (legacy name
-│                                          # folderpath.env.local still read as a fallback)
+├── .env                                  # Runtime paths and webhook URL
 │
 ├── pipeline_lib/
 │   ├── config.py                        # Central configuration (paths, schemas)
@@ -75,7 +78,6 @@ quality_pipeline/
 │   │                                     # aggregate_transformers/ package exists
 │   │
 │   └── sql/
-│       ├── TOFIX_query_map_info.py      # (broken by the refactor) reads the frozen legacy parquet
 │       ├── mode/                        # Mode Analytics queries for the objective cache
 │       └── levels/                      # QL table ladder
 │           ├── runner.py                # Strict renderer + DuckDB assembly
@@ -132,13 +134,10 @@ PIPELINE_ROOT_PATH/                        (e.g. c:\quality_pipeline, junction i
 `<owner_id>` = `pipeline_project_id` (full `<mercury>-<segment>` id) for levels 0–5, and
 `mercury_project_id` for the cross-segment `ql-project` level.
 
-**Legacy layout** (`USE_PIPELINE_STATE=0`; frozen trees only — the old `c:\dashboard` /
-`c:\rawdata`, not written to anymore): state lived under `Data_Process/` (queue + logs) and
-`OLAP_Export/` (`project_masterfile.xlsx`, `snapshot_rawdata_folders.csv`, and the
-`Export/<project_id>/<week>/` CSVs — `smr-workflow.csv`, `smr-rater-label.csv`, etc. — that still
-back the frozen Power BI dashboard); the eval-equivalent parquet lived in `Data_Transformed/` and
-`UniversalQualityV2/`. See the docstring in `pipeline_lib/config.py` for the exact path
-derivations under each mode.
+**Fully deprecated and removed**: the old `USE_PIPELINE_STATE=0` layout (the frozen `c:\dashboard` /
+`c:\rawdata` trees — `Data_Process/`, `OLAP_Export/`, `Data_Transformed/`, `UniversalQualityV2/`).
+The pipeline no longer has any code path that reads or writes those trees; the layout above is the
+only one that exists.
 
 ---
 
@@ -282,8 +281,7 @@ produced zero successes.
 
 ### `.env`
 
-The canonical name is `.env`, resolved relative to the repo root; the legacy name
-`folderpath.env.local` is still read as a fallback (never overriding a value already set by `.env`).
+The canonical name is `.env`, resolved relative to the repo root.
 
 ```env
 RAWDATA_ROOT_PATH=C:\rawdata
@@ -308,7 +306,7 @@ today the transform stage writes a single eval parquet per `content_week`.
 ## Project Masterfile
 
 `project_master_list.xlsx` is the central registry (renamed from the legacy `project_masterfile.xlsx`,
-which only exists today under the frozen `USE_PIPELINE_STATE=0` tree). The pipeline reads the
+which existed only under the now-removed `USE_PIPELINE_STATE=0` tree). The pipeline reads the
 **"Project List"** sheet and filters out rows with `_project_status` of `"Hidden"` or `"Deprecated"`.
 One row = one project-segment: the pipeline identity everywhere in code/queues/filenames is the
 **full segment id** (`_pipeline_full_segment_id` = `<mercury>-<segment>`), not the bare Salesforce id.
@@ -520,7 +518,7 @@ The pipeline silently drops rows that fail validation and records the counts in 
 Configured by `logging_config.py`. Writes to:
 
 ```
-PIPELINE_ROOT_PATH/Data_Process/logs/pipeline.log
+PIPELINE_ROOT_PATH/Pipeline_State/logs/pipeline.log
 ```
 
 - Rotating file handler: 10 MB max size, 5 backups.

@@ -404,9 +404,9 @@ A) src/qpipeline/settings.py — pydantic-settings Settings class: rawdata_root_
    pipeline_root_path (Path, REQUIRED, no C:\ defaults), pbi_refresh_webhook_url (optional),
    mode_username/mode_password/mode_report_token (optional SecretStr), plus placeholders used
    later: state_backend ('csv'|'postgres', default 'csv'), postgres_dsn (optional).
-   The env file must be resolved RELATIVE TO THE REPO ROOT, not the CWD (today config.py does
-   load_dotenv(Path("folderpath.env.local")) against CWD — silently loads nothing in Docker).
-   Keep supporting the legacy folderpath.env.local name plus standard env vars.
+   The env file must be resolved RELATIVE TO THE REPO ROOT, not the CWD. The legacy
+   `folderpath.env.local` fallback has been removed (2026-08) — `.env` is the only name read;
+   no need to preserve it here.
    config.py keeps exporting the same constant NAMES (derived paths, DATASET_HEADER,
    UQ_V2_DTYPES, BASE_CODE_MAP, START_DATE_DEFAULT, OUTPUT_*) computed from Settings, so
    downstream modules don't change in this task.

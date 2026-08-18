@@ -31,8 +31,7 @@ This repository provides a robust, script-driven pipeline for automating the tra
   Lists all Python dependencies required for the pipeline.
 
 - `.env`  
-  Environment variable file for local configuration (paths, secrets, etc). The legacy
-  name `folderpath.env.local` is still read as a fallback.
+  Environment variable file for local configuration (paths, secrets, etc).
 
 - `pipeline_lib/`  
   Core library for the pipeline, containing:
@@ -82,16 +81,7 @@ This repository provides a robust, script-driven pipeline for automating the tra
      PIPELINE_ROOT_PATH/
        project_master_list.xlsx           # project registry (control file)
        Data_Tables/                       # QL level tables incl. eval (parquet/ + csv/)
-       Pipeline_State/                    # queues, cache, logs (USE_PIPELINE_STATE=1, current default)
-
-       # Legacy layout (USE_PIPELINE_STATE=0), frozen trees only, not written anymore:
-       Data_Process/                      # old queue + log location
-       UniversalQualityV2/                # old eval-equivalent parquet
-         <projectid>/<yyyy-mm-dd>/
-       OLAP_Export/
-         project_masterfile.xlsx
-         snapshot_rawdata_folders.csv
-         Export/                          # frozen legacy reports + AGGREGATE CSVs
+       Pipeline_State/                    # queues, cache, logs
      ```
 
 ---
@@ -125,7 +115,7 @@ python main.py --snapshot
 
 ## Configuration
 
-All configuration options (paths, columns, etc.) are managed in `pipeline_lib/config.py` and loaded from `.env` (the legacy `folderpath.env.local` name is still read as a fallback).
+All configuration options (paths, columns, etc.) are managed in `pipeline_lib/config.py` and loaded from `.env`.
 
 ---
 
@@ -155,6 +145,6 @@ All required packages are listed in `requirements.txt`. Key dependencies include
 ## Troubleshooting
 
 - All logging is written to the rotating log file defined in `pipeline_lib/logging_config.py` (default: `pipeline.log` in the logs directory).
-- Ensure all required environment variables are set in `.env` (or the legacy `folderpath.env.local`).
+- Ensure all required environment variables are set in `.env`.
 
 ---

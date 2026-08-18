@@ -12,9 +12,12 @@ refresh. There is no historical backfill — only incremental forward processing
 
 **Transition state (2026-08)**: the legacy report layer (~30 per-base OLAP SQL templates, `olap_sync`,
 `queryrun`/SafeDict, the legacy `Data_Transformed` parquet, CQR, SPOTCHECK) has been **removed from this
-repo**. The old Power BI dashboard is frozen on the CSVs already written under `OLAP_Export/Export`; a
-new dashboard is being built on the QL tables. The PREAGGREGATED path (legacy DSL name "AGGREGATE") now
-writes exclusively into the QL ladder too — the legacy `agg-<level>` CSV output has been removed.
+repo**, and so has the temporary `smr-*`/`uqv2-quality-rater` bridge that kept feeding the old, frozen
+Power BI dashboard, the `USE_PIPELINE_STATE` toggle, and the frozen `c:\dashboard` tree
+(`OLAP_Export/`, `Data_Process/`, `Data_Transformed/`, `UniversalQualityV2/`) it pointed at — the old
+dashboard no longer receives new data and a new one is being built on the QL tables instead. The
+PREAGGREGATED path (legacy DSL name "AGGREGATE") writes exclusively into the QL ladder — the legacy
+`agg-<level>` CSV output has been removed.
 
 Full technical documentation — **read these before making non-trivial changes**:
 - [docs/pipeline.md](docs/pipeline.md) — pipeline stages, schemas, queue formats, filesystem layout
@@ -54,10 +57,9 @@ There is no test suite, linter, or build step configured. Sanity-check edits wit
 `python -c "import ast; ast.parse(open('path').read())"`, or run the relevant stage against real data
 under `PIPELINE_ROOT_PATH`.
 
-`.env` (resolved relative to the repo root, not the CWD; the legacy name
-`folderpath.env.local` is still read as fallback) configures `RAWDATA_ROOT_PATH`,
+`.env` (resolved relative to the repo root, not the CWD) configures `RAWDATA_ROOT_PATH`,
 `PIPELINE_ROOT_PATH`, and `PBI_REFRESH_WEBHOOK_URL`; optional overrides:
-`PIPELINE_STATE_PATH`, `USE_PIPELINE_STATE`, `CACHE_DB_PATH`, `MODE_*` credentials. Treat
+`PIPELINE_STATE_PATH`, `CACHE_DB_PATH`, `MODE_*` credentials. Treat
 `PIPELINE_ROOT_PATH` as a live, SharePoint-synced tree (it backs the Power BI dashboard) — don't delete
 or overwrite files under it without confirming with the user.
 
@@ -286,16 +288,16 @@ queue maps and objective resolvers load once per file version (mtime-keyed) and 
 SharePoint "Quality Pipeline" library) containing only `project_master_list.xlsx`, `Data_Tables/`
 and `Pipeline_State/{queues,cache,logs}`. `RAWDATA_ROOT_PATH` = `c:\quality_raw_data` (rebuilt tree
 with the new folder naming; the snapshot stage scaffolds project/week folders from `raw_folder_name`).
-`USE_PIPELINE_STATE` defaults to `1` (new layout); set it to `0` only to run against an old-style
-tree like the frozen `c:\dashboard` (state in `OLAP_Export/`+`Data_Process/`, old masterfile name).
-The old trees are frozen history, not written anymore. A missing snapshot file at the active path
-restarts the snapshot lineage at id 1 and re-enqueues everything the raw tree contains.
+A missing snapshot file at the active path restarts the snapshot lineage at id 1 and re-enqueues
+everything the raw tree contains.
 
-`utils/` contains one-off / ad-hoc scripts used for manual maintenance — not part of the regular run
-path. Files with the **`TOFIX_` prefix are known-broken after the refactor**
-(`utils/TOFIX_map_workflow_label.py`, `sql/TOFIX_query_map_info.py`: they read the frozen legacy
-parquet and maintain the workflow_map mechanism superseded by the objective cache) — fix or retire
-before relying on them.
+**Fully deprecated and removed (2026-08)**: the old frozen `c:\dashboard` tree (`OLAP_Export/` +
+`Data_Process/` + `Data_Transformed/` + `UniversalQualityV2/`, old masterfile name) and the
+`USE_PIPELINE_STATE` toggle that switched between it and the current layout — the pipeline now only
+ever knows the current `Pipeline_State`/`Data_Tables` layout. `utils/TOFIX_map_workflow_label.py` and
+`pipeline_lib/sql/TOFIX_query_map_info.py` (the ad-hoc `workflow_map` maintenance scripts that read
+the frozen `Data_Transformed` parquet) were retired along with it, since they had no other reason to
+exist.
 
 ## Non-obvious invariants and gotchas
 
@@ -389,45 +391,12 @@ NA — not computable from that source). A multi/ordm label with no consensus st
 `labels_total = 0`; a job with no determined labels has `jobs_total = 0` but still counts in
 `jobs_distinct`.
 
-## Temporary legacy support (smr-*, uqv2-quality-rater)
+## Legacy support removed (2026-08)
 
-Regenerates the pre-refactor `smr-*` CSV reports (`smr-workflow`, `smr-rater-label`, `smr-job-label`,
-`smr-error-contribution`, and `smr-rubric-analysis` for base `halo` only) plus the contributor-level
-`uqv2-quality-rater` report (all four bases) that the OLD, frozen Power BI dashboard reads — unrelated
-to the QL ladder. `uqv2-quality-rater`'s job-grain counterpart (`uqv2-quality-rater-job`) is OUT OF
-SCOPE, same as `dmp-*`. Fully opt-in and dual-gated, both required or it's a silent no-op: the
-masterfile's `_legacy_id` column (per project-segment row — already the bare legacy id, e.g.
-`a01Hs00001ocUa3IAE` for segment 0 or `a01Hs00001ocUZnIAMn2` for segments >= 1; no splitting needed;
-column entirely absent or blank = off, zero warnings) and `.env`'s `LEGACY_EXPORT_ROOT_PATH` (default
-unset = off; this replaced the earlier env-var name used before the `_legacy_id` masterfile rework).
-Output uses the bare legacy id for folder AND filename, byte-identical to the frozen Export tree's convention:
-`LEGACY_EXPORT_ROOT_PATH\<legacy_id>\<week>\<legacy_id>_<week>_<base>_<smr-<name>|uqv2-quality-rater>.csv`.
-The masterfile also carries a `_legacy_raw_path` column and `.env` a sibling `LEGACY_RAWDATA_ROOT_PATH`
-— both reserved for a **future** legacy raw-data *input* path, not read by this (output-side) feature.
-Entirely isolated in `pipeline_lib/legacy_support.py` + `pipeline_lib/sql/legacy/` (templates recovered
-from git history, commit `814f4ac^`, adapted to the current eval schema — see each template's header) and
-a single best-effort hook in `transform_rawdata.py`'s granular (non-PREAGGREGATED) transform path; a
-failure here logs a warning and never fails the transform item.
-
-The PREAGGREGATED path (no eval parquet, so the SQL-template stub above can't run) is covered too, by a
-sibling module, `pipeline_lib/legacy_support_preagg.py`, with a matching hook at the end of
-`preaggregated_engine.process_preaggregated_item` (same dual gate, same best-effort contract). Rather than
-templated SQL, it resurrects the per-project Python reshape generators the PREAGGREGATED/QL-cascade
-migration (commit `be1d9f4`) removed from the reshape modules — verbatim except for one deliberate fix:
-the archived `_mercury_project_id_and_segment(project_id)` regex-split the OLD-format id and silently
-broke once `project_id` became the new `<mercury>-<segment>` full segment id (always returned segment
-"0"); replaced with `project_metadata`'s already-correct `mercury_project_id`/`pipeline_segment` plus
-`legacy_support._legacy_id_for()` for the bare legacy id. Coverage: Churchill x3
-(`a01Hs00001q1a2uIAA-0`/`a01Hs00001q1a2VIAQ-0`/`a01Hs00001q1a2WIAQ-0`, base `multi`) and Stonecoal
-(`a01TR00000Eb8KdYAJ-0`, base `audit`) get all three of `smr-workflow`/`smr-rater-label`/
-`uqv2-quality-rater`; Teapot segment 1 (`a01TR00000hKP4qYAG-1`, base `audit`) gets `smr-workflow` only —
-its source has no rater identity, so it never produced the other two, in the archived module or in the
-frozen Export tree (verified: every week has only `*_smr-workflow.csv`). None of the 5 PREAGGREGATED
-projects ever produced `smr-job-label`/`smr-error-contribution`/`smr-rubric-analysis` — no job/label
-breakdown exists in any of their sources. Known gap, unrelated to this feature: Stonecoal's live raw
-export (filename and sheet name) has drifted from what both the archived module and the current DSL
-declare — an apparent client-side format change that predates this work and affects the clean
-PREAGGREGATED path identically; not fixed here (out of scope), flagged for follow-up.
-
-Deprecated by construction — deleted along with the old dashboard: `grep -rn LEGACY-SUPPORT` finds every
-hook to cut.
+The temporary `smr-*`/`uqv2-quality-rater` CSV bridge for the OLD, frozen Power BI dashboard
+(`pipeline_lib/legacy_support.py`, `pipeline_lib/legacy_support_preagg.py`,
+`pipeline_lib/sql/legacy/*.sql`, plus the hooks in `transform_rawdata.py` and
+`preaggregated_engine.py`, and the `.env` vars `LEGACY_EXPORT_ROOT_PATH`/`LEGACY_RAWDATA_ROOT_PATH`)
+has been deleted along with the old dashboard it fed. Nothing in the current pipeline reads the
+masterfile's `_legacy_id`/`_legacy_raw_path` columns anymore — they can be dropped from
+`project_master_list.xlsx` whenever convenient.
