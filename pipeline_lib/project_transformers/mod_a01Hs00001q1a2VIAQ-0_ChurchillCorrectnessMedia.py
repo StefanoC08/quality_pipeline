@@ -169,13 +169,12 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
 
     resolver = objective_cache.get_resolver(project_id)
     targets = objective_cache.lookup_objective_targets(project_id)
-    # objective<->market is 1:1 (cache B); build the inverse lookup once per file, same
-    # pattern as transform_rawdata.apply_objective_mapping on the granular path. An
-    # objective that doesn't resolve (UNMAPPED, or simply absent from the map) leaves
-    # market as NA below - never the literal "UNMAPPED" string, matching what the
-    # granular path writes (pandas .map() misses -> NaN -> pd.NA on the string dtype).
-    b_map = objective_cache.lookup_market_objectives(project_id)  # {MARKET: (obj_id, obj_name)}
-    objective_to_market = {v[0]: m for m, v in b_map.items()}
+    # Per-objective market lookup (cache B, keyed by objective_id), same pattern as
+    # transform_rawdata.apply_objective_mapping on the granular path. An objective that
+    # doesn't resolve (UNMAPPED, or simply absent from the map) leaves market as NA
+    # below - never the literal "UNMAPPED" string, matching what the granular path
+    # writes (pandas .map() misses -> NaN -> pd.NA on the string dtype).
+    objective_to_market = objective_cache.lookup_market_objectives(project_id)  # {obj_id: market}
 
     rows = []
     for _, r in rater_stats_agg.iterrows():

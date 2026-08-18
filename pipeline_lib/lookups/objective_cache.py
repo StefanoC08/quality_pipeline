@@ -6,7 +6,7 @@ Seven mappings, all sourced from Mode Analytics:
   A1. srt_id       -> cta_id                  (rater_id in quality data -> unique contributor)
   A2. cta_id       -> objective assignments   (a contributor can have many, across projects)
   A3. rating_queue -> project_objective       (most specific signal, project-scoped)
-  B.  market      <-> project_objective       (1:1 within a project; entry point for data
+  B.  project_objective -> market              (one row per objective; entry point for data
                                                that arrives already aggregated)
   C.  project_objective -> target             (the goal used to compute "raters above target")
   D.  project      -> display name/codename   (project_name is authoritative here - Mode's
@@ -150,10 +150,13 @@ SPEC_QUEUE = CacheSpec(
 )
 
 SPEC_MARKET = CacheSpec(
-    name="market -> objective",
+    name="objective -> market",
     table="market_objective",
-    columns=("mercury_project_id", "market", "project_objective_id", "project_objective_name"),
-    key_columns=("mercury_project_id", "market"),
+    columns=(
+        "mercury_project_id", "market", "project_objective_id", "project_objective_name",
+        "last_modified_date_utc",
+    ),
+    key_columns=("mercury_project_id", "project_objective_id"),
     query_index=4,
     sql_file="market_objective.sql",
 )
@@ -627,6 +630,15 @@ class ObjectiveResolver:
         self.rater_assignments: dict = {}
         self._memo: dict = {}
 
+        if not self.available:
+            msg = (
+                f"[objective_cache] WARNING: cache not available at {DB_PATH} - every "
+                f"objective/market lookup for project {pipeline_project_id} will resolve to "
+                "UNMAPPED (rule 'no_cache'). Run --cache-sync (needs MODE_* credentials in "
+                ".env) to build it."
+            )
+            print(msg)
+            logger.warning(msg)
         if not (self.available and self.project):
             return
 
@@ -704,32 +716,60 @@ def get_resolver(pipeline_project_id) -> ObjectiveResolver:
     return resolver
 
 
-def lookup_market_objectives(pipeline_project_id: str, markets=None) -> dict:
-    """{market: (objective_id, objective_name)} for the project. Pass `markets` to
-    restrict the result and get a warning about the ones that do not resolve."""
+def lookup_market_objectives(pipeline_project_id: str) -> dict:
+    """{objective_id: market} for the project. Keyed by objective_id (not market): two
+    objectives of the same project can legitimately share a market (e.g. a rubric split
+    leaving an old and a new objective both active), so market is only ever resolved
+    from the specific objective_id a caller already has - never the other way round."""
     project = _mercury_of(pipeline_project_id)
     if project is None:
         return {}
 
     rows = _query(
-        "SELECT market, project_objective_id, project_objective_name "
+        "SELECT project_objective_id, market "
         "FROM market_objective WHERE mercury_project_id = ?",
         (project,),
     )
-    by_market = {r[0]: (r[1], r[2]) for r in rows}
-    if markets is None:
-        return by_market
+    return {r[0]: r[1] for r in rows}
 
+
+def lookup_objective_for_market(pipeline_project_id: str, market: str) -> tuple:
+    """(objective_id, objective_name) for a market, case-insensitive - the reverse of
+    lookup_market_objectives(), for aggregated sources that carry only a market/workflow
+    string and no rater/queue identity to resolve against (e.g. Teapot). When more than
+    one objective of the project shares this market (a rubric split leaving an old and a
+    new objective both active is the known case), there is no signal in this kind of
+    source to disambiguate - the most recently modified objective wins, same tie-break
+    as before this cache was made objective_id-keyed. Unresolved -> (None, None)."""
+    project = _mercury_of(pipeline_project_id)
+    norm = _norm_market(market)
+    if project is None or norm is None:
+        return None, None
+    rows = _query(
+        "SELECT project_objective_id, project_objective_name FROM market_objective "
+        "WHERE mercury_project_id = ? AND market = ? "
+        "ORDER BY last_modified_date_utc DESC",
+        (project, norm),
+    )
+    return (rows[0][0], rows[0][1]) if rows else (None, None)
+
+
+def market_to_objective_map(pipeline_project_id: str) -> dict:
+    """{market: objective_id} for the whole project in one query - the bulk form of
+    lookup_objective_for_market(), same "most recently modified wins" tie-break when
+    more than one objective shares a market. Used for cache A vs cache B
+    cross-consistency checks over a whole column at once."""
+    project = _mercury_of(pipeline_project_id)
+    if project is None:
+        return {}
+    rows = _query(
+        "SELECT market, project_objective_id FROM market_objective "
+        "WHERE mercury_project_id = ? ORDER BY last_modified_date_utc DESC",
+        (project,),
+    )
     result = {}
-    missing = []
-    for m in markets:
-        norm = _norm_market(m)
-        if norm is not None and norm in by_market:
-            result[str(m)] = by_market[norm]
-        else:
-            missing.append(str(m))
-    if missing:
-        logger.warning("No objective mapping for market(s) %s in project %s", sorted(set(missing)), project)
+    for market, obj_id in rows:
+        result.setdefault(market, obj_id)
     return result
 
 

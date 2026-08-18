@@ -44,8 +44,9 @@ Il market NON e' presente come colonna nei dati - va ricavato dal nome file: il 
 il prefisso fisso "Search_Component_Page_Quality_" e il primo spazio, con '_' sostituito
 da '-' (es. "...Quality_EN_IN - Audit Data 07_17_2026 - 07_24_2026.xlsx" -> "EN-IN"). Il
 market pilota poi la risoluzione project_objective_id/name via objective_cache
-(market_objective, 1:1 per progetto); l'obiettivo irrisolto usa objective_cache.UNMAPPED
-mantenendo comunque il market della riga.
+(market_objective, risolta con lookup_objective_for_market: se piu' objective condividono
+lo stesso market, vince il piu' recentemente modificato); l'obiettivo irrisolto usa
+objective_cache.UNMAPPED mantenendo comunque il market della riga.
 
 Poiche' preaggregated_engine (ex aggregate_engine) concatena tutti i file di un livello in
 un unico DataFrame perdendo il filename, questo modulo ri-globba da se' la cartella
@@ -224,12 +225,10 @@ def _resolve_objective(project_id, market):
     case-insensitive on the market key. Unresolved -> objective_cache.UNMAPPED for both."""
     import pipeline_lib.lookups.objective_cache as objective_cache
 
-    b_map = objective_cache.lookup_market_objectives(project_id)
-    upper = {str(k).upper(): v for k, v in b_map.items()}
-    hit = upper.get(str(market).upper())
-    if hit is None:
+    obj_id, obj_name = objective_cache.lookup_objective_for_market(project_id, market)
+    if obj_id is None:
         return objective_cache.UNMAPPED, objective_cache.UNMAPPED
-    return hit
+    return obj_id, obj_name
 
 
 def _resolve_target(project_id, objective_id, project_metadata):

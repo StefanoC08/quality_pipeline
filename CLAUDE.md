@@ -225,8 +225,15 @@ When adding an eval column it must be added there with an explicit dtype, never 
 (absent columns otherwise infer float64-all-NaN and break multi-file DuckDB reads).
 
 **Objective/target lookup cache** (`pipeline_lib/lookups/objective_cache.py`): seven Mode-sourced mappings (project→objectives
-registry, srt→cta, cta→assignments, queue→objective, market↔objective 1:1, objective→target,
-project→display name/codename). The 7th table (`project_registry`, `sql_file=project_registry.sql`) is
+registry, srt→cta, cta→assignments, queue→objective, objective→market, objective→target,
+project→display name/codename). **`objective→market` is keyed by `project_objective_id`, not deduped
+by market** (2026-08 fix): two objectives of the same project can legitimately share a market (e.g. a
+rubric split leaving an old generic objective and a new granular one both active resolves to the same
+language/country) — `lookup_market_objectives()` always resolves market from the specific objective_id
+a caller already has, never the other way round, so a duplicate never shadows the other's market. The
+one exception is `lookup_objective_for_market()` (aggregated sources with only a market/workflow string
+and no rater/queue identity — e.g. Teapot), which has no way to disambiguate a shared market and falls
+back to "the most recently modified objective wins". The 7th table (`project_registry`, `sql_file=project_registry.sql`) is
 what `ql_sync.write_ql_table` prefers for the QL ladder's `project_name` column (see above); its
 `project_name` column alias against Mode's `project_sl` table has not been validated against a live
 Mode connection yet — confirm at the first real `--cache-sync` after this change.
@@ -253,7 +260,7 @@ and unresolved → first-class `UNMAPPED` bucket. **Cache tables are keyed by `m
 derives the mercury id (`_mercury_of`). 6 of the 7 Mode queries are real and validated (registry from
 `dim_project_objective`, srt→cta from `quality_flow.dim_client_tool_account_sl`, assignments from
 `quality_flow.best_cp_sl`, quality targets from `dtl_project_objective_target`, plus queue→objective
-and market↔objective); the 7th (`project_registry.sql`, project→display name/codename) is real SQL but
+and objective→market); the 7th (`project_registry.sql`, project→display name/codename) is real SQL but
 its `project_name` column alias is unvalidated (see above). Contributor resolution is the **`ObjectiveResolver`
 black box** — input `(project, rater_id, queue_name)`, waterfall `queue → single_objective →
 contributor → unmapped_*` — fast (per-project dicts loaded once + memoisation, ~700k res/sec, zero SQL

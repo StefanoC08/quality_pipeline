@@ -89,6 +89,9 @@ def process_dataframe(df, project_metadata):
 
     df_transformed, etl_stats = transform_function(df, project_metadata)
 
+    if df_transformed is None:
+        processed_dict["etl"] = etl_stats
+        return None, processed_dict
 
     # Post-processing
     

@@ -6,8 +6,21 @@ from dotenv import load_dotenv
 # which directory the pipeline is launched from. `.env` is the canonical name; the
 # legacy `folderpath.env.local` is still read as a fallback (never overriding).
 _repo_root = Path(__file__).resolve().parent.parent
-load_dotenv(dotenv_path=_repo_root / ".env")
-load_dotenv(dotenv_path=_repo_root / "folderpath.env.local", override=False)
+_env_path = _repo_root / ".env"
+_legacy_env_path = _repo_root / "folderpath.env.local"
+load_dotenv(dotenv_path=_env_path)
+load_dotenv(dotenv_path=_legacy_env_path, override=False)
+
+if not _env_path.exists() and not _legacy_env_path.exists():
+    # RAWDATA_ROOT_PATH/PIPELINE_ROOT_PATH fall back to defaults below that often match
+    # the real junctions, so a missing .env can otherwise go unnoticed for a long time -
+    # MODE_* creds silently stay unset, --cache-sync silently fails, and every objective
+    # lookup silently resolves to UNMAPPED. Loud on purpose.
+    print(
+        f"[config] WARNING: no .env or folderpath.env.local found at {_repo_root} - "
+        "MODE_* credentials and PBI_REFRESH_WEBHOOK_URL are unset; the objective/target "
+        "cache cannot refresh from Mode and every lookup will resolve to UNMAPPED."
+    )
 
 RAWDATA_ROOT_PATH = os.getenv("RAWDATA_ROOT_PATH", "c:/quality_raw_data")
 PIPELINE_ROOT_PATH = os.getenv("PIPELINE_ROOT_PATH", "c:/quality_pipeline")

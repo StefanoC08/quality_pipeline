@@ -18,7 +18,7 @@ and the next `--objective-sync` picks it up, no code change needed.
 | 1 | `srt_cta.sql` | `srt_cta` | SRT_ID (rater_id in quality data) → CTA_ID (unique contributor) |
 | 2 | `cta_objective.sql` | `cta_objective` | CTA assignments → project_objective (a contributor can have many) |
 | 3 | `queue_objective.sql` | `queue_objective` | rating_queue_name → project_objective (scoped to the project) |
-| 4 | `market_objective.sql` | `market_objective` | market ↔ project_objective (1:1 within a project) |
+| 4 | `market_objective.sql` | `market_objective` | project_objective → market (one row per objective; two objectives of the same project can legitimately share a market) |
 | 5 | `objective_target.sql` | `objective_target` | project_objective → weekly target goal (0-1 scale; values > 1 treated as percentages) |
 | 6 | `project_registry.sql` | `project_registry` | project → display name / codename (authoritative `project_name` for the QL ladder; masterfile is only a fallback) |
 

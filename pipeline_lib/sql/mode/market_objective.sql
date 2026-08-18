@@ -1,14 +1,25 @@
--- Cache B: market <-> project_objective (1:1 within a project)
+-- Cache B: project_objective -> market (one row per objective; entry point for data
+-- that arrives already aggregated).
 -- Market vocabulary: <LANGUAGE ISO2>-<COUNTRY ISO2> (e.g. EN-US, PT-BR), built from the
 -- objective's language/country NAMES (the locale-code columns are too often NULL).
 -- Conventions: Chinese/Mandarin -> ZH, Cantonese -> YUE (avoids ZH-HK collisions),
 -- every Arabic variant -> AR, Filipino/Tagalog -> TL, United Kingdom -> GB.
 -- Objectives whose language or country falls outside the vocabulary get a NULL market
--- and are excluded. When two objectives of the same project collide on the same market,
--- the most recently modified one wins (the map must stay 1:1 within the project).
+-- and are excluded.
+--
+-- Keyed by project_objective_id (po.sf_id is already unique), NOT deduped by market:
+-- two objectives of the same project CAN legitimately share a market (e.g. a rubric
+-- split leaves an old generic objective and a new granular one for the same
+-- language/country both active at once). Callers that already know the objective_id
+-- resolve its market directly (no ambiguity); `last_modified_date_utc` is carried
+-- through only for the rare reverse direction (market -> objective, for aggregated
+-- sources with no other identity signal - see
+-- objective_cache.lookup_objective_for_market), which has no way to disambiguate a
+-- shared market except "most recently modified wins".
 --
 -- Must return (exact lowercase aliases):
---   mercury_project_id, market, project_objective_id, project_objective_name
+--   mercury_project_id, market, project_objective_id, project_objective_name,
+--   last_modified_date_utc
 WITH mapped AS (
     SELECT
         po.project_sf_id AS mercury_project_id,
@@ -155,10 +166,7 @@ SELECT
     mercury_project_id,
     concat(lang2, '-', country2) AS market,
     project_objective_id,
-    project_objective_name
+    project_objective_name,
+    last_modified_date_utc
 FROM mapped
 WHERE lang2 IS NOT NULL AND country2 IS NOT NULL
-QUALIFY ROW_NUMBER() OVER (
-    PARTITION BY mercury_project_id, lang2, country2
-    ORDER BY last_modified_date_utc DESC
-) = 1

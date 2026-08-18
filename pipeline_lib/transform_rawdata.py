@@ -327,8 +327,8 @@ def apply_objective_mapping(eval_df, project_id, project_config):
     queue name), waterfall queue -> single-objective -> contributor -> UNMAPPED - so a
     row's queue_name participates when present. Unresolved rows land in the first-class
     UNMAPPED bucket, never dropped. `market` is derived from the frozen objective via
-    the 1:1 market <-> objective mapping (cache B). With no cache on disk every row
-    gets UNMAPPED - the coverage gap stays measurable downstream.
+    the per-objective market mapping (cache B), keyed by project_objective_id. With no
+    cache on disk every row gets UNMAPPED - the coverage gap stays measurable downstream.
 
     Returns a stats dict for the ingestion report, including a count per resolution
     rule (objective_rule_<rule>). Mutates eval_df in place.
@@ -345,8 +345,7 @@ def apply_objective_mapping(eval_df, project_id, project_config):
     eval_df["project_objective_id"] = pd.array(ids, dtype="string")
     eval_df["project_objective_name"] = pd.array(names, dtype="string")
 
-    b_map = objective_cache.lookup_market_objectives(project_id)  # {MARKET: (obj_id, obj_name)}
-    objective_to_market = {v[0]: m for m, v in b_map.items()}
+    objective_to_market = objective_cache.lookup_market_objectives(project_id)  # {obj_id: market}
     eval_df["market"] = eval_df["project_objective_id"].map(objective_to_market).astype("string")
 
     # Roster override: workflow_map projects ship a per-rater market with the raw data
@@ -380,10 +379,11 @@ def apply_objective_mapping(eval_df, project_id, project_config):
     # disagree - the kind of error that otherwise surfaces as wrong dashboard numbers
     # weeks later.
     module_config = (project_config or {}).get("module_config", {}) or {}
-    if b_map and module_config.get("workflow_map"):
+    market_to_objective = objective_cache.market_to_objective_map(project_id)
+    if market_to_objective and module_config.get("workflow_map"):
         wf_objective = (
             eval_df["audit_queue_name"].astype("string").str.strip().str.upper()
-            .map({m: v[0] for m, v in b_map.items()})
+            .map(market_to_objective)
         )
         comparable = wf_objective.notna() & (eval_df["project_objective_id"] != objective_cache.UNMAPPED)
         conflicts = int((comparable & (wf_objective != eval_df["project_objective_id"])).sum())
@@ -473,7 +473,7 @@ def process_file(raw_file_path, project_metadata, data_week):
         df_transformed, transformed_dict = process_dataframe(df, project_metadata)
         process_file_dict["transform_info"] = {"project_id": project_metadata["project_id"], "project_name": project_metadata["project_name"]} | transformed_dict
 
-        if df_transformed.empty:
+        if df_transformed is None or df_transformed.empty:
             logger.warning(f"Empty Transformed Dataframe: {raw_file_path}")
             process_file_dict["transform_info"] = {"transform_error": "empty_output_file" } | transformed_dict
             return False, process_file_dict
