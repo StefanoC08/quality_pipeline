@@ -10,13 +10,13 @@
 -- Must return (exact lowercase aliases):
 --   cta_id, mercury_project_id, project_objective_id, project_objective_name
 SELECT DISTINCT
-    cp.client_tool_account_used_cta_id AS cta_id,
-    cp.project_id                      AS mercury_project_id,
-    cp.project_objective_id            AS project_objective_id,
+    cp.client_tool_account_used        AS cta_id,
+    cp.project_sf_id                   AS mercury_project_id,
+    cp.project_objective_sf_id         AS project_objective_id,
     po.po_long_name                    AS project_objective_name
 
-FROM core_prd.quality_flow.best_cp_sl cp
+FROM core_prd.mercury_salesforce_silver.contributor_project_sl cp
 LEFT JOIN core_prd.mercury_salesforce_gold.dim_project_objective po
-  ON po.sf_id = cp.project_objective_id
-WHERE cp.client_tool_account_used_cta_id IS NOT NULL
-  AND cp.project_objective_id IS NOT NULL
+  ON po.sf_id = cp.project_objective_sf_id
+WHERE cp.client_tool_account_used IS NOT NULL
+  AND cp.project_objective_sf_id IS NOT NULL

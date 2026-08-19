@@ -18,8 +18,12 @@ Seven mappings, all sourced from Mode Analytics:
 Contributor resolution is NOT a single lookup but a waterfall, encapsulated by
 ObjectiveResolver (the black box): input (project_id, rater_id, rating_queue_name),
 output (objective_id, objective_name, rule) where `rule` names the step that decided:
-queue -> single_objective -> contributor -> unmapped_*. Fast (per-project dicts loaded
-once, memoised resolutions) and transparent (rule counts flow into ingestion reports).
+contributor -> contributor_queue -> queue -> single_objective -> unmapped_*. The
+contributor's own (project-scoped) assignment is ground truth and is checked first;
+queue only disambiguates a contributor with more than one assignment in this project, or
+substitutes for an unknown/unassigned contributor - it never overrides an unambiguous
+contributor match. Fast (per-project dicts loaded once, memoised resolutions) and
+transparent (rule counts flow into ingestion reports).
 
 Design notes (see docs/project-objective-plan.md):
   * Two-tier storage. The DURABLE tier is seven CSVs (one per table below) plus a
@@ -144,7 +148,10 @@ SPEC_QUEUE = CacheSpec(
     name="rating queue -> objective",
     table="queue_objective",
     columns=("mercury_project_id", "rating_queue_name", "project_objective_id", "project_objective_name"),
-    key_columns=("mercury_project_id", "rating_queue_name"),
+    # NOT unique on (mercury_project_id, rating_queue_name): the same queue name can be
+    # shared by more than one objective (see queue_objective.sql) - the resolver handles
+    # ambiguity, same as cta_objective.
+    key_columns=("mercury_project_id", "rating_queue_name", "project_objective_id"),
     query_index=3,
     sql_file="queue_objective.sql",
 )
@@ -610,12 +617,30 @@ def _query(sql: str, params: tuple) -> list[tuple]:
 class ObjectiveResolver:
     """Black box: (project_id, rater_id, rating_queue_name) -> project_objective.
 
-    Waterfall, most specific signal first:
-      1. "queue"            - the row's queue name maps in queue_objective (project-scoped)
-      2. "single_objective" - the project has exactly one objective in the registry
-      3. "contributor"      - srt -> cta -> assignments, intersected with the project's
-                              objectives, leaves exactly one
-      4. "unmapped_*"       - ambiguous / unknown rater / no usable signal, or "no_cache"
+    Contributor-first waterfall (the contributor's own assignment is ground truth;
+    queue is a fallback/disambiguator, never an override):
+      1. "contributor"       - srt -> cta -> cta_objective assignments, already scoped to
+                               this project (the join below filters on mercury_project_id),
+                               leaves exactly one project_objective_id
+      2. "contributor_queue" - the contributor's assignments left more than one
+                               project_objective_id (real ambiguity - e.g. the same
+                               contributor assigned to both a parent objective and one of
+                               its own sub-objectives); a queue name can ALSO map to more
+                               than one objective (queue_objective is not deduplicated
+                               either - the same queue name can be shared across markets),
+                               so this intersects the contributor's candidates with the
+                               queue's candidates and only resolves if exactly one id
+                               survives - it breaks the tie without overriding an
+                               unambiguous contributor match
+      3. "queue"              - the contributor is unknown, or known but has no assignment
+                               for this project (no cta_objective row) - fall back to the
+                               row's queue name mapping in queue_objective (project-scoped);
+                               resolves only if the queue name maps to exactly one objective
+      4. "single_objective"   - still nothing: the project has exactly one objective in the
+                               registry, so every row belongs to it
+      5. "unmapped_*"         - ambiguous (contributor, or queue with no contributor to
+                               narrow it - "unmapped_ambiguous_queue") / unknown rater / no
+                               usable signal, or "no_cache"
 
     Fast: the three per-project lookup tables are loaded from SQLite once, at
     construction, and every (rater, queue) resolution is memoised. Transparent: the
@@ -647,7 +672,11 @@ class ObjectiveResolver:
             "FROM queue_objective WHERE mercury_project_id = ?",
             (self.project,),
         )
-        self.queue_map = {r[0]: (r[1], r[2]) for r in rows}
+        # A queue name can legitimately map to more than one objective (even across
+        # markets - see queue_objective.sql), so each entry is a set of candidates, not
+        # a single tuple.
+        for queue_name, obj_id, obj_name in rows:
+            self.queue_map.setdefault(queue_name, set()).add((obj_id, obj_name))
 
         rows = _query(
             "SELECT project_objective_id, project_objective_name "
@@ -677,21 +706,39 @@ class ObjectiveResolver:
         if not self.available:
             return (UNMAPPED, UNMAPPED, "no_cache")
 
-        if queue is not None and queue in self.queue_map:
-            obj_id, obj_name = self.queue_map[queue]
-            return (obj_id, obj_name, "queue")
-
-        if len(self.objectives) == 1:
-            obj_id, obj_name = self.objectives[0]
-            return (obj_id, obj_name, "single_objective")
-
+        # 1-2. Contributor first: the assignment is already project-scoped (the
+        # cta_objective join in __init__ filters on mercury_project_id), so a single
+        # candidate here is ground truth - no other signal is consulted.
         if rater is not None:
             assigned = self.rater_assignments.get(rater, set())
             if len(assigned) == 1:
                 obj_id, obj_name = next(iter(assigned))
                 return (obj_id, obj_name, "contributor")
             if len(assigned) > 1:
+                if queue is not None and queue in self.queue_map:
+                    # Both sides can be ambiguous now (a queue name can map to more
+                    # than one objective too) - narrow to the intersection.
+                    overlap = assigned & self.queue_map[queue]
+                    if len(overlap) == 1:
+                        obj_id, obj_name = next(iter(overlap))
+                        return (obj_id, obj_name, "contributor_queue")
                 return (UNMAPPED, UNMAPPED, "unmapped_ambiguous")
+
+        # 3-4. No usable contributor signal (unknown rater, or known but with no
+        # assignment for this project): fall back to queue, then to the
+        # single-objective shortcut.
+        if queue is not None and queue in self.queue_map:
+            candidates = self.queue_map[queue]
+            if len(candidates) == 1:
+                obj_id, obj_name = next(iter(candidates))
+                return (obj_id, obj_name, "queue")
+            return (UNMAPPED, UNMAPPED, "unmapped_ambiguous_queue")
+
+        if len(self.objectives) == 1:
+            obj_id, obj_name = self.objectives[0]
+            return (obj_id, obj_name, "single_objective")
+
+        if rater is not None:
             return (UNMAPPED, UNMAPPED, "unmapped_unknown_rater")
 
         return (UNMAPPED, UNMAPPED, "unmapped_no_data")
