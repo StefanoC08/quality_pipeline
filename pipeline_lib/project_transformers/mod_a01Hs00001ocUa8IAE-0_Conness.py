@@ -147,7 +147,7 @@ def adhoc_transform(df, stats):
     keep_cols = ["audit_queue_name", "job_date", "job_id", "rater_id", "auditor_id",
                  "contributor_relevance", "contributor_cannot_decide_reason", #"feedback",
                  "auditor_relevance", "auditor_cannot_decide_reason",
-                 ] + ["raw_data_pretransform_json"]
+                 ]
     df = df[keep_cols].copy()
 
     label_rename_map = {
@@ -159,21 +159,21 @@ def adhoc_transform(df, stats):
     df.rename(columns=label_rename_map, inplace=True)
 
     
-    # [workflow, job_date, job_id, rater_id, auditor_id] [contributor_label1, contributor_label2, auditor_label1, auditor_label2] [raw_data_pretransform_json]
+    # [workflow, job_date, job_id, rater_id, auditor_id] [contributor_label1, contributor_label2, auditor_label1, auditor_label2]
 
-    base_cols = ["audit_queue_name", "job_date", "job_id", "rater_id", "auditor_id"] + ["raw_data_pretransform_json"]
+    base_cols = ["audit_queue_name", "job_date", "job_id", "rater_id", "auditor_id"]
     all_labels = ["relevance", "cannot_decide_reason"]
 
     df_long = tu.to_long(df, base_cols, all_labels)
-   
-    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [parent_label] [rater_response, auditor_response] [raw_data_pretransform_json]
+
+    #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [parent_label] [rater_response, auditor_response]
 
     df = df_long
 
     df["is_label_binary"] = False
     df["confusion_type"] = pd.NA
 
-    #[workflow, job_date, rater_id, auditor_id, job_id] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [raw_data_pretransform_json]
+    #[workflow, job_date, rater_id, auditor_id, job_id] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type]
 
     df["is_correct"] = np.where(
         df["parent_label"] == "relevance",
@@ -191,7 +191,7 @@ def adhoc_transform(df, stats):
 
     df["weight"] = np.where(df["parent_label"] == "cannot_decide_reason", 0, 1)
 
-    #[workflow, job_date, rater_id, auditor_id, job_id] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [weight] [raw_data_pretransform_json]
+    #[workflow, job_date, rater_id, auditor_id, job_id] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [weight]
 
     # Compile stats
     stats["rows_final"] = len(df)

@@ -197,7 +197,6 @@ EVAL_DTYPES = {
     "confusion_type": "string",
     "weight": "float64",
     "rubric_credit": "float64",
-    "raw_data_pretransform_json": "string",
     "scoring_methodology": "string",
     "pipeline_base": "string",
     "pipeline_methodology": "string",

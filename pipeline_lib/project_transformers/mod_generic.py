@@ -275,7 +275,7 @@ def generic_transform(df, stats, mod_config):
         info_cols_map[queue_name_col] = "rating_queue_name"
 
     df.rename(columns=info_cols_map, inplace=True)
-    base_cols = list(info_cols_map.values()) + ["raw_data_pretransform_json"]
+    base_cols = list(info_cols_map.values())
     # queue_id/queue_name should always end up present on df (either renamed from
     # a source column above, or defaulted to NA), but aren't necessarily keys in
     # info_cols_map, so make sure they survive the base_cols selections below.

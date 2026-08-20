@@ -277,7 +277,7 @@ def gala_transform(df, stats, mod_config):
 
 
     # Remove other columns
-    keep_cols_list = list(info_columns_map.values()) + list(valid_rubric_map.values()) + ["raw_data_pretransform_json"]
+    keep_cols_list = list(info_columns_map.values()) + list(valid_rubric_map.values())
     df = df[keep_cols_list].copy()
 
 
@@ -335,7 +335,7 @@ def gala_transform(df, stats, mod_config):
 
 
     # Keep only relevant columns
-    col_list_keep = ['audit_queue_name', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] + list(valid_rubric_map.values()) + ["raw_data_pretransform_json"]
+    col_list_keep = ['audit_queue_name', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] + list(valid_rubric_map.values())
     df = df[col_list_keep]
 
     # OUTPUT: ['audit_queue_name', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [r_rubric1, r_rubric2, ... r_default_rubric]
@@ -345,7 +345,7 @@ def gala_transform(df, stats, mod_config):
     # Unpivot rubric
     df_long = (
         df.melt(
-            id_vars=["audit_queue_name", "job_date", "rater_id", "auditor_id", "job_id", "job_overall_correct", "job_manual_score"] + ["raw_data_pretransform_json"],
+            id_vars=["audit_queue_name", "job_date", "rater_id", "auditor_id", "job_id", "job_overall_correct", "job_manual_score"],
             value_vars=list(valid_rubric_map.values()),
             var_name="rubric",
             value_name="factor"
@@ -372,7 +372,7 @@ def gala_transform(df, stats, mod_config):
     df = df_long.copy()
 
     # OUTPUT
-    # ['audit_queue_name', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [rubric, factor, rubric_penalty, rubric_score] [raw_data_pretransform_json]
+    # ['audit_queue_name', 'job_date', 'rater_id', 'auditor_id', 'job_id', 'job_overall_correct', 'job_manual_score'] [rubric, factor, rubric_penalty, rubric_score]
 
     return df
 
