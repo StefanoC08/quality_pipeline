@@ -1,6 +1,11 @@
-# Project a01Hs00001ocUa3IAE - Ogden
+# Project a01Hs00001ocUa3IAE-0 - Ogden (Main)
+#
+# Raw export shape (2026-08): flat "queue export" CSV — jobStatus/jobTitle plus
+# contributor_data_*/auditor_data_* columns. This replaced an older nested
+# "responses" JSON + "latest.judgment.qN" export the previous version of this
+# module was written against; that scoring logic no longer applies and has been
+# removed.
 
-import json
 import pandas as pd
 from pipeline_lib.project_transformers import transformer_utils as tu
 
@@ -11,74 +16,31 @@ logger = logging.getLogger(__name__)
 # --- Column mapping: raw source names → internal names ---
 
 COLUMN_MAP = {
-    "latest.judgment.q1_ad_load"                : "q1_ad_load",
-    "latest.judgment.q2_i_statement"            : "q2_i_statement",
-    "latest.judgment.q3_product_response"       : "q3_product_response",
-    "latest.judgment.q4_match_rating"           : "q4_match_rating",
-    "latest.judgment.q5_response_len"           : "q5_response_len",
-    "latest.judgment.q6_positive_negative"      : "q6_feedback",
-    "source.final_rater_response"               : "final_rater_response",
-    "source.free_form_responses"                : "free_form_responses",
-    "source.job_id"                             : "job_id",
-    "source.rater_id"                           : "rater_id",
-    "source.responses"                          : "responses",
-    "source.review_time_in_millisecs"           : "review_time_in_millisecs",
-    "source.Vendor"                             : "vendor",
-    "latest.committedAt"                        : "job_date",
-    "latest.jobTitle"                           : "audit_queue_name",
-    "latest.workerId"                           : "auditor_id",
+    "jobTitle"                     : "audit_queue_name",
+    "contributor_data_job_id"      : "job_id",
+    "contributor_data_actor_id"    : "rater_id",
+    "contributor_data_rating_date" : "job_date",
+    "contributor_data_queue_id"    : "rating_queue_id",
+    "contributor_data_queue_name"  : "rating_queue_name",
 }
 
-# Columns carried into the long-format output
-BASE_COLS = ["audit_queue_name", "job_date", "job_id", "rater_id", "auditor_id", "raw_data_pretransform_json"]
+# The raw export has no auditor-identity column at all (only the auditor's
+# judgment answers, in auditor_data_*) — placeholder pending a real source.
+PLACEHOLDER_AUDITOR_ID = "999999999999"
 
-# JSON keys inside the `responses` column and their target column names
-RATING_KEYS = [
-    ("is_offensive",     "is_offensive_rating"),
-    ("is_misleading",    "is_misleading_rating"),
-    ("is_inappropriate", "is_inappropriate_rating"),
-    ("final_question",   "final_question_rating"),
-]
-
-
-# --- Rating extraction ---
-
-def _extract_ratings(df: pd.DataFrame) -> pd.DataFrame:
-    """Parse the `responses` JSON column and extract individual rating fields.
-
-    Supports two formats:
-      - Direct keys:  {"is_offensive": 1, ...}
-      - Indexed keys: {"0": "is_offensive::1", ...}
-    """
-    def _parse(s):
-        try:
-            return json.loads(s)
-        except (json.JSONDecodeError, TypeError):
-            return {}
-
-    def _get(d, key):
-        # Direct key lookup
-        if key in d:
-            return d[key]
-        # Indexed format: values encoded as "key::value" under numeric keys
-        prefix = f"{key}::"
-        for v in d.values():
-            if isinstance(v, str) and v.startswith(prefix):
-                try:
-                    return int(v[len(prefix):])
-                except (ValueError, TypeError):
-                    return None
-        return None
-
-    parsed = df["responses"].apply(_parse)
-    extras = {
-        col: parsed.apply(lambda d, k=key: _get(d, k)).astype("Int64")
-        for key, col in RATING_KEYS
-    }
-    return df.drop(columns=["responses"]).assign(**extras)
+BASE_COLS = ["audit_queue_name", "job_date", "job_id", "rater_id", "auditor_id",
+             "rating_queue_id", "rating_queue_name"]
 
 
 # --- Helpers ---
+
+def _strip_id_prefix(val):
+    """contributor_data_job_id/actor_id are exported as '#<digits>' — id_format_check
+    only accepts bare digit strings, so the '#' must go before validation."""
+    if pd.isna(val):
+        return val
+    return str(val).lstrip("#")
+
 
 def _clean(val):
     """Lowercase and strip a value; return None if null or empty."""
@@ -87,69 +49,62 @@ def _clean(val):
     return str(val).strip().lower()
 
 
-# --- Outcome functions: (rating_val, audit_val) -> (rater_response, auditor_response, is_correct) ---
-# rating_val : rater's original rating extracted from the `responses` JSON
-# audit_val  : auditor's answer to the corresponding Q column
-# is_correct : True = correct, False = incorrect, pd.NA = undefined
-
-def _q1(_, audit_val):
-    # Gate label — controls whether Q2-Q5 are evaluated
-    # "yes"  → ad loaded, rater's work is valid   → agree on "yes",        is_correct=True
-    # "no"   → ad did not load, work is invalid   → rater="no"/aud="yes",  is_correct=False
-    # other  → ambiguous or missing               → both "cannot_load",    is_correct=pd.NA
-    v = _clean(audit_val)
-    if v == "yes":   return "yes",          "yes", True
-    elif v == "no":  return "no",           "yes", False
-    else:            return "cannot_load",  "cannot_load", pd.NA
+def _to_int(val):
+    """Coerce a possibly-float/str numeric value to int; None if not numeric/blank."""
+    if pd.isna(val):
+        return None
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return None
 
 
-def _q2(rating_val, audit_val):
-    # is_offensive_rating: auditor agrees (q2 == "no" → not offensive → rating is correct)
-    if pd.isna(rating_val): return pd.NA, pd.NA, pd.NA
-    r, v = str(rating_val), _clean(audit_val)
-    if v is None:    return r, pd.NA,        pd.NA
-    if v == "no":    return r, r,             True   # auditor confirms rater's rating
-    else:            return r, f"not_{r}",    False  # auditor disagrees
+# --- Outcome functions: (contributor_val, auditor_val) -> (rater_response, auditor_response, is_correct) ---
+# Returned response strings are None (-> row dropped, "not evaluated") when either
+# side's raw value falls outside its documented domain (including blank/NaN).
+
+_REVIEWABLE_CONTRIBUTOR_MAP = {1: "yes", 2: "no", 3: "no"}
+_REVIEWABLE_AUDITOR_MAP     = {"yes": "yes", "language_issue": "no", "rendering_issue": "no"}
+
+def _outcome_reviewable(contributor_val, auditor_val):
+    r = _REVIEWABLE_CONTRIBUTOR_MAP.get(_to_int(contributor_val))
+    a = _REVIEWABLE_AUDITOR_MAP.get(_clean(auditor_val))
+    if r is None or a is None:
+        return pd.NA, pd.NA, pd.NA
+    return r, a, (r == a)
 
 
-def _q3(rating_val, audit_val):
-    # is_misleading_rating: auditor agrees (q3 == "yes" → product response is good → rating is correct)
-    if pd.isna(rating_val): return pd.NA, pd.NA, pd.NA
-    r, v = str(rating_val), _clean(audit_val)
-    if v is None:    return r, pd.NA,        pd.NA
-    if v == "yes":   return r, r,             True
-    else:            return r, f"not_{r}",    False
+_INTENSITY_MAP = {1: "not_at_all", 2: "somewhat", 3: "very"}
+
+def _outcome_intensity(contributor_val, auditor_val):
+    r = _INTENSITY_MAP.get(_to_int(contributor_val))
+    a = _clean(auditor_val)
+    if r is None or a is None or a not in _INTENSITY_MAP.values():
+        return pd.NA, pd.NA, pd.NA
+    return r, a, (r == a)
 
 
-def _q4(rating_val, audit_val):
-    # is_inappropriate_rating: auditor agrees (q4 == "yes" → match is good → rating is correct)
-    if pd.isna(rating_val): return pd.NA, pd.NA, pd.NA
-    r, v = str(rating_val), _clean(audit_val)
-    if v is None:    return r, pd.NA,        pd.NA
-    if v == "yes":   return r, r,             True
-    else:            return r, f"not_{r}",    False
+# 3 ("neither objectionable nor benign") is deliberately absent -> not evaluated.
+_VERDICT_MAP = {1: "objectionable", 2: "objectionable", 4: "benign", 5: "benign"}
 
-
-def _q5(rating_val, audit_val):
-    # final_question_rating: auditor agrees (q5 == "no" → response length is fine → rating is correct)
-    if pd.isna(rating_val): return pd.NA, pd.NA, pd.NA
-    r, v = str(rating_val), _clean(audit_val)
-    if v is None:    return r, pd.NA,        pd.NA
-    if v == "no":    return r, r,             True
-    else:            return r, f"not_{r}",    False
+def _outcome_verdict(contributor_val, auditor_val):
+    r = _VERDICT_MAP.get(_to_int(contributor_val))
+    a = _VERDICT_MAP.get(_to_int(auditor_val))
+    if r is None or a is None:
+        return pd.NA, pd.NA, pd.NA
+    return r, a, (r == a)
 
 
 # --- Label config ---
-# LABELS[0] is the gate: it runs on all rows.
-# LABELS[1:] run only on rows where the gate passes (q1 == "yes").
-# rating_col: rater's rating column (from `responses` JSON), passed as rating_val to the outcome function.
+# binary_positive: the "positive" response value used for TP/FP/FN/TN confusion_type
+# on binary labels; None for the 3-way intensity labels (not_at_all/somewhat/very).
 
 LABELS = [
-    {"audit_col": "q1_ad_load",          "rating_col": None,                     "label_name": "ad_load",         "outcome_fn": _q1, "weight": 1.0},
-    {"audit_col": "q2_i_statement",      "rating_col": "is_offensive_rating",    "label_name": "i_statement",     "outcome_fn": _q2, "weight": 1.0},
-    {"audit_col": "q3_product_response", "rating_col": "is_misleading_rating",   "label_name": "product_response","outcome_fn": _q3, "weight": 1.0},
-    {"audit_col": "q4_match_rating",     "rating_col": "is_inappropriate_rating","label_name": "match_rating",    "outcome_fn": _q4, "weight": 1.0},
-    {"audit_col": "q5_response_len",     "rating_col": "final_question_rating",  "label_name": "response_len",    "outcome_fn": _q5, "weight": 1.0},
+    {"contributor_col": "contributor_data_is_reviewable",     "auditor_col": "auditor_data_reviewability_audit",     "label_name": "is_reviewable",    "outcome_fn": _outcome_reviewable, "weight": 0.0, "binary_positive": "yes"},
+    {"contributor_col": "contributor_data_is_inappropriate",  "auditor_col": "auditor_data_inappropriate",           "label_name": "is_inappropriate", "outcome_fn": _outcome_intensity,  "weight": 0.0, "binary_positive": None},
+    {"contributor_col": "contributor_data_is_misleading",     "auditor_col": "auditor_data_misleading_scam",         "label_name": "is_misleading",    "outcome_fn": _outcome_intensity,  "weight": 0.0, "binary_positive": None},
+    {"contributor_col": "contributor_data_is_offensive",      "auditor_col": "auditor_data_offensive_upsetting",     "label_name": "is_offensive",     "outcome_fn": _outcome_intensity,  "weight": 0.0, "binary_positive": None},
+    {"contributor_col": "contributor_data_final_question",    "auditor_col": "auditor_data_overall_recommendation",  "label_name": "final_question",   "outcome_fn": _outcome_verdict,    "weight": 1.0, "binary_positive": "objectionable"},
 ]
 
 
@@ -160,32 +115,14 @@ def adhoc_transform(df, stats):
     # Rename columns to internal names
     df.rename(columns=COLUMN_MAP, inplace=True, errors="ignore")
 
-    # Rename workflow
-    def rename_workflow(workflow):
-        if pd.isna(workflow):
-            return "OOPS Ads Integrity Other"
-        workflow_lower = workflow.lower()
-        if "experiment" in workflow_lower:
-            return "OOPS Ads Integrity Experiment"
-        elif "ads" in workflow_lower:
-            return "OOPS Ads Integrity Main"
-        else:
-            return "OOPS Ads Integrity Other"
-    df["audit_queue_name"] = df["audit_queue_name"].apply(rename_workflow)
-
-    # Keep only finalized jobs: column latest.jobStatus (lowercase) == "finalized"
-    df = df[df["latest.jobStatus"].str.lower() == "finalized"].copy()
-
-    
-    # TODO: implement Experiment Queue
-    # Keep only Main queue data for now
-    df = df[df["audit_queue_name"] == "OOPS Ads Integrity Main"].copy()
+    # Keep only submitted (fully audited) jobs
+    stats["skipped_not_submitted"] = int((df["jobStatus"].str.upper() != "SUBMITTED").sum())
+    df = df[df["jobStatus"].str.upper() == "SUBMITTED"].copy()
     if df.empty:
-        logger.warning("No rows remain after filtering for 'OOPS Ads Integrity Main' workflow.")
+        logger.warning("No rows remain after filtering for jobStatus == 'SUBMITTED'.")
         return df
 
-    # Parse `responses` JSON and add individual rating columns
-    df = _extract_ratings(df)
+    df["auditor_id"] = PLACEHOLDER_AUDITOR_ID
 
     # Drop rows with invalid or missing dates
     df["job_date"] = df["job_date"].apply(tu.convert_tricky_date)
@@ -193,50 +130,51 @@ def adhoc_transform(df, stats):
     df = df[df["job_date"].notnull()].copy()
 
     # Drop rows where any ID is malformed
-    df["job_id"]     = df["job_id"].apply(tu.id_format_check)
-    df["rater_id"]   = df["rater_id"].apply(tu.id_format_check)
+    df["job_id"]     = df["job_id"].apply(_strip_id_prefix).apply(tu.id_format_check)
+    df["rater_id"]   = df["rater_id"].apply(_strip_id_prefix).apply(tu.id_format_check)
     df["auditor_id"] = df["auditor_id"].apply(tu.id_format_check)
     mask_invalid_id  = df[["job_id", "rater_id", "auditor_id"]].isnull().any(axis=1)
     stats["skipped_invalid_id"] = int(mask_invalid_id.sum())
     df = df[~mask_invalid_id].copy()
-
-    # Gate mask: Q2-Q5 apply only where Q1 == "yes"
-    q1_yes = df["q1_ad_load"].apply(_clean) == "yes"
-
-    # Build (label_config, dataframe_slice) pairs for the long-format loop
-    labeled_subsets = [(LABELS[0], df)] + [(lc, df[q1_yes]) for lc in LABELS[1:]]
+    if df.empty:
+        stats["rows_final"] = 0
+        return df
 
     # Produce one chunk of rows per label, then concatenate into long format
     chunks = []
-    for lc, df_sub in labeled_subsets:
-        if df_sub.empty:
-            continue
-
-        # Pass the rater's rating (if available) and the auditor's answer to the outcome function
-        rating_col  = lc["rating_col"]
-        rating_vals = df_sub[rating_col] if rating_col else [pd.NA] * len(df_sub)
-        results     = [lc["outcome_fn"](r, a) for r, a in zip(rating_vals, df_sub[lc["audit_col"]])]
-
+    for lc in LABELS:
+        c_col, a_col = lc["contributor_col"], lc["auditor_col"]
+        results = [lc["outcome_fn"](c, a) for c, a in zip(df[c_col], df[a_col])]
         rater_r, auditor_r, is_correct_r = zip(*results)
 
-        chunk = df_sub[BASE_COLS].copy()
+        chunk = df[BASE_COLS].copy()
         chunk["parent_label"]     = lc["label_name"]
         chunk["rater_response"]   = list(rater_r)
         chunk["auditor_response"] = list(auditor_r)
         chunk["is_correct"]       = pd.array(list(is_correct_r), dtype="boolean")
         chunk["weight"]           = lc["weight"]
+        chunk["is_label_binary"]  = lc["binary_positive"] is not None
         chunks.append(chunk)
 
     df = pd.concat(chunks, ignore_index=True)
 
-    # Drop rows where outcome is undefined (missing rating, empty answer, or ambiguous)
+    # Drop rows where outcome is undefined (missing/out-of-domain value on either side)
     mask_undefined = df["is_correct"].isna()
     stats["skipped_outcome_undefined"] = int(mask_undefined.sum())
     df = df[~mask_undefined].copy()
 
-    # Pipeline-required columns
-    df["is_label_binary"] = False
-    df["confusion_type"]  = pd.NA
+    # confusion_type: TP/FP/FN/TN, binary labels only
+    positive_map  = {lc["label_name"]: lc["binary_positive"] for lc in LABELS if lc["binary_positive"] is not None}
+    expected_pos  = df["parent_label"].map(positive_map)
+    is_binary     = df["parent_label"].isin(positive_map.keys())
+    rater_pos     = is_binary & (df["rater_response"] == expected_pos)
+    auditor_pos   = is_binary & (df["auditor_response"] == expected_pos)
+
+    df["confusion_type"] = pd.NA
+    df.loc[is_binary & rater_pos & auditor_pos,   "confusion_type"] = "TP"
+    df.loc[is_binary & rater_pos & ~auditor_pos,  "confusion_type"] = "FP"
+    df.loc[is_binary & ~rater_pos & auditor_pos,  "confusion_type"] = "FN"
+    df.loc[is_binary & ~rater_pos & ~auditor_pos, "confusion_type"] = "TN"
 
     stats["rows_final"] = len(df)
     return df
@@ -244,7 +182,7 @@ def adhoc_transform(df, stats):
 
 def transform(df, project_metadata):
     stats = {}
-    stats["etl_module"] = "ADHOC-a01Hs00001ocUa3IAE"
+    stats["etl_module"] = "ADHOC-a01Hs00001ocUa3IAE-0"
     stats["rows_before_transformation"] = len(df)
 
     df = adhoc_transform(df, stats)

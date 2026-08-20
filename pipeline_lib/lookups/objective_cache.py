@@ -653,6 +653,7 @@ class ObjectiveResolver:
         self.queue_map: dict = {}
         self.objectives: list = []
         self.rater_assignments: dict = {}
+        self.rater_cta_id: dict = {}
         self._memo: dict = {}
 
         if not self.available:
@@ -686,13 +687,14 @@ class ObjectiveResolver:
         self.objectives = [(r[0], r[1]) for r in rows]
 
         rows = _query(
-            "SELECT s.srt_id, c.project_objective_id, c.project_objective_name "
+            "SELECT s.srt_id, s.cta_id, c.project_objective_id, c.project_objective_name "
             "FROM srt_cta s JOIN cta_objective c ON s.cta_id = c.cta_id "
             "WHERE c.mercury_project_id = ?",
             (self.project,),
         )
-        for srt, obj_id, obj_name in rows:
+        for srt, cta_id, obj_id, obj_name in rows:
             self.rater_assignments.setdefault(srt, set()).add((obj_id, obj_name))
+            self.rater_cta_id[srt] = cta_id
 
     def resolve(self, rater_id, rating_queue_name=None) -> tuple:
         """-> (objective_id, objective_name, rule). UNMAPPED ids on the unmapped rules."""
@@ -701,6 +703,19 @@ class ObjectiveResolver:
         if hit is None:
             hit = self._memo[key] = self._resolve(*key)
         return hit
+
+    def rater_detail(self, rater_id) -> tuple:
+        """(cta_id, sorted [(objective_id, objective_name), ...]) for a rater, project-
+        scoped - the raw material behind a "contributor"/"contributor_queue" decision
+        (or its absence). (None, []) for an unknown rater or one with no assignment
+        for this project. For traceability/reporting only - resolve() is still the
+        only method that decides an outcome."""
+        rater = _norm_id(rater_id)
+        if rater is None:
+            return (None, [])
+        cta_id = self.rater_cta_id.get(rater)
+        candidates = sorted(self.rater_assignments.get(rater, set()))
+        return (cta_id, candidates)
 
     def _resolve(self, rater, queue) -> tuple:
         if not self.available:

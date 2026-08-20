@@ -270,12 +270,20 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
             text += f"  {reason:<36} {count:>10,}  {_fmt_pct(count, rows_in) if rows_in else 'n/a':>7}{marker}\n"
 
     # --- Every remaining transformer stat, verbatim ---
-    shown = set(FUNNEL_KEYS) | set(drops) | {"etl_module"}
+    # objective_resolution_detail gets its own unbounded section below - _fmt_value's
+    # 280-char truncation would gut it here.
+    shown = set(FUNNEL_KEYS) | set(drops) | {"etl_module", "objective_resolution_detail"}
     remaining = {k: v for k, v in etl_log.items() if k not in shown}
     if remaining:
         text += _section("TRANSFORMER STATS")
         for key in sorted(remaining):
             text += f"  {key:<32} : {_fmt_value(remaining[key])}\n"
+
+    # --- Objective resolution detail (full JSON, one entry per distinct rater/queue) ---
+    resolution_detail = etl_log.get("objective_resolution_detail")
+    if resolution_detail:
+        text += _section("OBJECTIVE RESOLUTION DETAIL (JSON)")
+        text += json.dumps(resolution_detail, indent=2, default=str) + "\n"
 
     for stage in ("pre_process", "post_process"):
         if log.get(stage):
@@ -369,6 +377,30 @@ def apply_objective_mapping(eval_df, project_id, project_config):
     rule_counts = pd.Series(rules).value_counts() if rules else pd.Series(dtype=int)
     for rule, count in rule_counts.items():
         stats[f"objective_rule_{rule}"] = int(count)
+
+    # Traceability: one entry per distinct (rater, queue) combination actually resolved
+    # in this run - not per row, since resolved is already deduplicated on that key.
+    # Answers, for any contributor in this file: which rule decided, whether their
+    # own CTA assignment was ambiguous (more than one PO candidate), and whether the
+    # queue/workstream mapping was consulted to break the tie. For reporting only -
+    # never fed back into the resolution itself.
+    resolution_detail = []
+    for (rater, queue), (obj_id, obj_name, rule) in resolved.items():
+        cta_id, candidates = resolver.rater_detail(rater)
+        resolution_detail.append({
+            "rater_id": None if pd.isna(rater) else str(rater),
+            "rating_queue_name": None if pd.isna(queue) else str(queue),
+            "cta_id": cta_id,
+            "resolved_objective_id": obj_id,
+            "resolved_objective_name": obj_name,
+            "rule": rule,
+            "po_candidates": [name for _, name in candidates],
+            "workstream_used_to_disambiguate": rule in ("contributor_queue", "queue"),
+        })
+    resolution_detail.sort(key=lambda d: (d["rater_id"] or "", d["rating_queue_name"] or ""))
+    if resolution_detail:
+        stats["objective_resolution_detail"] = resolution_detail
+
     overridden_rows = int(eval_df["market_overridden"].sum())
     if overridden_rows:
         stats["market_overridden_rows"] = overridden_rows
