@@ -100,10 +100,10 @@ def _outcome_verdict(contributor_val, auditor_val):
 # on binary labels; None for the 3-way intensity labels (not_at_all/somewhat/very).
 
 LABELS = [
-    {"contributor_col": "contributor_data_is_reviewable",     "auditor_col": "auditor_data_reviewability_audit",     "label_name": "is_reviewable",    "outcome_fn": _outcome_reviewable, "weight": 0.0, "binary_positive": "yes"},
-    {"contributor_col": "contributor_data_is_inappropriate",  "auditor_col": "auditor_data_inappropriate",           "label_name": "is_inappropriate", "outcome_fn": _outcome_intensity,  "weight": 0.0, "binary_positive": None},
-    {"contributor_col": "contributor_data_is_misleading",     "auditor_col": "auditor_data_misleading_scam",         "label_name": "is_misleading",    "outcome_fn": _outcome_intensity,  "weight": 0.0, "binary_positive": None},
-    {"contributor_col": "contributor_data_is_offensive",      "auditor_col": "auditor_data_offensive_upsetting",     "label_name": "is_offensive",     "outcome_fn": _outcome_intensity,  "weight": 0.0, "binary_positive": None},
+    {"contributor_col": "contributor_data_is_reviewable",     "auditor_col": "auditor_data_reviewability_audit",     "label_name": "is_reviewable",    "outcome_fn": _outcome_reviewable, "weight": 1.0, "binary_positive": "yes"},
+    {"contributor_col": "contributor_data_is_inappropriate",  "auditor_col": "auditor_data_inappropriate",           "label_name": "is_inappropriate", "outcome_fn": _outcome_intensity,  "weight": 1.0, "binary_positive": None},
+    {"contributor_col": "contributor_data_is_misleading",     "auditor_col": "auditor_data_misleading_scam",         "label_name": "is_misleading",    "outcome_fn": _outcome_intensity,  "weight": 1.0, "binary_positive": None},
+    {"contributor_col": "contributor_data_is_offensive",      "auditor_col": "auditor_data_offensive_upsetting",     "label_name": "is_offensive",     "outcome_fn": _outcome_intensity,  "weight": 1.0, "binary_positive": None},
     {"contributor_col": "contributor_data_final_question",    "auditor_col": "auditor_data_overall_recommendation",  "label_name": "final_question",   "outcome_fn": _outcome_verdict,    "weight": 1.0, "binary_positive": "objectionable"},
 ]
 

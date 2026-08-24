@@ -11,8 +11,14 @@
 # and value maps below are INFERRED from the actual 2026.08.14 export by
 # checking which fields are always populated together, which are mutually
 # exclusive, and the correlation direction between each contributor 1-5 score
-# and its auditor counterpart. Treat this as a first attempt pending review;
-# see the notes on each label below for the specific evidence/assumption.
+# and its auditor counterpart. See the notes on each label below for the
+# specific evidence/assumption.
+#
+# 2026-08 client clarification: Q2-Q6 all use the SAME GROUPED comparison as
+# final_question (objectionable vs benign) for SCORING, not a 5-way exact match.
+# The severity/trust labels below now each produce two rows: the original 5-way
+# exact-match label (weight 0, kept for informational/diagnostic granularity)
+# and a "_grouped" label (weight 1, this is what counts toward the score).
 #
 # Key finding: the auditor form branches into two mutually-exclusive variants
 # per job (an A/B test, consistent with this being the "Experimental" segment):
@@ -106,6 +112,25 @@ def _outcome_severity(contributor_val, auditor_val):
     return r, a, (r == a)
 
 
+# Grouped ("_grouped" label) version of the above: reuses _VERDICT_MAP for the
+# numeric contributor side, and a text->bucket map for the auditor's free-text
+# answer. "a_moderate_amount" is deliberately absent from the map -> not
+# evaluated, same as final_question's neutral value 3.
+_SEVERITY_AUDITOR_GROUP_MAP = {
+    "a_great_deal": "objectionable",
+    "a_lot": "objectionable",
+    "not_much": "benign",
+    "not_at_all": "benign",
+}
+
+def _outcome_severity_grouped(contributor_val, auditor_val):
+    r = _VERDICT_MAP.get(_to_int(contributor_val))
+    a = _SEVERITY_AUDITOR_GROUP_MAP.get(_clean(auditor_val))
+    if r is None or a is None:
+        return pd.NA, pd.NA, pd.NA
+    return r, a, (r == a)
+
+
 # contributor_data_trustworthy_v2 <-> auditor_data_ad_trustworthiness (variant A
 # only — no auditor trustworthiness field exists for variant B rows, so this
 # label is undefined/dropped there). Same 1=worst/5=best direction as above.
@@ -116,6 +141,23 @@ def _outcome_trust(contributor_val, auditor_val):
     r = _TRUST_MAP.get(_to_int(contributor_val))
     a = _clean(auditor_val)
     if r is None or a is None or a not in _TRUST_MAP.values():
+        return pd.NA, pd.NA, pd.NA
+    return r, a, (r == a)
+
+
+# Grouped ("_grouped" label) version of the above, same pattern as severity
+# ("moderately_trustworthy" is the excluded neutral value).
+_TRUST_AUDITOR_GROUP_MAP = {
+    "not_at_all_trustworthy": "objectionable",
+    "not_that_trustworthy": "objectionable",
+    "very_trustworthy": "benign",
+    "extremely_trustworthy": "benign",
+}
+
+def _outcome_trust_grouped(contributor_val, auditor_val):
+    r = _VERDICT_MAP.get(_to_int(contributor_val))
+    a = _TRUST_AUDITOR_GROUP_MAP.get(_clean(auditor_val))
+    if r is None or a is None:
         return pd.NA, pd.NA, pd.NA
     return r, a, (r == a)
 
@@ -134,15 +176,28 @@ def _outcome_verdict(contributor_val, auditor_val):
 # --- Label config ---
 # binary_positive: the "positive" response value used for TP/FP/FN/TN confusion_type
 # on binary labels; None for the 5-way severity/trust labels.
+# Each severity/trust question produces two label rows: the plain one (5-way exact
+# match, weight 0, informational) and a "_grouped" one (objectionable/benign,
+# weight 1 — this is what counts toward the score), per the 2026-08 client
+# clarification that Q2-Q6 all use the same grouped comparison as final_question.
 # "offensive_v2_auditor_answer" is a precomputed column (see adhoc_transform) that
 # coalesces the two variant-specific auditor fields for the same underlying question.
 
 LABELS = [
-    {"contributor_col": "contributor_data_is_reviewable",  "auditor_col": "auditor_data_reviewability_audit", "label_name": "is_reviewable",  "outcome_fn": _outcome_reviewable, "weight": 0.0, "binary_positive": "yes"},
-    {"contributor_col": "contributor_data_misleading_v2",  "auditor_col": "auditor_data_misleading_scam",      "label_name": "misleading_v2",  "outcome_fn": _outcome_severity,   "weight": 0.0, "binary_positive": None},
-    {"contributor_col": "contributor_data_offensive_v2",   "auditor_col": "offensive_v2_auditor_answer",       "label_name": "offensive_v2",   "outcome_fn": _outcome_severity,   "weight": 0.0, "binary_positive": None},
-    {"contributor_col": "contributor_data_conflict_v2",    "auditor_col": "auditor_data_conflicts_personal_beliefs", "label_name": "conflict_v2", "outcome_fn": _outcome_severity, "weight": 0.0, "binary_positive": None},
-    {"contributor_col": "contributor_data_trustworthy_v2", "auditor_col": "auditor_data_ad_trustworthiness",   "label_name": "trustworthy_v2", "outcome_fn": _outcome_trust,      "weight": 0.0, "binary_positive": None},
+    {"contributor_col": "contributor_data_is_reviewable",  "auditor_col": "auditor_data_reviewability_audit", "label_name": "is_reviewable",  "outcome_fn": _outcome_reviewable, "weight": 1.0, "binary_positive": "yes"},
+
+    {"contributor_col": "contributor_data_misleading_v2",  "auditor_col": "auditor_data_misleading_scam",      "label_name": "misleading_v2",         "outcome_fn": _outcome_severity,         "weight": 0.0, "binary_positive": None},
+    {"contributor_col": "contributor_data_misleading_v2",  "auditor_col": "auditor_data_misleading_scam",      "label_name": "misleading_v2_grouped", "outcome_fn": _outcome_severity_grouped, "weight": 1.0, "binary_positive": "objectionable"},
+
+    {"contributor_col": "contributor_data_offensive_v2",   "auditor_col": "offensive_v2_auditor_answer",       "label_name": "offensive_v2",         "outcome_fn": _outcome_severity,         "weight": 0.0, "binary_positive": None},
+    {"contributor_col": "contributor_data_offensive_v2",   "auditor_col": "offensive_v2_auditor_answer",       "label_name": "offensive_v2_grouped", "outcome_fn": _outcome_severity_grouped, "weight": 1.0, "binary_positive": "objectionable"},
+
+    {"contributor_col": "contributor_data_conflict_v2",    "auditor_col": "auditor_data_conflicts_personal_beliefs", "label_name": "conflict_v2",         "outcome_fn": _outcome_severity,         "weight": 0.0, "binary_positive": None},
+    {"contributor_col": "contributor_data_conflict_v2",    "auditor_col": "auditor_data_conflicts_personal_beliefs", "label_name": "conflict_v2_grouped", "outcome_fn": _outcome_severity_grouped, "weight": 1.0, "binary_positive": "objectionable"},
+
+    {"contributor_col": "contributor_data_trustworthy_v2", "auditor_col": "auditor_data_ad_trustworthiness",   "label_name": "trustworthy_v2",         "outcome_fn": _outcome_trust,         "weight": 0.0, "binary_positive": None},
+    {"contributor_col": "contributor_data_trustworthy_v2", "auditor_col": "auditor_data_ad_trustworthiness",   "label_name": "trustworthy_v2_grouped", "outcome_fn": _outcome_trust_grouped, "weight": 1.0, "binary_positive": "objectionable"},
+
     {"contributor_col": "contributor_data_final_question", "auditor_col": "auditor_data_overall_recommendation", "label_name": "final_question", "outcome_fn": _outcome_verdict,  "weight": 1.0, "binary_positive": "objectionable"},
 ]
 
