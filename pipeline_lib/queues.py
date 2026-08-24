@@ -4,6 +4,20 @@ import pandas as pd
 import ast
 from datetime import datetime, timezone
 
+# Excel's CSV import treats a cell whose content starts with one of these chars as a
+# formula, regardless of CSV quoting (pandas only quotes for the delimiter/quote/newline
+# characters, not for this) - the ingestion report's own "====" banner line trips this on
+# every row. Prefixing with a single quote is the standard defusal: Excel's General format
+# treats a leading quote as a text marker and hides it, same as typing it by hand.
+_CSV_FORMULA_TRIGGER_CHARS = ("=", "+", "-", "@")
+
+
+def _defuse_csv_formula(value):
+    if value and value[0] in _CSV_FORMULA_TRIGGER_CHARS:
+        return "'" + value
+    return value
+
+
 class FileLock:
     def __init__(self, path):
         self.lock_path = f"{path}.lock"
@@ -201,7 +215,12 @@ class TransformationQueueManager:
             'output_filenames',
             'content_weeks',
             'ql_sync',     # QL table ladder tracking: "" | true | failed | no_parquet | aggregate | skipped_backfill
-            'ingestion_report'  # full text of the *_report_<ts>.txt written next to the raw file
+            # No ingestion_report / objective_resolution_detail columns here on purpose:
+            # both are unbounded freeform text (one grows with row-drop reasons, the other
+            # with rater/queue count) and repeatedly broke this CSV when opened in Excel.
+            # They're written as files next to the raw file instead - see
+            # transform_rawdata.generate_report() (*_report_<ts>.txt and
+            # *_po-resolution_<ts>.jsonl).
         ]
 
     def _clean_columns(self, df):
@@ -355,20 +374,31 @@ class TransformationQueueManager:
             if record_id not in df["item_id"].values:
                 raise ValueError(f"Item ID '{record_id}' not found.")
 
+            # Reindex to the canonical columns *before* applying updates, not after - so a
+            # column added to self.columns after some queue files were already created
+            # exists on df in time for the update loop's column check below, instead of
+            # raising on every pre-existing queue file.
+            df = self._clean_columns(df)
+
             df.loc[df["item_id"] == record_id, "transform_status"] = result
 
             if updates:
                 for key, value in updates.items():
                     if key not in df.columns:
                         raise ValueError(f"Column '{key}' not found in the table.")
-                    # NUL bytes make the stdlib csv module raise on write/read (e.g. a
-                    # freeform ingestion_report string) - strip them, same convention as
-                    # SnapshotManager.add_snapshot. Comma/quote/newline-safety is already
-                    # handled by pandas' own CSV quoting on the to_csv() call below.
+                    # NUL bytes make the stdlib csv module raise on write/read - strip them,
+                    # same convention as SnapshotManager.add_snapshot. Comma/quote/newline-
+                    # safety is already handled by pandas' own CSV quoting on the to_csv()
+                    # call below; the formula defusal guards against Excel's own CSV-import
+                    # behavior, which quoting does not prevent (a leading =/+/-/@ is still
+                    # read as a formula after Excel strips the surrounding quotes) - kept as
+                    # a defense-in-depth net even though the two fields that actually hit
+                    # this (ingestion_report, objective_resolution_detail) are no longer
+                    # columns here; see transform_rawdata.generate_report().
                     clean_value = str(value).replace('\x00', '')
+                    clean_value = _defuse_csv_formula(clean_value)
                     df.loc[df["item_id"] == record_id, key] = clean_value
 
-            df = self._clean_columns(df)
             df.to_csv(self.filepath, index=False)
         finally:
             self.lock.release()

@@ -54,6 +54,10 @@ DOMINANT_DROP_PCT = 50.0
 LOW_RETENTION_WARN_PCT = 50.0
 
 REPORT_WIDTH = 78
+# Never "=" (or +, -, @): Excel's CSV import reads a cell starting with any of those as a
+# formula regardless of quoting, and the report banner used to be the first thing in the
+# ingestion_report field - breaking the queue CSV in Excel on every row. "#" is inert.
+REPORT_BANNER_CHAR = "#"
 
 
 def _as_count(value):
@@ -200,6 +204,11 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
                     source_info=None, output_filenames=None, content_weeks=None):
     logger.info(f"Generating report for file: {rawfile} | Project: {project_id} | WE: {data_week}")
 
+    # Computed early - shared by both files this function writes (the .txt report and,
+    # when present, the .jsonl objective-resolution detail) so their names stay in sync.
+    timestamp_file = pd.to_datetime("now", utc=True).strftime("%Y%m%d%H%M%S")
+    rawfilename = rawfile.rsplit(".", 1)[0]
+
     log = log or {}
     source_info = source_info or {}
     etl_log = log.get("etl", {}) or {}
@@ -211,9 +220,9 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
     timestamp_report = pd.to_datetime("now", utc=True).strftime("%Y-%m-%d %H:%M:%S %Z")
     status = "SUCCESS" if ingestion_result else "FAILED"
 
-    text = "=" * REPORT_WIDTH + "\n"
+    text = REPORT_BANNER_CHAR * REPORT_WIDTH + "\n"
     text += f"INGESTION REPORT - {status}\n"
-    text += "=" * REPORT_WIDTH + "\n"
+    text += REPORT_BANNER_CHAR * REPORT_WIDTH + "\n"
     text += f"File           : {rawfile}\n"
     text += f"Project        : {project_id} - {project_metadata.get('project_name', 'unknown')}\n"
     text += f"Reporting week : {data_week}\n"
@@ -270,8 +279,11 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
             text += f"  {reason:<36} {count:>10,}  {_fmt_pct(count, rows_in) if rows_in else 'n/a':>7}{marker}\n"
 
     # --- Every remaining transformer stat, verbatim ---
-    # objective_resolution_detail gets its own unbounded section below - _fmt_value's
-    # 280-char truncation would gut it here.
+    # objective_resolution_detail is reported separately (own .jsonl file, see below) -
+    # it's unbounded (one entry per distinct rater/queue) and would either blow past
+    # _fmt_value's 280-char truncation here or, unbounded, bloat this narrative report
+    # into the kind of oversized field that used to break the queue CSV when opened in
+    # Excel - the reason it, and this whole report, are files on disk and not CSV columns.
     shown = set(FUNNEL_KEYS) | set(drops) | {"etl_module", "objective_resolution_detail"}
     remaining = {k: v for k, v in etl_log.items() if k not in shown}
     if remaining:
@@ -279,11 +291,15 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
         for key in sorted(remaining):
             text += f"  {key:<32} : {_fmt_value(remaining[key])}\n"
 
-    # --- Objective resolution detail (full JSON, one entry per distinct rater/queue) ---
+    # --- Objective resolution detail (one entry per distinct rater/queue) ---
+    # Kept out of `text` on purpose: written as its own .jsonl file next to the raw
+    # file/report (see the bottom of this function), never folded into the narrative
+    # report or a queue CSV column - both routes broke Excel once this got large.
     resolution_detail = etl_log.get("objective_resolution_detail")
+    resolution_filename = f"{rawfilename}_po-resolution_{timestamp_file}.jsonl"
     if resolution_detail:
-        text += _section("OBJECTIVE RESOLUTION DETAIL (JSON)")
-        text += json.dumps(resolution_detail, indent=2, default=str) + "\n"
+        text += _section("OBJECTIVE RESOLUTION DETAIL")
+        text += f"{len(resolution_detail)} entries - see {resolution_filename} in this folder\n"
 
     for stage in ("pre_process", "post_process"):
         if log.get(stage):
@@ -305,9 +321,6 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
         text += _section("DIAGNOSIS")
         text += "\n".join(notes) + "\n"
 
-    timestamp_file = pd.to_datetime("now", utc=True).strftime("%Y%m%d%H%M%S")
-    rawfilename = rawfile.rsplit(".", 1)[0]
-
     # remove older reports for the same rawfilename
     pattern = os.path.join(folder, f"{rawfilename}_report_*.txt")
     for old_report in glob.glob(pattern):
@@ -319,10 +332,23 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
 
     report_file_path = os.path.join(folder, f"{rawfilename}_report_{timestamp_file}.txt")
 
-    #print(f"Writing report to: {report_file_path}")
-    
     with open(report_file_path, "w") as report_file:
         report_file.write(str(text))
+
+    if resolution_detail:
+        # remove older PO-resolution files for the same rawfilename
+        resolution_pattern = os.path.join(folder, f"{rawfilename}_po-resolution_*.jsonl")
+        for old_resolution_file in glob.glob(resolution_pattern):
+            try:
+                os.remove(old_resolution_file)
+                logger.info(f"Removed old PO-resolution file: {old_resolution_file}")
+            except Exception as e:
+                logger.warning(f"Could not remove old PO-resolution file {old_resolution_file}: {e}")
+
+        resolution_file_path = os.path.join(folder, resolution_filename)
+        with open(resolution_file_path, "w", encoding="utf-8") as resolution_file:
+            for entry in resolution_detail:
+                resolution_file.write(json.dumps(entry, default=str) + "\n")
 
     return text
 
@@ -613,7 +639,7 @@ def process_item(item):
     if module == "PREAGGREGATED":
         result, process_item_dict = process_preaggregated_item(item, project_metadata)
 
-        report_text = generate_report(
+        generate_report(
             folder=pu.get_week_folder(data_week, project_id, RAWDATA_BASE_DIR)["path"],
             rawfile=raw_filename,
             ingestion_result=result,
@@ -629,7 +655,6 @@ def process_item(item):
             "transform_info": process_item_dict.get("transform_info"),
             "content_weeks": process_item_dict.get("content_weeks", ""),
             "output_filenames": process_item_dict.get("output_filenames", ""),
-            "ingestion_report": report_text,
             # No parquet ever exists for PREAGGREGATED items: pre-mark them so the QL
             # stage doesn't churn on them every run (they enter the ladder in a later
             # phase). Marker value stays "aggregate" - queues.py/the CSV column are out
@@ -652,8 +677,8 @@ def process_item(item):
     # Process the file
     result, process_file_dict = process_file(raw_file_path, project_metadata, data_week)
 
-    # Generate ingest report
-    report_text = generate_report(
+    # Generate ingest report (written to disk next to the raw file - see generate_report)
+    generate_report(
             folder=raw_file_folder,
             rawfile=raw_filename,
             ingestion_result=result,
@@ -670,7 +695,6 @@ def process_item(item):
         "transform_info"    : process_file_dict.get("transform_info"),
         "content_weeks"     : process_file_dict.get("content_weeks", ""),
         "output_filenames"  : process_file_dict.get("output_filenames", ""),
-        "ingestion_report"  : report_text,
     }
 
     return result, process_item_dict
@@ -718,11 +742,22 @@ def transform_enqueued_items():
             logger.error(f"Failed to process: {enqueued_item['filename']}")
 
         # Enqueue
+        # transform_info's own "etl" sub-dict still carries objective_resolution_detail
+        # verbatim (the raw ETL log). Drop it before serializing into the queue CSV -
+        # it's unbounded (one entry per rater/queue) and lives only in the .jsonl file
+        # generate_report() writes next to the raw file, never in the queue at all.
+        transform_info_for_csv = transform_info
+        etl_log = transform_info.get("etl") if isinstance(transform_info, dict) else None
+        if isinstance(etl_log, dict) and "objective_resolution_detail" in etl_log:
+            transform_info_for_csv = dict(transform_info)
+            transform_info_for_csv["etl"] = {
+                k: v for k, v in etl_log.items() if k != "objective_resolution_detail"
+            }
+
         updates = {
             "output_filenames": json.dumps(output_filenames),
             "content_weeks": json.dumps(content_weeks),
-            "transform_info": json.dumps(transform_info),
-            "ingestion_report": process_dict.get("ingestion_report", "") or "",
+            "transform_info": json.dumps(transform_info_for_csv),
         }
         if ql_sync:
             updates["ql_sync"] = ql_sync
