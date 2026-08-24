@@ -651,7 +651,13 @@ module for the worked implementation.)
 A key in `source_grains` (or its `aggregation_levels` fallback) that is **not** one of the six QL
 levels is a loud, item-failing `ValueError` raised at transform time — there is no longer a legacy
 CSV fallback for unrecognised level names (the historical `smr-*`/`dmp-*`/`uqv2-*` OLAP report
-identifiers from the retired SQL layer are **not** valid keys anymore).
+identifiers from the retired SQL layer are **not** valid keys anymore). `"stream"` **is** a valid key
+(the domain is `cfg.ALL_QL_LEVELS`, not just the six `cfg.QL_LEVELS`): `ql-stream` (2026-08) is a real
+seventh QL table living in `cfg.QL_SQL_ONLY_LEVELS`, deliberately outside the `cfg.QL_LEVELS`
+finest-to-coarsest cascade chain — declaring it just means the module's own `generate_report("stream",
+...)` output is written as-is; `build_ladder()` never generically derives/rolls up a `QL_SQL_ONLY_LEVELS`
+member in either direction, because PO↔rating_queue is many-to-many for any engine, not a coarsening.
+See CLAUDE.md's QL table ladder section.
 
 **How it behaves:** every time a source file changes (detected by the normal snapshot/enqueue hashing), the transform stage re-globs the weekly folder for each declared `file_pattern` and hands the concatenated result to the project's reshape module. There's no "pending/incomplete" state — as more daily files arrive over the week, each new enqueue event simply recomputes the aggregate over the larger set of files, converging to the final correct numbers. A run before any matching file has arrived yet produces no output for that level (not an error).
 

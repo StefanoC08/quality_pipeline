@@ -72,7 +72,35 @@ QL_PARQUET_DIR_PATH = os.path.join(DATA_TABLES_DIR_PATH, "parquet")
 QL_CSV_DIR_PATH = os.path.join(DATA_TABLES_DIR_PATH, "csv")
 
 # QL levels, finest to coarsest. File tag = f"ql-{level}".
+# This exact tuple/order is also the cascade order preaggregated_engine.build_ladder()
+# walks to roll up levels a PREAGGREGATED reshape module didn't declare, and the
+# Granularity DSL domain (pipeline_utils.py) - do not add "queue" (or any other
+# QL_SQL_ONLY_LEVELS member) here, since it is not part of this coarsening chain.
 QL_LEVELS = ("label", "job", "contributor", "objective", "workflow", "project")
+
+# Levels that are NOT part of the standard finest-to-coarsest coarsening chain above -
+# "stream" (ql-stream) is a rollup by (rating_queue_name, project_objective_id), parallel
+# to "contributor"/"objective" rather than another rung between them, because
+# PO<->rating_queue is many-to-many, not hierarchical (see level_stream.sql). This is why
+# it is excluded from QL_LEVELS: the generic rollup in
+# preaggregated_engine.build_ladder() can never derive it (in either direction) for ANY
+# project, SQL or PREAGGREGATED - the limitation is topological, not "PREAGGREGATED has
+# no queue data". A PREAGGREGATED module MAY still declare "stream" directly via
+# source_grains if its raw source happens to carry that grain - build_ladder() picks up
+# a declared QL_SQL_ONLY_LEVELS member as-is (data_origin="preaggregated") but never uses
+# it as a rollup source/target for the standard chain. On the eval/SQL path it is always
+# derived (pipeline_lib/sql/levels/, ql_sync.py).
+#
+# (2026-08: the sibling "queue" level - keyed (rating_queue_name, market), PO excluded -
+# was removed once ql-stream covered the queue-drilldown need end to end; see git history
+# for level_queue.sql if that market-consolidated rollup is ever needed again.)
+QL_SQL_ONLY_LEVELS = ("stream",)
+
+# Every level valid on the eval/SQL path (QL_LEVELS plus the SQL-only additions above).
+# Use this, not QL_LEVELS, wherever "is this a real level the SQL runner can produce"
+# is the question (runner.py's IMPLEMENTED_LEVELS / unknown-level check, ql_sync.py's
+# PER_ITEM_LEVELS). preaggregated_engine.py must keep using QL_LEVELS, never this.
+ALL_QL_LEVELS = QL_LEVELS + QL_SQL_ONLY_LEVELS
 
 # Eval table: the highest-granularity table of the ladder ("level 0"). Its parquet lives in
 # the same canonical branch as the ql-* tables (Data_Tables\parquet - the *_ql-eval.parquet

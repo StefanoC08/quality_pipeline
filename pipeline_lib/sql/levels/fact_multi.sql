@@ -64,6 +64,7 @@ SELECT
     k.reporting_week,
     k.audit_queue_name,
     k.rating_queue_name,
+    k.rating_queue_id,
     k.job_id,
     k.rater_id,
     k.label,

@@ -10,8 +10,9 @@ concatenation to the project's dedicated reshape module's
 
     generate_report(level, combined_df, weekdatestr, project_metadata) -> DataFrame
 
-contract (unchanged). Every source_grains key MUST be one of cfg.QL_LEVELS - an unknown
-key is a loud, item-failing ValueError, never a silently-dropped level.
+contract (unchanged). Every source_grains key MUST be one of cfg.ALL_QL_LEVELS (cfg.QL_LEVELS
+plus the declare-only cfg.QL_SQL_ONLY_LEVELS, e.g. "stream") - an unknown key is a loud,
+item-failing ValueError, never a silently-dropped level.
 
 Cascade (build_ladder / _rollup)
 ---------------------------------
@@ -30,6 +31,14 @@ grains (e.g. Teapot: a job-grain qa-report -> "contributor", an Overview tab ->
   - A level *finer* than every declared level can never be derived - rolling up loses
     information that can't be un-lost - and stays absent for the item. Logged once per
     item (not once per missing level).
+  - A cfg.QL_SQL_ONLY_LEVELS member (e.g. "stream") is declare-only: if the module's own
+    source_grains produces it, it is written as-is exactly like a standard declared
+    level; if not, it stays silently absent - never derived by the generic rollup (in
+    either direction) and never used as a rollup source for the standard chain, because
+    PO<->rating_queue is many-to-many, not a coarsening (see level_stream.sql). This is
+    true regardless of which engine (SQL or PREAGGREGATED) would be deriving it - the
+    limitation is topological, not "PREAGGREGATED can't have queue data" (a future
+    PREAGGREGATED source legitimately might).
 
 CASCADE_LEVELS_HANDLED protocol: a reshape module MAY expose a module-level
 ``CASCADE_LEVELS_HANDLED`` set naming QL levels (beyond its own source_grains) it wants
@@ -264,13 +273,16 @@ def process_preaggregated_item(item, project_metadata):
         process_item_dict["transform_info"] = {"transform_error": "source_grains_missing_in_declaration"}
         return False, process_item_dict
 
-    unknown_levels = [level for level in source_grains if level not in cfg.QL_LEVELS]
+    unknown_levels = [level for level in source_grains if level not in cfg.ALL_QL_LEVELS]
     if unknown_levels:
         # Loud and item-failing by design: a typo'd level key used to degrade into a
         # silent legacy CSV output. There is no legacy path left to fall back to.
+        # cfg.ALL_QL_LEVELS (not just cfg.QL_LEVELS) is the valid domain: a module MAY
+        # declare a QL_SQL_ONLY_LEVELS member (e.g. "stream") directly if its raw source
+        # happens to carry that grain - see build_ladder()'s docstring.
         raise ValueError(
             f"Project {project_id}: source_grains declares unknown QL level(s) "
-            f"{unknown_levels} (expected among {cfg.QL_LEVELS})"
+            f"{unknown_levels} (expected among {cfg.ALL_QL_LEVELS})"
         )
 
     project_base = project_metadata.get("project_base", None)
@@ -414,12 +426,25 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
 
     handled_levels = getattr(report_module, CASCADE_LEVELS_HANDLED_ATTR, frozenset())
 
-    for level in cfg.QL_LEVELS:
+    for level in cfg.ALL_QL_LEVELS:
         if level in declared:
             ladder[level] = declared[level]
             origins[level] = "preaggregated"
-            last_available_level = level
-            last_available_df = declared[level]
+            # Only the standard chain (cfg.QL_LEVELS) feeds the rollup cursor - a
+            # declare-only level (e.g. "stream", cfg.QL_SQL_ONLY_LEVELS) sits outside the
+            # finest-to-coarsest chain (PO<->rating_queue is many-to-many, not a
+            # coarsening - see level_stream.sql), so it must never become the base a
+            # standard level rolls up from, even when a module happens to provide it.
+            if level in cfg.QL_LEVELS:
+                last_available_level = level
+                last_available_df = declared[level]
+            continue
+
+        if level not in cfg.QL_LEVELS:
+            # Declare-only level not provided by this module: never derived by the
+            # generic rollup (same many-to-many reason as above) - stays absent,
+            # silently, no below_grain warning (the common case - no module declares
+            # these today).
             continue
 
         if last_available_df is None:

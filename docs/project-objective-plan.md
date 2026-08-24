@@ -66,6 +66,28 @@ riquadro contraddice le sezioni successive, vale il riquadro.
     (contributor+project), `mod_a01TR00000Eb8KdYAJ-0_Stonecoalv43PD.py` (solo contributor); Teapot
     (`mod_a01TR00000hKP4qYAG-1_Teapot.py`) resta sul nome DSL legacy `aggregation_levels`/
     `AGGREGATE`, funzionante via i due fallback di retro-compat.
+11. **`ql-stream`, settimo livello parallelo (2026-08)**: PO e rating_queue non hanno gerarchia fissa
+    (N:M verificato su dati reali: queue di training condivise da tutti i PO-lingua di un progetto,
+    ogni PO alimentato da più queue) — niente colonna scalare su `ql-objective`, niente explode delle
+    sue righe (romperebbe il contratto "una riga = un objective" e i rollup additivi già in uso).
+    Soluzione: `ql-stream` (`pipeline_lib/sql/levels/level_stream.sql`), rollup per
+    `(rating_queue_name, project_objective_id)` — PO **resta in chiave** qui (drill-down genuino per
+    PO dentro una singola queue); `market`/`market_overridden` viaggiano come colonne informative
+    (PO→market è una funzione n:1 pulita, quindi non ri-splittano mai un gruppo). Parallelo a
+    `ql-contributor`/`ql-objective`, non un gradino 7 della scala 1-6 (non c'è cascata
+    contributor→objective→stream: ogni livello resta calcolato indipendentemente dal fact). Vive in
+    `cfg.QL_SQL_ONLY_LEVELS`, fuori da `cfg.QL_LEVELS` (l'ordine di cascata che
+    `preaggregated_engine.build_ladder()` percorre) perché il rollup generico non può derivare "stream"
+    per nessun motore — PO↔rating_queue è N:M, non una coarsening — non perché un progetto
+    PREAGGREGATED non possa in linea di principio avere il dato per-queue: un modulo PREAGGREGATED può
+    comunque **dichiarare** `"stream"` direttamente nel proprio `source_grains` se la sua fonte lo
+    contiene già; `build_ladder()` accetta un livello `QL_SQL_ONLY_LEVELS` dichiarato così com'è, senza
+    mai derivarlo/rollarlo in automatico.
+
+    (Una tabella sorella, `ql-queue` — chiave `(rating_queue_name, market)`, PO deliberatamente escluso
+    e consolidato per market — è esistita dal 2026-08 fino alla sua rimozione, una volta giudicato che
+    `ql-stream` coprisse da sola il bisogno di drill-down sulla coda; vedi la history git di
+    `level_queue.sql` se quel rollup consolidato per market servisse di nuovo.)
 
 ---
 

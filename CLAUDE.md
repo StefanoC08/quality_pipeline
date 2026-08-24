@@ -124,6 +124,40 @@ from the previous level, because distinct counts are not additive):
 | 5 | workflow (= **segment**) | `ql-workflow` | pipeline_project_id (= full segment id), week |
 | 6 | project (cross-segment) | `ql-project` | mercury_project_id (frozen eval column), week |
 
+**`ql-stream`** (2026-08, file tag `ql-stream`, row key project/week/`rating_queue_name`/
+`project_objective_id`) is a seventh table, **not** part of the numbered 1–6 ladder above: it is a
+rollup by rating queue **and** project_objective (PO), parallel to `ql-contributor` (rollup by rater)
+and `ql-objective` (rollup by objective) rather than another rung between them, with PO **kept in the
+key** (unlike `ql-contributor`/`ql-objective`, this is a genuinely new cut, not a coarsening of either).
+It exists because project_objective and rating_queue have no fixed hierarchy — a queue can serve
+several POs and a PO can be fed by several queues (verified on a real project: shared "training"
+queues used by every language-PO, production queues each split across 2+ POs) — so neither a scalar
+queue column on `ql-objective` nor an in-place explode of its rows is viable (see
+`pipeline_lib/sql/levels/level_stream.sql`'s header comment for the full reasoning). It answers the
+narrow need of a genuine per-PO drill-down within a specific queue, which `ql-objective` cannot (it has
+no queue at all). Expect materially more rows than `ql-objective` for the same project/week — a queue
+shared by several POs (or a PO fed by several queues) fragments apart here on purpose (Chive's
+assignment catalog alone has 90 distinct (queue, PO) pairs, most without rated activity in any given
+week). `market`/`market_overridden` are carried as informational columns (safe: PO→market is a
+verified n:1 function, so they never re-split a group here). Its target panel needs no MAX/SUM-across-
+POs rollup (unlike `ql-workflow`) since PO is already the key — same shape as `ql-objective`'s own
+target panel, just additionally scoped to one queue. It lives in `cfg.QL_SQL_ONLY_LEVELS`, deliberately
+excluded from `cfg.QL_LEVELS` (the chain `preaggregated_engine.build_ladder()` walks and generically
+rolls up) — not because PREAGGREGATED projects can never have queue data, but because the generic
+rollup can never derive "stream" for **any** engine (PO↔queue is many-to-many, not a coarsening). On
+the eval/SQL path it is always computed via `pipeline_lib/sql/levels/`; a PREAGGREGATED module MAY
+still **declare** "stream" directly through its own `source_grains` if its raw source happens to carry
+that grain — `build_ladder()` accepts a declared `QL_SQL_ONLY_LEVELS` member as-is
+(`data_origin="preaggregated"`), it just never derives or rolls up from one generically, and it never
+uses one as a rollup source for the standard chain either. `cfg.ALL_QL_LEVELS` =
+`QL_LEVELS + QL_SQL_ONLY_LEVELS` is the validation domain for `source_grains` and what the SQL runner
+(`runner.IMPLEMENTED_LEVELS`, `ql_sync.PER_ITEM_LEVELS`) uses.
+
+(A sibling table, `ql-queue` — keyed `(rating_queue_name, market)`, PO deliberately excluded and
+consolidated by market instead — existed from 2026-08 until it was removed once `ql-stream` was judged
+to cover the queue-drilldown need on its own; see git history for `level_queue.sql` if that
+market-consolidated rollup is ever needed again.)
+
 Queue nomenclature (declared **by each transformer**, since the meaning depends on the dataset):
 `rating_queue_id`/`rating_queue_name` = the queue the RATER worked in (UQD's `queue_*` columns, HALO's
 "SRT Queue ID") — the objective resolver's signal; `audit_queue_name` = where the audit happened (HALO's
@@ -158,7 +192,9 @@ PREAGGREGATED projects (Teapot, Churchill, …) write into this exact same layou
 The eval table is "level 0" of the ladder — the highest-granularity table, kept parquet-only to save space
 (`EVAL_PARQUET_DIR_PATH == QL_PARQUET_DIR_PATH`; the `*_ql-eval.parquet` / `*_ql-*.parquet` name patterns never
 collide in the globs). `<owner_id>` = `pipeline_project_id` for levels 0–5, `mercury_project_id` for
-`ql-project`.
+`ql-project`. `ql-stream` writes into this same layout (`<owner>_<week>_ql-stream.parquet`/`.csv`,
+`<owner_id>` = `pipeline_project_id`); no current PREAGGREGATED project produces it, but a future one
+legitimately could via a direct `source_grains` declaration (see above).
 
 **SQL templates** (`pipeline_lib/sql/levels/`): 4 per-base fact derivations (`fact_halo/multi/audit/
 ordm.sql` — consensus, dedup and scoring live HERE, once) + `fact_job.sql` (job grain; `jobs_total`

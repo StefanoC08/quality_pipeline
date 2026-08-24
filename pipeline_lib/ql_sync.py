@@ -43,8 +43,10 @@ transformation_queue = TransformationQueueManager(cfg.QUEUE_TRANSFORMATION_FILE_
 # --- Setup Project List
 project_list_df = pu.load_project_info(cfg.PROJECT_INFO_FILE_PATH, active_only=False)
 
-# Levels written per item from its own parquet; 'project' is handled separately.
-PER_ITEM_LEVELS = tuple(level for level in cfg.QL_LEVELS if level != "project")
+# Levels written per item from its own parquet; 'project' is handled separately. Includes
+# cfg.QL_SQL_ONLY_LEVELS (e.g. "stream") - eval/SQL-path-only levels that are deliberately
+# absent from cfg.QL_LEVELS so PREAGGREGATED projects never cascade-derive them.
+PER_ITEM_LEVELS = tuple(level for level in cfg.ALL_QL_LEVELS if level != "project")
 
 
 def mercury_id_of(project_id: str) -> str:

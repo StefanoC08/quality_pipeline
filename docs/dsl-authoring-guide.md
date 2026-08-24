@@ -618,10 +618,13 @@ to be edited. Full contract:
   skips header validation (appropriate for pre-aggregated files that resemble
   no standard export). `"ANY"` means the `files_filter` is the *only* gate — a
   wrong file that matches the filter sails through to the module.
-- **`source_grains`**: a dict keyed **only** by QL level name
-  (`label`/`job`/`contributor`/`objective`/`workflow`/`project`, i.e. `cfg.QL_LEVELS`) — any other
-  key is a loud `ValueError` at transform time; the historical `smr-*`/`dmp-*`/`uqv2-*` identifiers
-  from the retired SQL report layer are **not** valid anymore. Declare **only** the finest/coarsest
+- **`source_grains`**: a dict keyed by a QL level name in `cfg.ALL_QL_LEVELS` — either one of the six
+  standard levels (`label`/`job`/`contributor`/`objective`/`workflow`/`project`, i.e. `cfg.QL_LEVELS`)
+  or the declare-only `"stream"` (`cfg.QL_SQL_ONLY_LEVELS` — `ql-stream`, 2026-08: valid to declare if
+  your source genuinely carries per-rating-queue-and-objective data, but never generically
+  derived/rolled up by `build_ladder()`, since PO↔rating_queue is many-to-many, not a coarsening) — any other key is a loud
+  `ValueError` at transform time; the historical `smr-*`/`dmp-*`/`uqv2-*` identifiers from the retired
+  SQL report layer are **not** valid anymore. Declare **only** the finest/coarsest
   grain(s) this project's source can actually produce — `preaggregated_engine.build_ladder()`
   derives the rest of the ladder by cascade (coarser levels rolled up generically; finer levels than
   every declared grain stay absent — expected, not a bug — e.g. a source with no rater identity

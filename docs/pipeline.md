@@ -134,6 +134,18 @@ PIPELINE_ROOT_PATH/                        (e.g. c:\quality_pipeline, junction i
 `<owner_id>` = `pipeline_project_id` (full `<mercury>-<segment>` id) for levels 0–5, and
 `mercury_project_id` for the cross-segment `ql-project` level.
 
+**`ql-stream`** (2026-08) is an additional table alongside levels 1-6, same `<owner_id>` as levels
+0-5, but not part of the numbered ladder: a rollup by `(rating_queue_name, project_objective_id)`,
+parallel to `ql-contributor`/`ql-objective` rather than another rung between them, because
+project_objective and rating_queue have no fixed hierarchy (verified N:M on real data). Unlike
+`ql-contributor`/`ql-objective`, PO stays IN the key here (a genuine per-PO drill-down within a
+specific queue); `market`/`market_overridden` ride along as informational columns only (PO→market is
+n:1, so they never re-split a group). It lives in `cfg.QL_SQL_ONLY_LEVELS`, excluded from the
+`preaggregated_engine.build_ladder()` cascade because the generic rollup can never derive "stream" for
+any engine (not because PREAGGREGATED can't have queue data) — a PREAGGREGATED module may still
+declare it directly via `source_grains` if its source carries that grain. See CLAUDE.md's QL table
+ladder section and `pipeline_lib/sql/levels/level_stream.sql` for the full reasoning.
+
 **Fully deprecated and removed**: the old `USE_PIPELINE_STATE=0` layout (the frozen `c:\dashboard` /
 `c:\rawdata` trees — `Data_Process/`, `OLAP_Export/`, `Data_Transformed/`, `UniversalQualityV2/`).
 The pipeline no longer has any code path that reads or writes those trees; the layout above is the
@@ -209,9 +221,12 @@ eval Parquet. `process_item()` branches before step 2 above and routes to
 the project's weekly raw folder for each `file_pattern` declared in `module_config.source_grains`
 (fallback: the legacy key `aggregation_levels`, same shape) and hands the concatenated result to the
 project's `pipeline_lib/project_transformers/mod_<pipeline_project_id>_<Codename>.py` — the **same**
-package `ADHOC` uses, not a separate one. Every declared level key must be one of the six QL levels
-(`cfg.QL_LEVELS`); an unknown key is a loud, item-failing `ValueError` — there is no legacy CSV
-fallback anymore. `preaggregated_engine.build_ladder()` then cascades the declared level(s) up the
+package `ADHOC` uses, not a separate one. Every declared level key must be one of `cfg.ALL_QL_LEVELS`
+(the six QL levels `cfg.QL_LEVELS` plus the declare-only `cfg.QL_SQL_ONLY_LEVELS`, e.g. `"stream"`); an
+unknown key is a loud, item-failing `ValueError` — there is no legacy CSV fallback anymore. A
+`QL_SQL_ONLY_LEVELS` member like `"stream"` may be **declared** here (written as-is if the module
+produces it) but is never generically derived/rolled up — the cascade below walks `cfg.QL_LEVELS` only,
+since PO↔rating_queue is many-to-many for any engine, not a coarsening. `preaggregated_engine.build_ladder()` then cascades the declared level(s) up the
 rest of the ladder: a coarser, non-declared level is derived (first offered to the module via the
 `CASCADE_LEVELS_HANDLED` opt-in protocol, else by the generic `_rollup()`, which mirrors the four
 `level_<level>.sql` templates in Python); a level finer than every declared grain stays absent

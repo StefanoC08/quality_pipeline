@@ -28,9 +28,12 @@ logger = logging.getLogger(__name__)
 
 TEMPLATE_DIR = Path(__file__).parent
 
-# Levels currently implemented; extended as the level_* templates land.
+# Levels currently implemented; extended as the level_* templates land. Includes
+# QL_SQL_ONLY_LEVELS (e.g. "stream") - levels that exist only on this SQL path and are
+# deliberately absent from cfg.QL_LEVELS so preaggregated_engine.build_ladder() never
+# tries to cascade-derive them for PREAGGREGATED projects.
 IMPLEMENTED_LEVELS = tuple(
-    level for level in cfg.QL_LEVELS if (TEMPLATE_DIR / f"level_{level}.sql").exists()
+    level for level in cfg.ALL_QL_LEVELS if (TEMPLATE_DIR / f"level_{level}.sql").exists()
 )
 
 KNOWN_BASES = ("halo", "multi", "audit", "ordm")
@@ -153,9 +156,9 @@ def run_levels(
     }
 
     requested = tuple(levels) if levels else IMPLEMENTED_LEVELS
-    unknown = [lv for lv in requested if lv not in cfg.QL_LEVELS]
+    unknown = [lv for lv in requested if lv not in cfg.ALL_QL_LEVELS]
     if unknown:
-        raise ValueError(f"unknown level(s) {unknown} (expected among {cfg.QL_LEVELS})")
+        raise ValueError(f"unknown level(s) {unknown} (expected among {cfg.ALL_QL_LEVELS})")
 
     con = duckdb.connect()
     try:
