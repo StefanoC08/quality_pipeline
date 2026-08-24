@@ -179,7 +179,7 @@ DATASET_HEADER = {
 
     "FALCON_NOTES": ["job_id", "actor_id", "decision_data", "queue_name", "For Accuracy_apply all"],
 
-    "OOPS_EXPORT": ["jobStatus", "jobTitle", "projectId", "contributor_data_actor_id", "contributor_data_queue_id"],
+    "OOPS_EXPORT": ["jobStatus", "jobTitle", "projectId", "contributor_data_actor_id", "contributor_data_queue_name"],
 }
 
 
