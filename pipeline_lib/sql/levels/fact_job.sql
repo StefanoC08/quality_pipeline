@@ -1,6 +1,8 @@
 -- Shared job-grain intermediate: one row per (job, rater), derived from the fact table.
 -- jobs_correct follows the legacy convention: the job override score where the base
--- provides one (halo/audit, continuous values admitted), otherwise all-labels-correct.
+-- provides one (halo/audit, continuous values admitted), otherwise all-weighted-
+-- labels-correct (weight=0 labels are informational and can never fail a job on
+-- their own - see the weight_total/weight_correct comparison below).
 --
 -- Reads the temp table `fact` created by runner.py. No placeholders.
 SELECT
@@ -30,7 +32,11 @@ SELECT
         AVG(job_override_score),
         CASE
             WHEN SUM(labels_total) = 0 THEN 0.0
-            WHEN SUM(labels_correct) >= SUM(labels_total) THEN 1.0
+            -- weighted gate: a weight=0 label must never be able to fail a job on its
+            -- own, so the "all correct" check compares weight_correct/weight_total
+            -- (same counters score_label uses), not the raw label counts.
+            WHEN SUM(weight_total) = 0 THEN 1.0
+            WHEN SUM(weight_correct) >= SUM(weight_total) THEN 1.0
             ELSE 0.0
         END
     ) AS jobs_correct,
