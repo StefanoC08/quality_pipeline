@@ -101,6 +101,7 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
 
     resolver = objective_cache.get_resolver(project_id)
     targets = objective_cache.lookup_objective_targets(project_id)
+    markets = objective_cache.lookup_market_objectives(project_id)
 
     # Resolve once per distinct (rater, queue) pair - resolve() memoises internally
     # anyway, but this keeps the row-wise assignment below a plain dict lookup.
@@ -151,9 +152,9 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
             "rater_id": str(rater_id),
             "project_objective_id": obj_id,
             "project_objective_name": obj_name,
-            # No market signal in this source (objective is resolved via queue, not
-            # market).
-            "market": pd.NA,
+            # No market column in this source (objective is resolved via queue, not
+            # market) - but once obj_id is known, market is looked up from it.
+            "market": markets.get(obj_id, pd.NA),
             "market_overridden": False,
             "jobs_distinct": jobs_total,
             "auditors_distinct": g[AUDITOR_COLUMN].nunique(),

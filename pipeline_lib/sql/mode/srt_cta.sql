@@ -4,9 +4,9 @@
 --
 -- Must return (exact lowercase aliases):
 --   srt_id, cta_id
-SELECT
-    cta_srt_user_id AS srt_id,
-    cta_id
 
-FROM core_prd.quality_flow.dim_client_tool_account_sl
-WHERE cta_srt_user_id IS NOT NULL
+SELECT
+    client_tool_user_id AS srt_id,
+    sf_id AS cta_id
+FROM core_prd.mercury_salesforce_silver.client_tool_account_sl
+WHERE client_tool_user_id IS NOT NULL

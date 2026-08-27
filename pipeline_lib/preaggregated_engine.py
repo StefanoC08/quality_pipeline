@@ -91,6 +91,7 @@ import pandas as pd
 
 import pipeline_lib.config as cfg
 import pipeline_lib.pipeline_utils as pu
+from pipeline_lib.lookups import objective_cache
 
 RAWDATA_BASE_DIR = cfg.RAWDATA_ROOT_PATH
 
@@ -242,6 +243,28 @@ _METRIC_ALIASES = {
 }
 
 
+def _attach_resolution_detail(transform_info, resolver, resolution, market_resolution):
+    """Fold an ObjectiveResolver.stop_recording() capture AND/OR an
+    objective_cache.stop_market_recording() capture into transform_info's own "etl"
+    sub-dict, in the exact shape transform_rawdata.generate_report() already knows how
+    to write out as the *_po-resolution_<ts>.jsonl traceability file (see
+    transform_rawdata.apply_objective_mapping on the granular/eval path and
+    objective_cache.build_resolution_detail/build_market_resolution_detail for the two
+    entry shapes - "resolution_kind" tells them apart in the same file). Generalises
+    that file to every PREAGGREGATED reshape module without requiring any of them to
+    change: whichever resolution mechanism a module actually calls while recording is
+    active - the rater/queue waterfall (the three Churchill modules and the Stonecoal
+    /Restricted Topics module), the market-only lookup (Teapot), both, or neither -
+    gets captured transparently. No-op when nothing was resolved either way."""
+    detail = []
+    if resolution:
+        detail.extend(objective_cache.build_resolution_detail(resolver, resolution))
+    if market_resolution:
+        detail.extend(objective_cache.build_market_resolution_detail(market_resolution))
+    if detail:
+        transform_info.setdefault("etl", {})["objective_resolution_detail"] = detail
+
+
 def process_preaggregated_item(item, project_metadata):
     """Handles a transformation_queue item for a project whose DSL module is
     "PREAGGREGATED" (canonicalised from the legacy "AGGREGATE" value upstream).
@@ -309,6 +332,22 @@ def process_preaggregated_item(item, project_metadata):
         process_item_dict["transform_info"] = {"transform_error": f"preaggregated_module_not_found: {e}"}
         return False, process_item_dict
 
+    # Recording starts before the module runs at all and is harvested once, after the
+    # whole ladder (declared + cascaded levels) is built - same per-item scope as
+    # apply_objective_mapping's `resolved` dict on the granular path. get_resolver()
+    # returns the identical cached instance the reshape module's own
+    # objective_cache.get_resolver(project_id) call will get (keyed by
+    # (mercury_id, cache-file mtime)), so this observes its resolve() calls without
+    # the module doing anything differently. Two independent resolution mechanisms
+    # exist across current reshape modules - the rater/queue waterfall (resolve()) and
+    # the market-only lookup (lookup_objective_for_market(), e.g. Teapot, which never
+    # touches the resolver at all) - so both are recorded; a module that uses neither,
+    # one, or the other leaves the corresponding capture empty - see
+    # _attach_resolution_detail.
+    resolver = objective_cache.get_resolver(project_id)
+    resolver.start_recording()
+    objective_cache.start_market_recording()
+
     combined_by_pattern = {}
 
     def get_combined_df(file_pattern):
@@ -350,16 +389,21 @@ def process_preaggregated_item(item, project_metadata):
                 continue
             declared[level] = report_df
     except Exception as e:
+        resolver.stop_recording()
+        objective_cache.stop_market_recording()
         logger.error(f"Error generating preaggregated reports for project {project_id}: {e}")
         process_item_dict["transform_info"] = {"transform_error": f"{e}"}
         return False, process_item_dict
 
     if not declared:
+        resolution = resolver.stop_recording()
+        market_resolution = objective_cache.stop_market_recording()
         logger.info(f"No preaggregated reports produced yet for project {project_id} - week {data_week_str}")
         process_item_dict["transform_info"] = {
             "project_id": project_id,
             "project_name": project_metadata.get("project_name"),
         }
+        _attach_resolution_detail(process_item_dict["transform_info"], resolver, resolution, market_resolution)
         process_item_dict["content_weeks"] = [data_week_str]
         process_item_dict["output_filenames"] = []
         return True, process_item_dict
@@ -367,9 +411,16 @@ def process_preaggregated_item(item, project_metadata):
     try:
         ladder, origins = build_ladder(declared, project_id, data_week_str, project_metadata, report_module)
     except Exception as e:
+        resolver.stop_recording()
+        objective_cache.stop_market_recording()
         logger.error(f"Error building QL ladder for project {project_id}: {e}")
         process_item_dict["transform_info"] = {"transform_error": f"ladder_build_failed: {e}"}
         return False, process_item_dict
+
+    # Harvested once the whole ladder is built (declared + cascaded levels) - see the
+    # start_recording() call above.
+    resolution = resolver.stop_recording()
+    market_resolution = objective_cache.stop_market_recording()
 
     # Lazy import: keeps ql_sync (and its own imports) out of the PREAGGREGATED import
     # path until a project actually produces a real QL-ladder table.
@@ -398,6 +449,7 @@ def process_preaggregated_item(item, project_metadata):
         "project_id": project_id,
         "project_name": project_metadata.get("project_name"),
     }
+    _attach_resolution_detail(process_item_dict["transform_info"], resolver, resolution, market_resolution)
     process_item_dict["content_weeks"] = [data_week_str]
     process_item_dict["output_filenames"] = output_filenames
 

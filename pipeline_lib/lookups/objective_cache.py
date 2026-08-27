@@ -655,6 +655,12 @@ class ObjectiveResolver:
         self.rater_assignments: dict = {}
         self.rater_cta_id: dict = {}
         self._memo: dict = {}
+        # None = not recording (the default/fast path). While recording, resolve()
+        # also mirrors every (rater, queue) -> outcome it decides (memo hits included)
+        # into this dict, so a caller with no visibility into a reshape module's
+        # internals (preaggregated_engine) can still recover exactly which resolutions
+        # happened for one transform item - see start_recording()/stop_recording().
+        self._recording = None
 
         if not self.available:
             msg = (
@@ -702,7 +708,24 @@ class ObjectiveResolver:
         hit = self._memo.get(key)
         if hit is None:
             hit = self._memo[key] = self._resolve(*key)
+        if self._recording is not None:
+            self._recording[key] = hit
         return hit
+
+    def start_recording(self) -> None:
+        """Begin/reset capture of every (rater, queue) -> outcome this resolver
+        decides via resolve(), memo hits included. For callers with no line of sight
+        into what a reshape module resolves internally (preaggregated_engine's
+        objective-resolution traceability) - see stop_recording()."""
+        self._recording = {}
+
+    def stop_recording(self) -> dict:
+        """Return the {(norm_rater, norm_queue): (objective_id, objective_name, rule)}
+        dict captured since the last start_recording(), and turn recording back off.
+        {} if start_recording() was never called or nothing resolved meanwhile."""
+        recording = self._recording or {}
+        self._recording = None
+        return recording
 
     def rater_detail(self, rater_id) -> tuple:
         """(cta_id, sorted [(objective_id, objective_name), ...]) for a rater, project-
@@ -759,6 +782,63 @@ class ObjectiveResolver:
         return (UNMAPPED, UNMAPPED, "unmapped_no_data")
 
 
+def build_resolution_detail(resolver: "ObjectiveResolver", resolved: dict) -> list:
+    """Turn a {(rater, queue): (objective_id, objective_name, rule)} mapping - either
+    transform_rawdata.apply_objective_mapping's own dict (granular/eval path) or an
+    ObjectiveResolver.stop_recording() capture (PREAGGREGATED path, see
+    preaggregated_engine.py) - into the traceability entries written to the
+    *_po-resolution_<ts>.jsonl file (transform_rawdata.generate_report()). One entry
+    per distinct (rater, queue) pair actually resolved, never per row. Answers, for any
+    contributor: which rule decided, whether their own CTA assignment was ambiguous
+    (more than one PO candidate), and whether the queue/workstream mapping was
+    consulted to break the tie. For reporting only - never fed back into resolution.
+    """
+    detail = []
+    for (rater, queue), (obj_id, obj_name, rule) in resolved.items():
+        cta_id, candidates = resolver.rater_detail(rater)
+        detail.append({
+            "resolution_kind": "rater_queue",
+            "rater_id": None if pd.isna(rater) else str(rater),
+            "rating_queue_name": None if pd.isna(queue) else str(queue),
+            "cta_id": cta_id,
+            "resolved_objective_id": obj_id,
+            "resolved_objective_name": obj_name,
+            "rule": rule,
+            "po_candidates": [name for _, name in candidates],
+            "workstream_used_to_disambiguate": rule in ("contributor_queue", "queue"),
+        })
+    detail.sort(key=lambda d: (d["rater_id"] or "", d["rating_queue_name"] or ""))
+    return detail
+
+
+def build_market_resolution_detail(recording: dict) -> list:
+    """Turn a start_market_recording()/stop_market_recording() capture into
+    *_po-resolution_<ts>.jsonl entries - the market-based counterpart of
+    build_resolution_detail(), for PREAGGREGATED sources that carry only a
+    market/workflow string and no rater/queue identity at all (e.g. Teapot's
+    lookup_objective_for_market() path - see that function's docstring for why no
+    rater/queue waterfall applies here). One entry per distinct market actually
+    resolved. "rule" is "single_candidate" (exactly one objective ever claimed this
+    market - nothing to disambiguate), "most_recently_modified" (more than one did;
+    the tie-break in lookup_objective_for_market() actually fired - "ambiguous" is
+    true), or "unmapped" (no objective in the registry claims this market at all).
+    For reporting only - never fed back into the resolution itself.
+    """
+    detail = []
+    for entry in recording.values():
+        detail.append({
+            "resolution_kind": "market",
+            "market": entry["market"],
+            "resolved_objective_id": entry["resolved_objective_id"],
+            "resolved_objective_name": entry["resolved_objective_name"],
+            "rule": entry["rule"],
+            "po_candidates": entry["po_candidates"],
+            "ambiguous": entry["rule"] == "most_recently_modified",
+        })
+    detail.sort(key=lambda d: d["market"] or "")
+    return detail
+
+
 # Per-process resolver cache, keyed by (project, cache-file mtime): a cache refresh
 # (os.replace of the sqlite file) changes the mtime and transparently invalidates.
 _RESOLVERS: dict = {}
@@ -795,6 +875,51 @@ def lookup_market_objectives(pipeline_project_id: str) -> dict:
     return {r[0]: r[1] for r in rows}
 
 
+def _market_objective_candidates(pipeline_project_id: str, market: str) -> list:
+    """[(objective_id, objective_name), ...] every objective of the project that
+    claims this market, most-recently-modified first - the raw material behind
+    lookup_objective_for_market()'s tie-break (and its traceability capture, see
+    start_market_recording()). [] when the project or market don't resolve."""
+    project = _mercury_of(pipeline_project_id)
+    norm = _norm_market(market)
+    if project is None or norm is None:
+        return []
+    rows = _query(
+        "SELECT project_objective_id, project_objective_name FROM market_objective "
+        "WHERE mercury_project_id = ? AND market = ? "
+        "ORDER BY last_modified_date_utc DESC",
+        (project, norm),
+    )
+    return [(r[0], r[1]) for r in rows]
+
+
+# None = not recording (the default/fast path); a dict while active - see
+# start_market_recording(). Module-level (not per-resolver) because, unlike the
+# rater/queue waterfall, this lookup has no per-project object to hang state off of -
+# it's a bare function called straight from a reshape module (e.g. Teapot).
+_MARKET_RECORDING: dict | None = None
+
+
+def start_market_recording() -> None:
+    """Begin/reset capture of every market -> outcome lookup_objective_for_market()
+    decides, for callers with no line of sight into what a reshape module resolves
+    internally (preaggregated_engine's objective-resolution traceability) - mirrors
+    ObjectiveResolver.start_recording() for the rater/queue waterfall. See
+    stop_market_recording()."""
+    global _MARKET_RECORDING
+    _MARKET_RECORDING = {}
+
+
+def stop_market_recording() -> dict:
+    """Return the {(pipeline_project_id, norm_market): {...}} dict captured since the
+    last start_market_recording(), and turn recording back off. {} if never started
+    or nothing resolved meanwhile."""
+    global _MARKET_RECORDING
+    recording = _MARKET_RECORDING or {}
+    _MARKET_RECORDING = None
+    return recording
+
+
 def lookup_objective_for_market(pipeline_project_id: str, market: str) -> tuple:
     """(objective_id, objective_name) for a market, case-insensitive - the reverse of
     lookup_market_objectives(), for aggregated sources that carry only a market/workflow
@@ -803,17 +928,25 @@ def lookup_objective_for_market(pipeline_project_id: str, market: str) -> tuple:
     new objective both active is the known case), there is no signal in this kind of
     source to disambiguate - the most recently modified objective wins, same tie-break
     as before this cache was made objective_id-keyed. Unresolved -> (None, None)."""
-    project = _mercury_of(pipeline_project_id)
-    norm = _norm_market(market)
-    if project is None or norm is None:
-        return None, None
-    rows = _query(
-        "SELECT project_objective_id, project_objective_name FROM market_objective "
-        "WHERE mercury_project_id = ? AND market = ? "
-        "ORDER BY last_modified_date_utc DESC",
-        (project, norm),
-    )
-    return (rows[0][0], rows[0][1]) if rows else (None, None)
+    candidates = _market_objective_candidates(pipeline_project_id, market)
+    if not candidates:
+        result = (None, None)
+        rule = "unmapped"
+    else:
+        result = candidates[0]
+        rule = "single_candidate" if len(candidates) == 1 else "most_recently_modified"
+
+    if _MARKET_RECORDING is not None:
+        norm = _norm_market(market)
+        _MARKET_RECORDING[(pipeline_project_id, norm)] = {
+            "market": market,
+            "resolved_objective_id": result[0],
+            "resolved_objective_name": result[1],
+            "rule": rule,
+            "po_candidates": [name for _, name in candidates],
+        }
+
+    return result
 
 
 def market_to_objective_map(pipeline_project_id: str) -> dict:

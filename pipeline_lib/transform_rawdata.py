@@ -406,24 +406,10 @@ def apply_objective_mapping(eval_df, project_id, project_config):
 
     # Traceability: one entry per distinct (rater, queue) combination actually resolved
     # in this run - not per row, since resolved is already deduplicated on that key.
-    # Answers, for any contributor in this file: which rule decided, whether their
-    # own CTA assignment was ambiguous (more than one PO candidate), and whether the
-    # queue/workstream mapping was consulted to break the tie. For reporting only -
-    # never fed back into the resolution itself.
-    resolution_detail = []
-    for (rater, queue), (obj_id, obj_name, rule) in resolved.items():
-        cta_id, candidates = resolver.rater_detail(rater)
-        resolution_detail.append({
-            "rater_id": None if pd.isna(rater) else str(rater),
-            "rating_queue_name": None if pd.isna(queue) else str(queue),
-            "cta_id": cta_id,
-            "resolved_objective_id": obj_id,
-            "resolved_objective_name": obj_name,
-            "rule": rule,
-            "po_candidates": [name for _, name in candidates],
-            "workstream_used_to_disambiguate": rule in ("contributor_queue", "queue"),
-        })
-    resolution_detail.sort(key=lambda d: (d["rater_id"] or "", d["rating_queue_name"] or ""))
+    # Shared with the PREAGGREGATED path (preaggregated_engine.py, via
+    # ObjectiveResolver.start_recording()/stop_recording()) so both paths produce the
+    # exact same *_po-resolution_<ts>.jsonl shape - see objective_cache.build_resolution_detail.
+    resolution_detail = objective_cache.build_resolution_detail(resolver, resolved)
     if resolution_detail:
         stats["objective_resolution_detail"] = resolution_detail
 
