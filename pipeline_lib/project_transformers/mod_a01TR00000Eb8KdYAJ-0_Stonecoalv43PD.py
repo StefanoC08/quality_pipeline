@@ -15,6 +15,16 @@ TP or TN, 0% when FP or FN, so the rolled-up accuracy is (TPs + TNs) / (TPs + TN
 FNs). The masterfile's project metric for this project is "Accuracy" (base "audit"), so
 score == accuracy here.
 
+`jobs_total`/`jobs_correct` in the emitted contributor rows are therefore the CONFUSION
+counters (tp+fp+tn+fn / tp+tn), not a raw job/row count - `jobs_distinct` (row count,
+purely informative) is a separate field. This matters beyond this row: at objective/
+workflow rollup, `preaggregated_engine._recompute_metric_panel()` recomputes score_job as
+SUM(jobs_correct)/SUM(jobs_total) from the summed counters - it never reads this row's own
+`accuracy`/`score` back. Feeding it the row count instead of the confusion total would
+silently desync the rolled-up score from (TPs+TNs)/(TPs+TNs+FPs+FNs) whenever a row has no
+confusion classification at all (all four mTP/mFP/mTN/mFN zero, so confusion_total < row
+count) - fixed 2026-08 after exactly that divergence showed up in ql-workflow/ql-objective.
+
 The workbook is cumulative (contains full history to date, not just the current week), so
 every row must be filtered down to the target reporting week before aggregating: WC is the
 week-commencing (Saturday) date; WE = WC + 6 days is the week-ending (Friday) date that
@@ -127,8 +137,11 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
         fn = float(g[FN_COLUMN].sum())
         # No real job-id column in this source, but each row already IS one job audit
         # (one golden-set evaluation), so the row count is an exact job count for this
-        # rater this week, not an approximation.
-        jobs_total = len(g)
+        # rater this week, not an approximation. Kept ONLY for jobs_distinct (an
+        # informative count) - it is NOT used as the scoring denominator below, because
+        # a row with no mTP/mFP/mTN/mFN classification at all (all four zero) still
+        # counts here but carries no confusion signal.
+        jobs_distinct_count = len(g)
         jobs_correct = int(tp + tn)
         confusion_total = tp + fp + tn + fn
         accuracy = (jobs_correct / confusion_total) if confusion_total else np.nan
@@ -156,7 +169,7 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
             # market) - but once obj_id is known, market is looked up from it.
             "market": markets.get(obj_id, pd.NA),
             "market_overridden": False,
-            "jobs_distinct": jobs_total,
+            "jobs_distinct": jobs_distinct_count,
             "auditors_distinct": g[AUDITOR_COLUMN].nunique(),
             # WORKFLOW_COLUMN (queue_name) is used above as the RATING queue signal -
             # there is no separate audit-queue column in this source.
@@ -169,7 +182,16 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
             "labels_relative": pd.NA,
             "weight_total": pd.NA,
             "weight_correct": pd.NA,
-            "jobs_total": jobs_total,
+            # jobs_total/jobs_correct are the CONFUSION-consistent scoring counters
+            # (confusion_total / tp+tn), NOT jobs_distinct's raw row count - this is
+            # what makes SUM(jobs_correct)/SUM(jobs_total) at objective/workflow
+            # rollup (preaggregated_engine._recompute_metric_panel(), which recomputes
+            # score_job from these two summed counters, never from this row's own
+            # `accuracy`) stay algebraically identical to (TP+TN)/(TP+TN+FP+FN). Using
+            # jobs_distinct's row count here instead would silently diverge from that
+            # formula at every level coarser than contributor whenever a row carries no
+            # confusion classification at all (confusion_total < row count).
+            "jobs_total": confusion_total,
             "jobs_correct": jobs_correct,
             "score": score,
             "accuracy": accuracy,
