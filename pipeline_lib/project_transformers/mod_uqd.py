@@ -290,7 +290,8 @@ def uqd_transform(df, stats, mod_config):
                 "label2": 0.5,
                 "label3": 1,
                 "label4": 2
-        }
+        },
+        "na_on_blank_response": False  # blank vs blank (non-applicable sub-question) -> excluded, not counted correct
     }
     """
 
@@ -309,6 +310,7 @@ def uqd_transform(df, stats, mod_config):
     binary_labels = mod_config.get("binary_labels", [])
     label_weights = mod_config.get("label_weights", {})
     use_provided_job_score = mod_config.get("use_provided_job_score", False)
+    na_on_blank_response = mod_config.get("na_on_blank_response", False)
 
     stats["quality_methodology"] = quality_methodology
     stats["use_extracted"] = use_extracted
@@ -317,6 +319,7 @@ def uqd_transform(df, stats, mod_config):
     stats["binary_labels"] = binary_labels
     stats["label_weights"] = label_weights
     stats["use_provided_job_score"] = use_provided_job_score
+    stats["na_on_blank_response"] = na_on_blank_response
 
     
     needs_auditor = quality_methodology in ("audit", "golden")
@@ -547,8 +550,13 @@ def uqd_transform(df, stats, mod_config):
         df = tu.add_binary_flags(df, binary_labels)
         #[workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type]
 
-        df = tu.add_responses_match(df, col_name="is_correct", case_sensitive=False, strip=True)
+        df = tu.add_responses_match(df, col_name="is_correct", case_sensitive=False, strip=True, na_if_blank=na_on_blank_response)
         #[workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct]
+
+        # Non-applicable sub-question (blank on both sides): not evaluable, exclude from denominator
+        mask_outcome_undefined = df["is_correct"].isna()
+        stats["skipped_outcome_undefined"] = int(mask_outcome_undefined.sum())
+        df = df[~mask_outcome_undefined].copy()
 
     #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct]
     #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response]

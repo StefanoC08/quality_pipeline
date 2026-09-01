@@ -264,7 +264,8 @@ def add_binary_flags(df_long: pd.DataFrame, binary_labels: list[dict]) -> pd.Dat
 def add_responses_match(df_long: pd.DataFrame,
                         col_name: str = "is_correct",
                         case_sensitive: bool = True,
-                        strip: bool = True) -> pd.DataFrame:
+                        strip: bool = True,
+                        na_if_blank: bool = False) -> pd.DataFrame:
     out = df_long.copy()
 
     if "auditor_response" not in out.columns:
@@ -282,7 +283,12 @@ def add_responses_match(df_long: pd.DataFrame,
         r = r.str.lower()
         a = a.str.lower()
 
-    out[col_name] = (r == a)
+    match = (r == a)
+    if na_if_blank:
+        # sotto-domanda non applicabile su entrambi i lati: non valutabile, non un match
+        match = match.astype("boolean").mask((r == "") | (a == ""), pd.NA)
+
+    out[col_name] = match
 
     return out
 
