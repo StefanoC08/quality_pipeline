@@ -1,9 +1,18 @@
-# Refactor Plan — Quality Pipeline (v2)
+# Refactor Plan — Quality Pipeline (v3)
 
 > Piano di refactoring verso un'architettura containerizzata (Docker su EC2) con stato su Postgres.
-> Versione 2 (2026-07-09): integra le modifiche strutturali concordate (ledger per-file, stato report
-> per-partizione, pipeline di step esplicita, schema aggregato UQA), la **deprecazione del CQR** e la
-> suddivisione in sezioni autonome, ognuna eseguibile da un agente LLM economico (Opus o Sonnet).
+> Versione 3 (2026-09-14): rimuove le sezioni superate dal refactor pragmatico della QL table ladder
+> avvenuto nel codice reale (2026-08, vedi `CLAUDE.md`), indipendentemente da questo piano.
+> **In particolare sono state rimosse per intero**: la vecchia S2 (deprecazione CQR/SPOTCHECK — già
+> avvenuta nel repo), l'intera sezione §4 "UQA" e le sezioni S14-S16 che la implementavano (lo
+> schema aggregato unificato che proponevano non è mai stato costruito così; al suo posto esiste
+> oggi, nel codice, la **QL table ladder** — 6 livelli + `ql-stream` — con un design diverso: vedi
+> `CLAUDE.md` per lo schema autorevole e aggiornato). Le sezioni superstiti sono state corrette dove
+> citavano file/moduli/nomi non più esistenti (layer OLAP legacy: `olap_sync.py`, `queryrun.py`,
+> i template `smr_*.sql`, `query_map_info.py`, il vecchio schema `UQv2`/`UQ_V2_DTYPES`, il modulo
+> `AGGREGATE`/`aggregate_engine.py`), ma **non sono state riverificate riga per riga**: prima di
+> eseguire una sezione, un agente deve comunque leggere il codice reale e trattare questo piano come
+> intento/target, non come verità corrente. Vedi le note "⚠️ da rivalidare" sparse nel documento.
 >
 > I prompt sono in inglese (rendono meglio) e pronti da incollare in una nuova sessione Claude Code.
 
@@ -14,9 +23,10 @@
 Ogni sezione va eseguita in una **sessione agente separata**, su un **branch dedicato**, e rispetta
 queste regole (sono ripetute nei prompt, ma valgono sempre):
 
-1. Leggere `CLAUDE.md` e i documenti indicati **prima** di toccare il codice.
-2. La pipeline è in produzione (alimenta un dashboard Power BI attivo). Nessun file sotto
-   `PIPELINE_ROOT_PATH` va toccato. Niente big-bang: ogni sezione lascia la pipeline funzionante.
+1. Leggere `CLAUDE.md` e i documenti indicati **prima** di toccare il codice — `CLAUDE.md` è la
+   fonte di verità sullo stato attuale del codice, questo piano è il target/intento.
+2. La pipeline è in produzione (alimenta un dashboard Power BI attivo sulle tabelle QL). Nessun file
+   sotto `PIPELINE_ROOT_PATH` va toccato. Niente big-bang: ogni sezione lascia la pipeline funzionante.
 3. Dalla sezione S3 in poi, la **suite golden-master è il gate di accettazione**: `pytest` verde
    prima di iniziare e alla fine, output byte-identici salvo dove la sezione dichiara il contrario.
    Se un golden diverge inaspettatamente: fermarsi e riconciliare, mai "aggiornare" i golden per
@@ -30,49 +40,92 @@ queste regole (sono ripetute nei prompt, ma valgono sempre):
 ## 2. Diagnosi sintetica (perché questo piano)
 
 ### Debiti di implementazione
-- **Side-effect a import-time**: 4 moduli leggono il masterfile Excel e creano i queue manager
-  all'import; nessun modulo è importabile senza l'albero cartelle. Testabilità zero.
-- **`pipeline_utils.py` god-module** (852 righe): registry, date, I/O, hashing, UQv2, code — tutto insieme.
-- **Stato su CSV fragile**: coda riscritta per intero a ogni item senza atomicità; `FileLock` con
-  race TOCTOU, non crash-safe; `pop()` non marca l'in-flight; liste serializzate con `repr()` e
-  rilette con `ast.literal_eval`.
-- **Nessuna validazione DSL**: config malformata → `{}` silenzioso; contratti = dict non tipizzati;
-  errori transformer via `stats["transform_error"]` per convenzione.
-- **Duplicazione ~40–50%** nei transformer; boilerplate CTE copiato in ~30 template SQL;
-  client Mode API duplicato integralmente tra `queue_lookup.py` e `project_lookup.py`.
-- **Config Windows-coupled**: default `C:\`, dotenv risolto sulla CWD, Excel COM per
-  `--project-sync`, CSV `utf-8-sig`.
+- **Side-effect a import-time**: CONFERMATO ancora reale (verificato 2026-09-14). A livello di
+  modulo (fuori da funzioni), `rawdata_fetch.py:22`, `transform_rawdata.py:33` e `ql_sync.py:44`
+  chiamano tutti `pipeline_utils.load_project_info(...)` (lettura Excel del masterfile) al semplice
+  `import`; `powerbi.py:9` bakea l'URL del webhook PBI a import invece di rileggerlo dentro
+  `powerbi_refresh()`. `main.py` importa questi tre moduli in modo lazy dentro `main()` proprio per
+  aggirare il problema — ma la sua stessa `setup_logging()` (riga 56) gira a import time, non dentro
+  `main()`. Nessun modulo è importabile senza l'albero cartelle. Testabilità zero.
+- **`pipeline_utils.py` god-module**: registry, date, I/O, hashing, eval table, code — tutto insieme
+  (CONFERMATO 1233 righe al 2026-09-14, in crescita rispetto alle 852 di luglio 2026).
+- **Stato su CSV fragile**: coda riscritta per intero a ogni item senza atomicità in più punti;
+  `FileLock` con race TOCTOU, non crash-safe (confermato ancora presente: vedi il gotcha "`FileLock`
+  doesn't clean up on crash" in `CLAUDE.md`); `pop()` non marca l'in-flight (confermato: gotcha
+  "`TransformationQueueManager.pop()` has no processing marker" in `CLAUDE.md` — **questo debito è
+  ancora reale oggi**, non è stato risolto dal refactor QL).
+- **Nessuna validazione DSL**: config malformata → `{}` silenzioso (confermato ancora vero in
+  `CLAUDE.md`: "There is no schema validation on this JSON: a malformed config silently becomes
+  `{}`"); contratti = dict non tipizzati; errori transformer via `stats["transform_error"]` per
+  convenzione.
+- **Duplicazione nei transformer**: ~40-50% mechanical duplication stimata nel 2026-07 tra i moduli
+  `mod_*.py` (⚠️ da rivalidare quantitativamente, ma la struttura a moduli paralleli non è cambiata).
+- **Config Windows-coupled**: default `C:\` nei path (ancora veri, per design — Postgres/S9 li
+  rimuoverà). **RISOLTO per la parte dotenv**: confermato che `.env` è oggi risolto rispetto alla
+  root del repo (`config.py:7-9`, `Path(__file__).resolve().parent.parent / ".env"`), non alla CWD —
+  questa parte del debito non esiste più, S5 non deve rifarla, solo preservarla in `Settings`. Excel
+  COM per `--project-sync` resta Windows-only per design. CSV `utf-8-sig`.
 
-### Debiti di design (modifiche strutturali concordate)
-- **Snapshot/diff → ledger per-file**: il diff "ultime due snapshot" è una CDC fatta in casa,
-  con stato implicito e crescita illimitata del CSV. Sostituito da una tabella per-file
-  (`hash_corrente` vs `hash_processato`): idempotente per costruzione.
-- **Tracking OLAP fuori dalla coda**: i report sono funzione dei Parquet; lo stato giusto è
-  "partizione (progetto, settimana, report) sporca", non una colonna sulla riga di coda.
-- **Pipeline di trasformazione esplicita**: oggi il flusso load→preprocess→transform→enrich→uqv2→write
-  è spalmato su 3 file e comunica mutando dict condivisi (roster iniettati dentro `module_config`).
-- **Percorso AGGREGATE**: replica a mano gli schemi dei report SQL → unificazione tramite lo
-  schema canonico aggregato **UQA** (vedi §4).
-- **CQR: deprecato** — funzionalità non più necessaria, viene rimossa (S2).
-- **SPOTCHECK: deprecato** — il censimento del masterfile live (2026-07-09) mostra che nessun
-  progetto (attivo o deprecato) usa il modulo; rimosso in S2, recuperabile dalla history.
-- **Status masterfile non documentati**: il masterfile live contiene anche `Blocked - Issue`,
+~~**Client Mode API duplicato tra `queue_lookup.py` e `project_lookup.py`**~~ — **RISOLTO nel
+codice reale**, non più un debito: esiste oggi `pipeline_lib/lookups/mode_client.py` come unica
+implementazione REST/Mode, con `queue_lookup.py`/`project_lookup.py`/`objective_cache.py` come thin
+users (vedi `CLAUDE.md` §"Mode Analytics client"). La voce equivalente in S7 va quindi saltata o
+ridotta a una verifica di conformità, non riscritta da zero.
+
+~~**Boilerplate CTE copiato in ~30 template SQL**~~ — **RISOLTO/SUPERATO**: l'intero layer OLAP
+legacy (`olap_sync.py`, `queryrun.py`/SafeDict, i ~30 template `smr_*.sql`) è stato **rimosso dal
+repository nel 2026-08**, non refactorizzato. Al suo posto esiste oggi un set molto più piccolo e
+già de-duplicato di template DuckDB (`pipeline_lib/sql/levels/*.sql`, 4 fact + 6 level, resi con un
+renderer strict in `runner.py`) — vedi §"SQL templates" in `CLAUDE.md`. Le sezioni che proponevano
+di deduplicare l'OLAP legacy (S15, e parti di S9/S13) sono superate da questo fatto, non solo dal
+design UQA proposto qui.
+
+### Debiti di design (modifiche strutturali ancora da fare)
+- **Snapshot/diff → ledger per-file**: il diff "ultime due snapshot" è ancora oggi una CDC fatta in
+  casa (`rawdata_fetch.generate_rawdata_snapshot`/`compare_rawdata_snapshots`), con stato implicito
+  e crescita illimitata del CSV. Debito reale, non risolto dal refactor QL. Sostituibile da una
+  tabella per-file (`hash_corrente` vs `hash_processato`): idempotente per costruzione.
+- **Tracking della materializzazione fuori dalla coda**: nel codice reale oggi il tracking della QL
+  sync vive come colonna `ql_sync` su `transformation_queue.csv` (valori `""`/`true`/`failed`/
+  `no_parquet`/`aggregate`/`skipped_backfill`, vedi `CLAUDE.md` §"Queue tracking") — non nel design
+  "report_state per-partizione" che questo piano proponeva per l'OLAP legacy (ormai rimosso). Il
+  problema di fondo (stato di derivazione bolted-on sulla riga di coda invece che su una vera tabella
+  per-partizione) resta valido come debito, ma S9 va riletto sostituendo "OLAP dirty-partition" con
+  "QL sync per (progetto, settimana, livello)".
+- **Pipeline di trasformazione esplicita**: oggi il flusso load→preprocess→transform→enrich→eval→write
+  è ancora spalmato su più file (`transform_rawdata.py`, `dispatcher.py`) e comunica mutando dict
+  condivisi. Debito reale, non risolto.
+- **Status masterfile non documentati**: il masterfile live può contenere anche `Blocked - Issue`,
   `In Progress`, `Unknown`; il codice esclude solo Hidden/Deprecated, quindi questi vengono
-  processati come attivi (alcuni con config vuota → falliranno in silenzio a transform).
-  Gestione esplicita in S7.
+  processati come attivi (alcuni con config vuota → falliranno in silenzio a transform). ⚠️ da
+  rivalidare con un censimento aggiornato del masterfile live. Gestione esplicita proposta in S7.
 
-### Bug puntuali (fixati in S1)
-- `rawdata_fetch.py:192` — `raise` nudo senza eccezione attiva.
-- `smr_workflow_multi.sql:211-212` — colonna `workflow_f1score` duplicata.
-- `queues.py:125` — `get_snapshot_item` rotto (variabile inesistente) e inutilizzato.
-- `mod_uqd.py:432` — `result` costruito due volte, il primo scartato.
-- `query_map_info.py:52-59` — ramo `base_code == 'R'` irraggiungibile.
-- Riscritture non atomiche della coda in `queues.py` (pop/complete_transform/mark_olap_synced/reset).
+### Bug puntuali (CONFERMATI 2026-09-14, pronti per S1)
+> Il layer OLAP legacy citato in due delle voci originali (`smr_workflow_multi.sql`,
+> `query_map_info.py`) è stato rimosso interamente dal repository nel 2026-08 — quelle voci sono
+> state tolte da questa lista perché i file non esistono più. Tutte le voci sotto sono state
+> riverificate riga per riga nel codice reale.
+- `rawdata_fetch.py:192` — `raise` nudo senza eccezione attiva (dentro `scan_rawdata_project_folder`,
+  quando `project_config` è vuoto e il progetto è attivo). Solleva `RuntimeError: No active
+  exception to re-raise` se non c'è un'eccezione in corso.
+- `queues.py:139` (spostato da 125) — `SnapshotManager.get_snapshot_item` rotto: usa la variabile
+  `snapshot_id` (mai definita nello scope, il parametro si chiama `item`) alla riga 148 → `NameError`
+  certo se chiamato. Nessun chiamante in tutto il repo.
+- `mod_uqd.py:505-506` / `535-536` — `result` costruito due volte; la prima costruzione (505-506) è
+  morta, tra le due si usano solo `rater_labels_pivoted`/`auditor_labels_pivoted`.
+- **Riscritture non atomiche della coda**: CONFERMATO su tutti i metodi di scrittura di
+  `TransformationQueueManager` — nessuno usa il pattern atomico. Tutti scrivono con
+  `df.to_csv(self.filepath, index=False)` diretto sul file live: `pop` (riga 358),
+  `complete_transform` (402), `mark_ql_sync` (426), `reset_ql_sync` (445),
+  `mark_ql_backfill_skipped` (468). Per confronto, `SnapshotManager.prune` (186-188) nello stesso
+  file usa correttamente tmp-file + `os.replace()` — è il pattern da replicare sugli altri cinque.
 
 ### Cosa si preserva
 - Il modello a stadi indipendenti e rilanciabili singolarmente.
-- Lo schema canonico UQv2 (`UQ_V2_DTYPES`) e le scritture Parquet atomiche.
-- DuckDB come motore report embedded sui Parquet.
+- Lo schema canonico **eval table** (`EVAL_DTYPES` in `pipeline_lib/config.py` — rinominato da
+  `UQ_V2_DTYPES`/"UQv2" nel refactor 2026-08) e le scritture Parquet atomiche.
+- DuckDB come motore di derivazione/report embedded sui Parquet (oggi: la QL table ladder via
+  `pipeline_lib/sql/levels/`).
 - La DSL config-driven nel masterfile Excel (con validazione aggiunta).
 
 ---
@@ -81,14 +134,13 @@ queste regole (sono ripetute nei prompt, ma valgono sempre):
 
 | Decisione | Scelta |
 |---|---|
-| Ruolo Postgres | Stato e orchestrazione: registry progetti, **file ledger**, claim di lavorazione, **report_state**, log dei run. Non è un data warehouse: i dati restano Parquet. |
-| Motore report | DuckDB sui Parquet (UQv2 + UQA). Nessuna riscrittura in dialetto Postgres. |
+| Ruolo Postgres | Stato e orchestrazione: registry progetti, **file ledger**, claim di lavorazione, stato di sincronizzazione QL (equivalente del vecchio "report_state" ma per livello QL, non per report OLAP), log dei run. Non è un data warehouse: i dati restano Parquet. |
+| Motore report | DuckDB sui Parquet (eval table + QL ladder). Nessuna riscrittura in dialetto Postgres. Non si introduce un nuovo schema aggregato "UQA": quello che l'UQA doveva risolvere (unificare progetti granulari e PREAGGREGATED) è già risolto nel codice reale dalla QL ladder — vedi `CLAUDE.md`. |
 | Masterfile Excel | Resta l'interfaccia di authoring; stage `registry-sync` lo valida (pydantic, fail-fast per progetto) e lo materializza in Postgres. `--project-sync` (Excel COM) resta utility Windows-only fuori dal container. |
-| Percorsi dati | Due schemi canonici: **UQv2** (granulare, invariato) e **UQA** (aggregato, nuovo — §4). Tutti i report nascono da UQA, tranne i dump intrinsecamente granulari che restano su UQv2. |
+| Percorsi dati | Un solo schema canonico multi-livello: l'**eval table** (livello 0, granulare) + la **QL table ladder** (livelli 1-6 più `ql-stream`), già derivata via DuckDB nel codice attuale. Il container esegue esattamente questa pipeline, non ne introduce una parallela. |
 | Scambio SharePoint su EC2 | Sidecar `rclone`: sync-in raw → run → sync-out output. Contratto col team Data (SharePoint→Databricks) invariato. |
-| Scheduling | cron/systemd timer che lancia `qpipeline run --auto`; log dei run in Postgres. |
+| Scheduling | cron/systemd timer (o equivalente in container) che lancia `python main.py --auto`; log dei run in Postgres. |
 | Secrets | Env var da AWS SSM/Secrets Manager; rotazione delle credenziali Mode e del webhook PBI alla migrazione. |
-| CQR | Rimosso. |
 
 ### Layout target del repository
 
@@ -99,19 +151,19 @@ quality_pipeline/
 ├── docker-compose.yml              # pipeline + postgres per sviluppo locale
 ├── migrations/                     # SQL numerate + runner minimale
 ├── src/qpipeline/
-│   ├── cli.py                      # typer: snapshot|transform|olap|pbi|registry-sync|migrate|run --auto
+│   ├── cli.py                      # typer: snapshot|transform|ql|pbi|registry-sync|migrate|run --auto
 │   ├── settings.py                 # pydantic-settings, fail-fast, niente default C:\
-│   ├── models/                     # ProjectMetadata, DSL (union su "module"), TransformResult, schemi report
+│   ├── models/                     # ProjectMetadata, DSL (union su "module"), TransformResult
 │   ├── registry/                   # loader Excel → validazione → tabella project
-│   ├── state/                      # repos Postgres: ledger, report_state, runs (psycopg3)
-│   ├── stages/                     # scan.py, transform.py (pipeline a step), olap.py, publish.py
+│   ├── state/                      # repos Postgres: ledger, ql_sync_state, runs (psycopg3)
+│   ├── stages/                     # scan.py, transform.py (pipeline a step), ql.py, publish.py
 │   ├── transformers/
 │   │   ├── core.py                 # step condivisi (info columns, clean id/date, output assembly)
 │   │   ├── strategies/             # outcome.py, multi_unpivoted.py, pivoted.py, rubric.py
 │   │   ├── sources/                # uqd.py, cvs.py, halo.py, gala.py (thin adapter)
 │   │   ├── adhoc/                  # mod_<project_id>.py (config + hook)
-│   │   └── aggregate/              # engine + mapper per-progetto verso UQA
-│   ├── reporting/                  # derivazione UQv2→UQA (per base) + template report condivisi
+│   │   └── preaggregated/          # engine + reshape module per-progetto (ex "aggregate/")
+│   ├── ql/                         # i template pipeline_lib/sql/levels/ attuali, portati nel nuovo layout
 │   └── io/                         # storage/fs helpers, mode_client.py
 ├── tests/                          # golden harness + fixtures
 └── tools/                          # ex utils/ + project_sync_windows.py + script di migrazione
@@ -123,217 +175,135 @@ quality_pipeline/
 SharePoint (raw exports)
    │  rclone sync-in
    ▼
-/data/rawdata ──► container qpipeline ──► /data/pipeline (UQv2/UQA Parquet, OLAP CSV)
+/data/rawdata ──► container qpipeline ──► /data/pipeline (Data_Tables: eval + QL parquet/csv)
                         │    ▲                   │  rclone sync-out
                         ▼    │                   ▼
                    Postgres (stato)         SharePoint ──► team Data ──► Databricks
                                                  │
-                                                 └──► Power BI (webhook refresh invariato)
+                                                 └──► Power BI (webhook refresh invariato, legge Data_Tables/csv)
 ```
 
 ---
 
-## 4. UQA — unificazione dei percorsi granulare e aggregato
-
-**Problema**: alcuni progetti forniscono dati granulari (→ UQv2 Parquet → report via SQL); altri
-forniscono solo dati già aggregati (→ percorso AGGREGATE che oggi **reimplementa a mano gli schemi
-colonna dei report finali**, con 3 moduli duplicati al 95% e rischio di divergenza silenziosa a ogni
-modifica dei template).
-
-**Soluzione**: un secondo schema canonico alla grana aggregata, il minimo comune denominatore dei
-due mondi. Grana: `(progetto, settimana, workflow, rater, label)` con contatori additivi.
+## 4. Mappa delle sezioni
 
 ```
-granulari:  raw ─► transform ─► UQv2.parquet ─► derivazione SQL (1 per base) ─► UQA.parquet ─┐
-                                                                                             ├─► template report CONDIVISI ─► CSV OLAP
-aggregati:  raw ─► mapper per-progetto (validato) ─────────────────────────► UQA.parquet ───┘
-```
-
-Schema UQA (bozza, da finalizzare in S14):
-
-| Colonna | Note |
-|---|---|
-| `mercury_project_id`, `segment`, `pipeline_project_id` | come UQv2 |
-| `reporting_week`, `workflow` | dimensioni sempre presenti |
-| `rater_id`, `label` | **nullable**: un progetto aggregato può fornire solo grana workflow o rater |
-| `source_grain` | `rater_label` \| `rater` \| `workflow` — grana più fine disponibile |
-| `jobs_total`, `jobs_correct` | contatori job (float: pesi ammessi) |
-| `labels_total`, `labels_correct`, `tp`, `fp`, `tn`, `fn` | contatori label/confusion |
-| `labels_exact`, `labels_relative` | solo base ordm |
-| `weight_total`, `weight_correct` | somme pesate |
-| `pipeline_base`, `pipeline_metric`, `pipeline_project_target` | metadati per i template |
-
-Conseguenze:
-- La logica pesante degli attuali template (dedup per job, consensus multi-review, scoring) si
-  sposta **una sola volta per base** nella derivazione UQv2→UQA (4 file SQL).
-- I report (`smr-workflow`, `smr-rater-label`, `smr-error-contribution`, `uqv2-quality-rater`,
-  `uqv2-quality-rater-job`, `smr-rubric-analysis`) diventano proiezioni semplici su UQA,
-  **condivise tra tutte le basi e tra progetti granulari e aggregati**. Dai ~30 template attuali
-  si scende a ~4 derivazioni + ~6 report.
-- `dmp-job-incorrect` e `smr-job-label` sono intrinsecamente granulari: restano su UQv2, solo per
-  i progetti granulari (gli aggregati non li hanno nemmeno oggi).
-- I report richiedono una grana minima: se un progetto aggregato fornisce solo grana `workflow`,
-  i report a grana rater/label per quel progetto vengono saltati con un log chiaro (comportamento
-  equivalente a oggi, dove i livelli sono hard-coded per modulo).
-- I 3 moduli aggregate duplicati collassano in mapper leggeri verso uno schema validato.
-
-**Fallback dichiarato**: se in S15 l'equivalenza byte-identica sui golden si rivelasse
-irraggiungibile per qualche report (logica genuinamente non fattorizzabile via UQA), quel report
-resta sul template attuale per base e lo si annota — l'unificazione non è tutto-o-niente.
-
----
-
-## 5. Mappa delle sezioni
-
-```
-Wave A (subito, indipendenti):      S1 igiene+bugfix   S2 rimozione CQR+SPOTCHECK
-Wave B (prerequisito di tutto):     S3 golden harness  ← fixture estratte dai dati reali (anonimizzate)
+Wave A (subito, indipendente):      S1 igiene+bugfix (voci confermate riga per riga il 2026-09-14, pronta per l'esecuzione)
+Wave B (prerequisito di tutto):     S3 golden harness  ← ⚠️ da riscrivere: confronto contro l'eval table + QL ladder attuali, non più contro OLAP/queryrun (rimossi)
 Wave C (fondamenta):                S4 src layout → S5 settings/lazy-init → S6 logging
 Wave D (modelli):                   S7 registry tipizzato → S8 contratto transform
-Wave E (stato):                     S9 Postgres (ledger + claim + report_state + runs)
+Wave E (stato):                     S9 Postgres (ledger + claim + stato QL sync + runs)
 Wave F (transformer):               S10 core condiviso → S11 strategie generic → S12 famiglia rubric
                                     → S13 pipeline a step esplicita
-Wave G (reporting/UQA):             S14 schema+derivazione UQA → S15 report su UQA → S16 aggregate su UQA
 Wave H (deploy):                    S17 Docker → S18 rclone/EC2 runbook
 ```
 
+> **Rimosse in questa revisione**: la vecchia S2 (CQR/SPOTCHECK — già rimossi dal repo, non serve più
+> una sezione dedicata) e l'intera Wave G (S14 schema UQA, S15 report su UQA, S16 progetti
+> PREAGGREGATED → UQA): l'unificazione dei percorsi granulare/PREAGGREGATED che proponevano è già
+> avvenuta nel codice reale, con un design diverso (la QL table ladder), indipendentemente da questo
+> piano. Non c'è più un'unificazione da fare in quella direzione.
+
 | Sez. | Contenuto | Modello | Rischio | Dipende da |
 |---|---|---|---|---|
-| S1 | Dead code + bugfix | Sonnet | Basso | — |
-| S2 | Deprecazione CQR e SPOTCHECK | Sonnet | Basso | — |
-| S3 | Golden-master harness (fixture da dati reali, anonimizzate) | Opus | Medio | S1, S2 |
+| S1 | Dead code + bugfix (verificata riga per riga il 2026-09-14, pronta per l'esecuzione) | Sonnet | Basso | — |
+| S3 | Golden-master harness (⚠️ da riscrivere contro eval+QL, non OLAP) | Opus | Medio | S1 |
 | S4 | pyproject + src layout | Sonnet | Basso | S3 |
 | S5 | Settings pydantic + niente side-effect import | Opus | Medio | S4 |
 | S6 | Logging unificato | Sonnet | Basso | S5 |
-| S7 | Registry tipizzato + validazione DSL + Mode client unico | Opus | Medio | S5 |
+| S7 | Registry tipizzato + validazione DSL (il client Mode unico esiste già, vedi §2) | Opus | Medio | S5 |
 | S8 | Contratto transformer tipizzato | Sonnet | Basso | S7 |
-| S9 | Stato su Postgres (ledger, claim, report_state, runs) | Opus | Medio | S7 |
+| S9 | Stato su Postgres (ledger, claim, stato QL sync, runs) | Opus | Medio | S7 |
 | S10 | Step condivisi transformer | Opus | **Alto** | S3, S8 |
 | S11 | mod_generic → strategie | Opus | **Alto** | S10 |
 | S12 | Famiglia rubric (HALO/GALA) + adhoc | Opus | **Alto** | S10 |
 | S13 | Pipeline di trasformazione a step espliciti | Opus | Medio | S10–S12 |
-| S14 | Schema UQA + derivazione per base (additivo) | Opus | Medio | S3 |
-| S15 | Report unificati su UQA (gate golden) | Opus | **Alto** | S14, S9 |
-| S16 | Progetti aggregate → mapper UQA | Opus | Medio | S15 |
 | S17 | Dockerfile + compose + compat Linux | Opus | Medio | S5, S9 |
 | S18 | rclone/EC2 runbook + secrets | Opus | Basso | S17 |
 
 ---
 
-## 6. Sezioni
+## 5. Sezioni
 
 ### S1 — Igiene: dead code + bugfix · Sonnet
 
 ```text
 Work in C:\Users\steco\myprojects\quality_pipeline on a new branch chore/hygiene.
-Read CLAUDE.md first. Production ETL pipeline, no test suite yet: make ONLY the changes below,
-verify each edited file with python -c "import ast; ast.parse(open('<path>').read())".
+Read CLAUDE.md first. Production ETL pipeline, no test suite yet: make ONLY the changes below
+(all confirmed against the code as of 2026-09-14; line numbers may have drifted slightly since,
+re-check before editing). Verify each edited file with
+python -c "import ast; ast.parse(open('<path>').read())".
 One commit per numbered item. If grep finds a caller for anything marked unused, leave it and
 note it in the summary instead of deleting.
 
-DELETIONS (verified unused by prior analysis):
+DELETIONS (verified unused):
 1. pipeline_lib/project_transformers/"tmp_mod_quiz copy.py" — entire file (old fork of
    mod_halo.py; filename contains a space so it cannot be imported; no importers).
-2. pipeline_lib/pipeline_utils.py ~lines 910-1055 — large commented-out blocks
-   (hash_directory_metadata, hash_dir, generate_rawdata_report, extract_zip_file).
-3. pipeline_lib/queues.py — SnapshotManager.get_snapshot_item (~line 125, references an
-   undefined variable, broken+unused) and TransformationQueueManager.append_df (~line 268)
-   after confirming no callers.
-4. pipeline_lib/pipeline_utils.py — unused `hasher` locals in hash_header (~796) and
-   hash_file (~817).
-5. pipeline_lib/sql/query_map_info.py — unreachable branch base_code == 'R' (~52-59; the
-   loop at line 12 only iterates ['A','M','H']).
+2. pipeline_lib/pipeline_utils.py — large commented-out blocks (hash_directory_metadata,
+   hash_dir, generate_rawdata_report, extract_zip_file); locate by grep, line numbers drift.
+3. pipeline_lib/queues.py — SnapshotManager.get_snapshot_item (line 139, references an
+   undefined `snapshot_id` at line 148 instead of its own `item` parameter — guaranteed
+   NameError if ever called; confirmed zero callers repo-wide) and
+   TransformationQueueManager.append_df after confirming no callers.
+4. pipeline_lib/pipeline_utils.py — unused `hasher` locals in hash_header and hash_file.
 
 BUGFIXES (minimal, no behaviour change beyond the fix):
-6. pipeline_lib/rawdata_fetch.py ~192: bare `raise` with no active exception. Replace with
-   raise ValueError(...) carrying a message describing the real condition (read the
-   surrounding function first).
-7. pipeline_lib/sql/smr_workflow_multi.sql ~211-212: workflow_f1score selected twice in the
-   final SELECT — remove the duplicate (compare with smr_workflow_ordm.sql to confirm intent).
-8. pipeline_lib/project_transformers/mod_uqd.py ~432: `result` built twice, the first
-   construction is discarded at ~462 — remove the dead first construction.
-9. pipeline_lib/queues.py — pop, complete_transform, mark_olap_synced, reset_olap_sync
-   rewrite the whole CSV with df.to_csv directly on the live file (crash = truncated queue).
-   Make each write atomic with the tmp-file + os.replace pattern already used in
-   SnapshotManager.prune (~172-174). Keep locking and semantics identical.
-```
-
-### S2 — Deprecazione CQR e SPOTCHECK · Sonnet
-
-```text
-Work in C:\Users\steco\myprojects\quality_pipeline on a new branch chore/remove-cqr-spotcheck.
-Read CLAUDE.md first. Two features are being retired: the CQR (Contributor Quality Report,
-no longer consumed by anyone) and the SPOTCHECK transformer module (a census of the live
-project_masterfile.xlsx confirmed NO project — active or deprecated — uses it). Remove both
-completely and safely.
-
-PART 1 — CQR:
-1. Grep the whole repo case-insensitively for "cqr" and build the removal list. Expected:
-   pipeline_lib/cqr.py (the stage module), CQR_ROOT_PATH in pipeline_lib/config.py and in
-   folderpath.env.local handling, any --cqr CLI wiring in main.py (it may not exist — cqr.py
-   is currently orphaned), references in CLAUDE.md, docs/pipeline.md, README.md, and any
-   tools/utils scripts that exist solely for CQR. Do not rewrite docs/refactor-plan.md beyond
-   removing CQR rows/steps if any remain.
-2. Delete pipeline_lib/cqr.py. Remove CQR_ROOT_PATH from config (do NOT edit the user's
-   folderpath.env.local file itself — just stop reading the variable; note in the summary
-   that the line in the env file can be dropped).
-3. Update CLAUDE.md and docs/pipeline.md: remove the CQR stage from stage lists, command
-   tables, directory-tree diagrams and the "CQR targets previous Friday" gotcha.
-4. IMPORTANT before deleting shared helpers: cqr.py uses helpers from pipeline_utils
-   (e.g. get_friday_of_week) that OTHER modules also use — only remove code exclusively
-   used by cqr.py (verify by grep, list each in the summary).
-5. Do not touch CQR_ROOT_PATH contents on disk (out of repo scope). Note in the summary that
-   the SharePoint folder and any scheduled consumers should be decommissioned manually.
-
-PART 2 — SPOTCHECK:
-6. Delete pipeline_lib/project_transformers/mod_spotcheck.py; remove the SPOTCHECK entry from
-   STANDARD_DISPATCHER in dispatcher.py and the "SPOTCHECK" key from DATASET_HEADER in
-   config.py. Grep -i spotcheck for remaining references (CLAUDE.md, docs/pipeline.md,
-   docs/dsl-reference.md, docs/dsl-authoring-guide.md) and update them.
-   CAUTION: some raw data files are NAMED "...SpotCheck Workbook..." (Marketplace Contextual
-   Ads) — that is unrelated data, not the module; and helpers in transformer_utils used by
-   mod_spotcheck may be shared with other modules: only remove what is exclusively used by
-   mod_spotcheck (verify by grep).
-One commit per part, plus one for docs. Verify with ast.parse on every edited .py file.
+5. pipeline_lib/rawdata_fetch.py:192: bare `raise` with no active exception, inside
+   scan_rawdata_project_folder when project_config is empty and the project is active (today
+   raises "RuntimeError: No active exception to re-raise" instead of a meaningful error).
+   Replace with raise ValueError(...) carrying a message describing the real condition.
+6. pipeline_lib/project_transformers/mod_uqd.py:505-506: `result` built once here and discarded,
+   rebuilt at 535-536 (the one actually used) — remove the dead first construction; only
+   rater_labels_pivoted/auditor_labels_pivoted are used in between.
+7. pipeline_lib/queues.py — ALL of TransformationQueueManager's whole-file rewrites are
+   non-atomic (confirmed): pop (line 358), complete_transform (402), mark_ql_sync (426),
+   reset_ql_sync (445), mark_ql_backfill_skipped (468) — each does
+   df.to_csv(self.filepath, index=False) directly on the live file (crash = truncated queue).
+   Make each atomic with the tmp-file + os.replace pattern SnapshotManager.prune already uses
+   (lines 186-188 of the same file). Keep locking and semantics identical.
 ```
 
 ### S3 — Golden-master harness (prerequisito di tutto) · Opus
 
-> Le fixture vengono estratte dai dati reali (censimento del 2026-07-09, file verificati su
-> disco), **campionate e anonimizzate** durante la preparazione. Nessun input umano richiesto,
-> ma il masterfile live e `c:\rawdata` devono essere raggiungibili durante l'esecuzione.
+> ⚠️ **Questa sezione va riscritta prima di essere eseguita**, non solo aggiornata: la sua STEP 2
+> originale confrontava l'output contro il layer di report OLAP (`queryrun.py`/`olap_sync.py`,
+> template `smr_*.sql`), che non esiste più nel repository (rimosso 2026-08). Il confronto va fatto
+> oggi contro l'**eval table** (parquet livello 0, invariato nel principio) e contro le **tabelle QL**
+> prodotte da `ql_sync.py`/`pipeline_lib/sql/levels/` (6 livelli + `ql-stream`, vedi `CLAUDE.md` per lo
+> schema). Le liste di fixture per progetto (STEP 1) restano presumibilmente valide come canovaccio
+> — verificare che i progetti citati esistano ancora e non siano stati deprecati/rinominati nel
+> masterfile — ma vanno anche aggiunti fixture che esercitino i livelli QL e il percorso
+> PREAGGREGATED (rinominato da "AGGREGATE" nel 2026-08; la vecchia sezione qui sotto usa ancora il
+> nome legacy "AGGREGATE" e va corretta).
+>
+> **Censimento fixture rifatto il 2026-09-14** sul masterfile live: 3 dei progetti del vecchio
+> censimento 2026-07-09 sono spariti DEL TUTTO dal masterfile (righe rimosse, non solo
+> deprecate) — `a01TR00000ZeU3KYAV` (Falcon Creator Content, copriva UQD multi),
+> `a01TR00000Eb8K1YAJ` (MAdLlama), `a01Hs00001ocUa0IAE` (Clickbait V2, copriva CVS). Vanno
+> sostituiti con altri progetti attivi che coprano UQD-multi e CVS prima di poter costruire le
+> fixture. Il progetto Calathea usa i segmenti `1`/`2` (non `n1`/`n2`, quella era solo una
+> notazione informale nel censimento originale). Il masterfile ha oggi una sola riga
+> Hidden/Deprecated in tutto (Chive segmento 1) — la prassi reale sembra essere rimuovere la riga
+> piuttosto che marcarla Deprecated, utile da sapere per STEP 1d. Bonus: esiste già un caso reale
+> di status non canonico da poter usare al posto del progetto sintetico "Blocked - Issue" previsto
+> al punto (d) sotto — `a01TR000011RENbYAO-1` (Waxmallow, segmento ADHOC) è oggi in status
+> **"In Progress"**.
 
 ```text
 Work in C:\Users\steco\myprojects\quality_pipeline on a new branch test/golden-harness.
-Read CLAUDE.md, docs/pipeline.md and docs/dsl-reference.md first.
+Read CLAUDE.md, docs/pipeline.md, docs/project-objective-plan.md and docs/dsl-reference.md first.
 
-Goal: a pytest golden-master harness that captures CURRENT transform + OLAP behaviour, so the
+Goal: a pytest golden-master harness that captures CURRENT transform + QL-sync behaviour, so the
 refactor can prove behavioural equivalence. Do NOT modify pipeline code except where strictly
 needed to inject paths (prefer monkeypatching pipeline_lib.config constants).
 
 STEP 1 — Fixture extraction (tools/make_fixtures.py, re-runnable):
-Source files verified on disk (RAWDATA_ROOT = c:\rawdata; folder names = raw_folder_name in
-the live masterfile at c:\dashboard\OLAP_Export\project_masterfile.xlsx — READ-ONLY, never
-write to c:\dashboard or c:\rawdata):
-- HALO: a01TR00000yKfXaYAK (Background Generation Safety), WE 2026.07.03, "Halo Admind 06.27 - 07.03.csv"
-- GALA: a01TR00000hKP4qYAG, WE 2026.07.03, "Teapot_qa_0703_qa_report.csv"
-- UQD audit + SEGMENTS: a01TR00000MBZKQYA5n1 and n2 (Objective Quality Threads), WE 2026.07.03
-  (covers the n<digit> segment-suffix handling)
-- UQD audit + roster enrichment (workflow_map): a01Hs00001ocUaWIAU (IG Branded Content),
-  WE 2026.04.10 — take BOTH the UQD_QUEUES csv AND roster.xlsx
-- UQD multi: a01TR00000ZeU3KYAV (Falcon Creator Content), WE 2026.06.19, "WE 06.19 Clover Audit UQD.csv"
-- UQD-LIKE: a01TR00000Eb8K1YAJ (MAdLlama, deprecated but cheap), WE 2025.09.19
-- CVS: a01Hs00001ocUa0IAE (Clickbait V2, deprecated, recent data), WE 2026.02.06 — take the
-  full file set (multiple csv families + xlsx: exercises files_filter)
-- GENERIC audit: a01TR00000TFCZeYAP (Falcon Community Notes), WE 2026.06.19
-- GENERIC multi pivoted / base ordm: a01TR00000hrnRgYAI (Falcon MRS Media Foundations,
-  MAHOGANY), WE 2026.06.12 xlsx — check its module_config for email_srt_map and include the
-  map file if referenced
-- GENERIC outcome: a01Hs00001q1a18IAA (Crawling-Interactive Annotation-Media), WE 2026.07.03
-- ADHOC (ADAP): a01Hs00001ocUa8IAE, WE 2026.07.03 xlsx
-- ADHOC (QF): a01Hs00001ocUa3IAE (Centralized OOPS Ads), WE 2026.06.19 (both csv files)
-- AGGREGATE: a01Hs00001q1a2WIAQ (Crawling Structured Description), WE 2026.07.03 — keep only
-  2-3 days per file_pattern declared in its module_config.aggregation_levels, sampled
+Re-run a fresh census of the LIVE masterfile (project_master_list.xlsx under PIPELINE_ROOT_PATH,
+READ-ONLY, never write to it or to RAWDATA_ROOT_PATH) to pick one representative active project
+per transformer module (HALO, GALA, UQD audit, UQD multi, CVS, GENERIC audit/multi/outcome, ADHOC,
+PREAGGREGATED) and per base (halo/multi/audit/ordm) — the specific project IDs and weeks from the
+2026-07-09 census in an earlier version of this plan are likely stale (projects get deprecated);
+verify each is still active and has recent data before using it.
 Processing rules:
 a) SAMPLE large files to a few thousand rows (deterministic: first N after sorting), keeping
    every distinct label/queue/vendor_tag value present so transformer branches are exercised.
@@ -342,9 +312,8 @@ b) ANONYMISE deterministically (stable mapping, seeded hash): rater/auditor/acto
    fake emails, free-text content columns → short placeholder text. Keep dates, labels,
    scores, statuses, structural columns INTACT — they drive the logic. Preserve each file's
    original header row exactly (dataset-type detection matches on headers).
-c) SYNTHETIC fixtures (no real project exists) for: GENERIC multi UNPIVOTED, and GENERIC
-   pivoted with auditor_column_type "agreement" and "disagreement". Invent two tiny projects
-   with valid DSL configs per docs/dsl-reference.md and hand-crafted CSVs (~50 rows).
+c) SYNTHETIC fixtures (no real project exists) for any DSL branch not covered by a real project:
+   invent tiny projects with valid DSL configs per docs/dsl-reference.md and hand-crafted CSVs.
 d) Build tests/fixtures/project_masterfile_test.xlsx ("Project List" sheet, _-prefixed
    columns) with one row per fixture project: copy each real project's _project_config VERBATIM
    from the live masterfile; add the synthetic projects; add ONE extra row with status
@@ -358,14 +327,15 @@ STEP 2 — Harness:
    importing stage modules (they read config and the masterfile at import time — import them
    lazily inside tests).
 2. test_transform_golden.py: run the transform path end-to-end per fixture project (drive it
-   through the queue like the real pipeline does) and compare resulting UQv2 parquet against
+   through the queue like the real pipeline does) and compare the resulting eval parquet against
    tests/golden/<project>/*.csv as canonicalised CSV (rows sorted, columns sorted, floats
    rounded to 9 decimals, NA normalised). Provide an update-golden mechanism (env var or
    pytest flag) to (re)record.
-3. test_olap_golden.py: same for the OLAP report CSVs (queryrun/olap_sync) for every report
-   type and base variant present in the fixtures (halo, multi, audit AND ordm via the
-   MAHOGANY project) — INCLUDING the AGGREGATE project's directly written report CSVs
-   (these goldens will later gate the UQA migration).
+3. test_ql_golden.py: run `ql_sync.ql_sync` (or the equivalent PREAGGREGATED path) for every
+   fixture project and compare each produced QL table (ql-label through ql-project, plus
+   ql-stream where applicable) against tests/golden/<project>/ql-<level>.csv, canonicalised the
+   same way. Cover at least one project per base (halo/multi/audit/ordm) and the PREAGGREGATED
+   engine's declared-vs-rolled-up levels.
 4. tests/README.md: how to add a fixture project, how to re-record goldens, anonymisation
    guarantees.
 Constraints: never write outside the repo and tmp_path; must run on Windows today and Linux
@@ -404,20 +374,22 @@ A) src/qpipeline/settings.py — pydantic-settings Settings class: rawdata_root_
    pipeline_root_path (Path, REQUIRED, no C:\ defaults), pbi_refresh_webhook_url (optional),
    mode_username/mode_password/mode_report_token (optional SecretStr), plus placeholders used
    later: state_backend ('csv'|'postgres', default 'csv'), postgres_dsn (optional).
-   The env file must be resolved RELATIVE TO THE REPO ROOT, not the CWD. The legacy
-   `folderpath.env.local` fallback has been removed (2026-08) — `.env` is the only name read;
-   no need to preserve it here.
+   Check first whether `.env` is already resolved relative to the repo root (CLAUDE.md claims
+   this was already fixed) rather than the CWD — if so, this task only needs to preserve that
+   behaviour in Settings, not fix it.
    config.py keeps exporting the same constant NAMES (derived paths, DATASET_HEADER,
-   UQ_V2_DTYPES, BASE_CODE_MAP, START_DATE_DEFAULT, OUTPUT_*) computed from Settings, so
+   EVAL_DTYPES, BASE_CODE_MAP, START_DATE_DEFAULT, OUTPUT_*) computed from Settings, so
    downstream modules don't change in this task.
-   queue_lookup.py / project_lookup.py currently load a NONEXISTENT ".env" and read MODE_*
-   relying on config being imported first — point them at Settings.
+   queue_lookup.py / project_lookup.py / objective_cache.py currently read MODE_* env vars —
+   point them at Settings instead (verify current behaviour first; CLAUDE.md documents a single
+   shared mode_client.py, this is a smaller change than the original plan assumed).
 
 B) Remove import-time side effects:
-   - rawdata_fetch.py, transform_rawdata.py, olap_sync.py each instantiate queue managers and
-     call load_project_info (an Excel read!) at module import. Move inside entry-point
-     functions or functools.lru_cache accessors (masterfile read at most once per process).
-   - powerbi.py bakes PBI_URL at import — read inside powerbi_refresh().
+   - rawdata_fetch.py, transform_rawdata.py, ql_sync.py each instantiate queue managers and/or
+     call load_project_info (an Excel read!) at module import — verify which ones still do this.
+     Move inside entry-point functions or functools.lru_cache accessors (masterfile read at most
+     once per process).
+   - powerbi.py bakes the webhook URL at import — read inside powerbi_refresh().
    - cli.py: setup_logging() inside main(), not at import.
    - Add a test asserting `import qpipeline.transform_rawdata` succeeds in an empty tmp cwd
      with no masterfile present.
@@ -444,45 +416,50 @@ print-only. Needed for Docker (stdout = log stream):
 Commit per file; pytest at the end.
 ```
 
-### S7 — Registry tipizzato + validazione DSL + Mode client unico · Opus
+### S7 — Registry tipizzato + validazione DSL · Opus
 
 ```text
 Work in C:\Users\steco\myprojects\quality_pipeline on a new branch refactor/typed-registry.
 Read CLAUDE.md, docs/dsl-reference.md (FULL formal spec of _project_config) and
 docs/dsl-authoring-guide.md. Golden tests green before and after.
 
+Note: the Mode API client duplication this section originally targeted has ALREADY been fixed in
+the current code (a single pipeline_lib/lookups/mode_client.py is the sole implementation; other
+lookup modules are thin users) — do not redo that work, just verify it and move on.
+
 Goal: typed, validated project registry — malformed configs must fail LOUDLY per-project
 (today malformed JSON silently becomes {} and dies later at transform time).
 
 1. src/qpipeline/models/project.py:
    - ProjectConfig: pydantic discriminated union on "module" (HALO, GENERIC, UQD, CVS, GALA,
-     ADHOC, AGGREGATE — SPOTCHECK was removed in an earlier section) with per-module
-     module_config sub-models mirroring
-     docs/dsl-reference.md exactly (keys, defaults). ConfigDict(extra='allow') + a warning
-     listing unknown keys, so undocumented-but-used keys don't break loading.
-   - ProjectMetadata: fields currently produced by pipeline_utils.get_project_metadata
-     (~line 48): ids, names, status, is_active, raw_folder_name, start/end dates, target
-     normalised to 0-1 float, methodology, metric, data_type, base, config. Add a cached
-     compiled files_filter regex property (today rawdata_fetch.py ~215 compiles it and
-     MUTATES the shared config dict — remove that mutation).
+     ADHOC, PREAGGREGATED — the legacy DSL value "AGGREGATE" is canonicalised to "PREAGGREGATED"
+     before dispatch in the current code; SPOTCHECK was removed entirely, it no longer exists)
+     with per-module module_config sub-models mirroring docs/dsl-reference.md exactly (keys,
+     defaults). ConfigDict(extra='allow') + a warning listing unknown keys, so undocumented-but-used
+     keys don't break loading.
+   - ProjectMetadata: fields currently produced by pipeline_utils.get_project_metadata: ids,
+     names, status, is_active, raw_folder_name, start/end dates, target normalised to 0-1 float,
+     methodology, metric, data_type, base, config. CONFIRMED target resolution today: the
+     masterfile column `_project_target` (old name) is gone, but pipeline_utils.get_project_target
+     (lines ~272-298) still reads a `project_target` column from the masterfile and is used as a
+     FALLBACK by ql_sync.py:174 when the objective/target cache doesn't resolve — model both paths
+     (cache first, masterfile fallback), don't assume cache-only. Add a cached compiled
+     files_filter regex property: CONFIRMED rawdata_fetch.py:208 compiles the regex and
+     rawdata_fetch.py:215-216 mutates the shared project_config dict in place
+     (project_config['files_filter_regex']/['files_filter_pattern']) — remove that mutation.
 2. src/qpipeline/registry/loader.py: load_projects(masterfile_path) -> list[ProjectMetadata].
-   Absorbs load_project_info + get_project_metadata + the three near-identical helpers
-   get_project_target/methodology/base (become attribute access). On validation error for one
-   project: log a clear error (project_id + offending field), EXCLUDE it, continue; report
+   Absorbs load_project_info + get_project_metadata + related helpers. On validation error for
+   one project: log a clear error (project_id + offending field), EXCLUDE it, continue; report
    all invalid projects at the end of loading. Never abort the whole run for one bad row.
-   STATUS VOCABULARY: the live masterfile also contains "Blocked - Issue", "In Progress" and
-   "Unknown" (only Hidden/Deprecated are excluded today, so these are silently processed as
-   active). Model status as an enum with an explicit policy: keep processing them (current
-   behaviour) but log a warning per project with a non-canonical status; make the accepted
-   set a single constant so tightening it later is a one-line change.
-3. Migrate callers (rawdata_fetch, transform_rawdata, olap_sync, dispatcher, transformers) to
-   the typed objects; give ProjectMetadata a .module_config property; keep a .to_dict()
-   escape hatch so ADHOC modules keep working unchanged.
-4. Unify the duplicated Mode API client: queue_lookup.py (~60-125) and project_lookup.py
-   (~64-121) contain copy-pasted _list_query_tokens/_patch_query/_trigger_run/
-   _fetch_query_runs/_download_csv/poll-loop. Extract src/qpipeline/io/mode_client.py with a
-   single ModeClient; both modules become thin users.
-5. tools/validate_masterfile.py: loads the LIVE masterfile through the new loader, prints a
+   STATUS VOCABULARY: re-census the live masterfile for non-canonical statuses ("Blocked - Issue",
+   "In Progress", "Unknown", etc. — only Hidden/Deprecated are excluded today, so these are
+   silently processed as active). Model status as an enum with an explicit policy: keep processing
+   them (current behaviour) but log a warning per project with a non-canonical status; make the
+   accepted set a single constant so tightening it later is a one-line change.
+3. Migrate callers (rawdata_fetch, transform_rawdata, ql_sync, preaggregated_engine, dispatcher,
+   transformers) to the typed objects; give ProjectMetadata a .module_config property; keep a
+   .to_dict() escape hatch so ADHOC modules keep working unchanged.
+4. tools/validate_masterfile.py: loads the LIVE masterfile through the new loader, prints a
    per-project OK/error table. Run it against the real masterfile; where real projects have
    quirky-but-working configs, loosen the models minimally and document each loosening.
 Golden suite green + validate_masterfile output in the summary.
@@ -501,7 +478,7 @@ empty/None DataFrame. Replace with a typed contract, ZERO logic changes:
    .stats; @dataclass TransformResult(df: pd.DataFrame, stats: dict).
 2. In each mod_*.py, replace every `stats["transform_error"] = ...; return empty/None, stats`
    early-exit with `raise TransformError(reason, stats)`. Grep transform_error to be
-   exhaustive — mod_generic.py alone has ~15 such paths.
+   exhaustive — mod_generic.py alone has many such paths.
 3. dispatcher.process_dataframe catches TransformError and converts it to the exact shape it
    returns today (df=None + stats containing transform_error) so transform_rawdata.py's
    failed-item handling and ingestion reports are untouched.
@@ -510,12 +487,13 @@ Golden suite byte-identical. Add one fixture with a deliberately broken config a
 failed-item path still marks the queue item failed with the same transform_info keys.
 ```
 
-### S9 — Stato su Postgres: ledger per-file, claim, report_state, runs · Opus
+### S9 — Stato su Postgres: ledger per-file, claim, stato QL sync, runs · Opus
 
 ```text
 Work in C:\Users\steco\myprojects\quality_pipeline on a new branch feat/postgres-state.
-Read CLAUDE.md, docs/pipeline.md (§Queue Management), qpipeline/queues.py and
-rawdata_fetch.py IN FULL first. Golden tests green throughout (backend csv stays default).
+Read CLAUDE.md, docs/pipeline.md (§Queue Management), pipeline_lib/queues.py and
+pipeline_lib/rawdata_fetch.py IN FULL first. Golden tests green throughout (backend csv stays
+default).
 
 Goal: replace the snapshot-pair/CSV design with a per-file LEDGER in Postgres, behind a
 repository interface; CSV backend remains available until cutover.
@@ -523,8 +501,9 @@ repository interface; CSV backend remains available until cutover.
 Design rationale (agreed): today change detection = diff of the LAST TWO full snapshots
 (unbounded append-only CSV, fragile pairing, no explicit "processed" state). Target: one row
 per physical file with current vs processed hash — "needs work" is a WHERE clause,
-idempotent by construction. OLAP tracking moves out of the queue into a dirty-partition
-report_state table.
+idempotent by construction. QL-sync tracking moves out of the queue's ql_sync column into a
+dedicated dirty-partition table (this replaces the old "OLAP tracking" framing of this section —
+there is no OLAP layer left, but the same structural problem exists for the ql_sync column today).
 
 1. docker-compose.yml: postgres:16 service, named volume, env-driven credentials (local dev).
 2. migrations/ with numbered SQL files + minimal runner (qpipeline/state/migrate.py applying
@@ -537,15 +516,14 @@ report_state table.
      ('pending','processing','transformed','failed')) DEFAULT 'pending',
      transform_info jsonb, output_files jsonb, content_weeks jsonb, updated_at,
      UNIQUE (project_id, data_week, filename).
-   - report_state: project_id, reporting_week date, report_name text, base text,
-     input_fingerprint text, generated_at timestamptz, ok bool,
-     PK (project_id, reporting_week, report_name).
+   - ql_sync_state: project_id, reporting_week date, ql_level text, input_fingerprint text,
+     generated_at timestamptz, ok bool, PK (project_id, reporting_week, ql_level).
    - pipeline_run: id, stage, started_at, finished_at, ok bool, summary jsonb.
-3. src/qpipeline/state/: LedgerRepo + ReportStateRepo + RunRepo (psycopg3, plain SQL, short
+3. src/qpipeline/state/: LedgerRepo + QlSyncStateRepo + RunRepo (psycopg3, plain SQL, short
    transactions). Claim must be REAL: UPDATE ... SET state='processing' WHERE id = (SELECT id
    FROM file_ledger WHERE state='pending' AND current_hash IS DISTINCT FROM processed_hash
    ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * — fixes the documented
-   double-processing hazard.
+   double-processing hazard (`TransformationQueueManager.pop()` has no "processing" marker today).
 4. Stage adaptation behind a backend switch (Settings.state_backend):
    - scan stage: keep the fast folder-hash short-circuit from rawdata_fetch, then upsert
      per-file rows into the ledger (current_hash/current_seen_at). Enqueue disappears as a
@@ -558,11 +536,11 @@ report_state table.
      iterate what exists on disk, never assume every ledger row has a backing file.
    - transform stage: claim → process → mark transformed/failed (processed_hash=current_hash,
      transform_info/output_files/content_weeks as today). On success, mark the touched
-     (project, reporting_week) partitions DIRTY by deleting their report_state rows.
-   - olap stage: driven by dirty partitions (transformed ledger rows whose (project, week)
-     lacks report_state) instead of queue rows; write report_state on success. Full report
-     regeneration = DELETE FROM report_state (expose as `qpipeline olap --reset[-project X]`,
-     replacing reset_olap_sync).
+     (project, reporting_week) partitions DIRTY by deleting their ql_sync_state rows.
+   - ql stage: driven by dirty partitions (transformed ledger rows whose (project, week, level)
+     lacks a ql_sync_state row) instead of the queue's ql_sync column; write ql_sync_state on
+     success. Full QL regeneration = DELETE FROM ql_sync_state (expose as
+     `qpipeline ql --reset[-project X]`, replacing reset_ql_sync).
 5. tools/migrate_state_to_postgres.py: one-shot, idempotent: latest snapshot batch in
    snapshot_rawdata_folders.csv → ledger current_* fields (file_list cells are Python-repr →
    ast.literal_eval); transformation_queue.csv rows → processed_*/state/output fields
@@ -580,25 +558,25 @@ need a CSV export step post-cutover.
 ```text
 Work in C:\Users\steco\myprojects\quality_pipeline on a new branch refactor/transformer-core.
 Read CLAUDE.md, docs/dsl-reference.md, then ALL transformer modules IN FULL
-(dispatcher, transformer_utils, mod_generic, mod_halo, mod_gala, mod_uqd, mod_cvs,
-the three mod_a01Hs* adhoc modules — mod_spotcheck no longer exists, removed in S2).
-Golden tests byte-identical: run after
-EVERY module migration; if a diff appears STOP and reconcile, never adjust goldens.
+(dispatcher, transformer_utils, mod_generic, mod_halo, mod_gala, mod_uqd, mod_cvs, the ADHOC
+modules present today — mod_spotcheck no longer exists, removed in 2026-08).
+Golden tests byte-identical: run after EVERY module migration; if a diff appears STOP and
+reconcile, never adjust goldens.
 
-Prior analysis: ~40-50% mechanical duplication. Extract into
+Prior analysis (2026-07, re-verify): ~40-50% mechanical duplication. Extract into
 src/qpipeline/transformers/core.py (new module; may call transformer_utils):
 1. resolve_info_columns(df, rules, overrides, stats): the INFO_COLUMN_RULES fallback loop
-   duplicated verbatim in mod_halo (~154-181) and mod_gala (~106-132).
-   Parametrised by the rules dict (each module keeps its own rules constant).
+   duplicated in mod_halo and mod_gala. Parametrised by the rules dict (each module keeps its
+   own rules constant).
 2. clean_ids_and_dates(df, id_cols, date_col, stats): the convert_tricky_date → null-count →
    filter → id_format_check → mask → stats["skipped_invalid_id"] → filter sequence duplicated
-   in ~9 modules. DIFF all 9 occurrences first; support their variations (optional
+   across multiple modules. DIFF all occurrences first; support their variations (optional
    auditor_id, hashed job_id) via parameters, not copies.
 3. assemble_long_output(...): the to_long → add_binary_flags → add_responses_match → weight
-   tail shared by mod_cvs (~205-217) and mod_uqd (~468-486).
+   tail shared by mod_cvs and mod_uqd.
 4. transform_entrypoint decorator: the stats-init/row-count wrapper duplicated in every module.
-5. extract_labels: identical in mod_cvs (~181-190) and mod_uqd (~437-445).
-6. The _sanitize / sanitize_text near-duplicates (mod_halo ~30-46, mod_a01Hs00001ocUa8IAE ~21-33).
+5. extract_labels: identical in mod_cvs and mod_uqd.
+6. Any other verified near-duplicate helper pairs found by diffing the modules.
 Migrate one module per commit. Do NOT restructure mod_generic's methodology branches here
 (next section) — only swap its duplicated blocks for core calls.
 ```
@@ -613,13 +591,13 @@ four paths (audit-pivoted, multi-pivoted, multi-unpivoted, outcome) plus the
 agreement/disagreement auditor_column_type subcases; if a path lacks a fixture, add it FIRST
 and record its golden under the CURRENT code.
 
-mod_generic.generic_transform is one ~500-line function fusing 4 methodologies. Restructure
+mod_generic.generic_transform fuses multiple methodologies in one large function. Restructure
 into src/qpipeline/transformers/strategies/:
 - common.py: the shared linear prefix (info_columns resolution, exclude_if pre-filter,
   excluded_labels, hash_job_id, reporting_week fallback).
 - outcome.py, multi_unpivoted.py, pivoted.py (audit + multi pivoted stay together — they
   share the pivoted-labels machinery — splitting only at the genuine auditor/no-auditor
-  divergence ~467/546).
+  divergence).
 - mod_generic.transform remains the dispatcher-facing entry point delegating by methodology.
 Preserve EXACT semantics, including as_boolish_series coercion rules and every stats counter
 name (ingestion reports depend on them). One commit per extracted strategy, goldens after each.
@@ -631,21 +609,23 @@ name (ingestion reports depend on them). One commit per extracted strategy, gold
 Work in C:\Users\steco\myprojects\quality_pipeline on a new branch refactor/rubric-family.
 Merge refactor/transformer-core first. Golden tests byte-identical before/after.
 
-Part A — rubric: mod_halo.py (~191-343) and mod_gala.py (~136-372) contain near-identical
-rubric machinery (generate_rubric heuristic → melt → norm_penalty → rubric_score); gala only
-prepends JSON→dict answer parsing (~141-234). Diff the two files carefully FIRST and list
-every genuine behavioural difference in a comment block. Then extract
-src/qpipeline/transformers/strategies/rubric.py parametrised by: input-preparation hook
-(gala's JSON parsing), info-column rules, and the vendor-tag/audit-status correctness rule.
-mod_halo and mod_gala become thin adapters.
+Part A — rubric: mod_halo.py and mod_gala.py contain near-identical rubric machinery
+(generate_rubric heuristic → melt → norm_penalty → rubric_score); gala only prepends JSON→dict
+answer parsing. Diff the two files carefully FIRST and list every genuine behavioural
+difference in a comment block. Then extract src/qpipeline/transformers/strategies/rubric.py
+parametrised by: input-preparation hook (gala's JSON parsing), info-column rules, and the
+vendor-tag/audit-status correctness rule. mod_halo and mod_gala become thin adapters.
 
-Part B — adhoc: mod_a01Hs00001ocUa8IAE and mod_a01Hs00001ocUabIAE reuse the standard
-column-map → clean → to_long → confusion/weight pattern; their only bespoke logic is value
-remapping (ocUa8: replace_map ~96-116, derived auditor columns ~69-87; ocUab:
-_RATER_DECISION_MAP + _derive_auditor_response ~29-73). Rewrite them on top of core.py +
-strategies so each file is reduced to its custom mapping + a thin transform(). Leave
-mod_a01Hs00001ocUa3IAE (gated per-question outcome model) as-is apart from core.py reuse
-already done in S10.
+Part B — adhoc: CONFIRMED census as of 2026-09-14 — 5 ADHOC modules use the transform() contract
+(the other 5 ADHOC-named modules are PREAGGREGATED reshape modules using generate_report(), out
+of scope here — see S13 note): mod_a01Hs00001ocUa3IAE-0_Ogden.py,
+mod_a01Hs00001ocUa3IAE-1_Ogden.py, mod_a01Hs00001ocUa8IAE-0_Conness.py,
+mod_a01Hs00001ocUabIAE-0_Uolo.py, mod_a01TR000011RENbYAO-1_Waxmallow.py. For each that reuses the
+standard column-map → clean → to_long → confusion/weight pattern, rewrite it on top of core.py +
+strategies so each file is reduced to its custom mapping + a thin transform(). Leave modules with
+a genuinely bespoke model as-is apart from core.py reuse already done in S10. Re-run
+resolve_project_module()'s naming convention check before starting — this list drifts as projects
+launch/retire.
 One commit per part, goldens after each.
 ```
 
@@ -656,15 +636,16 @@ Work in C:\Users\steco\myprojects\quality_pipeline on a new branch refactor/tran
 Merge S10-S12 branches first. Read transform_rawdata.py and dispatcher.py IN FULL.
 Golden tests byte-identical before/after.
 
-Today one file's flow (load → DSL preprocess → module transform → enrich → UQv2 → write) is
-smeared across transform_rawdata.py and dispatcher.py and communicates by MUTATING shared
-dicts — worst case: transform_rawdata loads roster/email files from disk and INJECTS the
-dataframes into module_config (~154-172), and dispatcher injects reporting_week and the
-raw_data_pretransform_json column. Config must be immutable; enrichment data is an INPUT.
+Today one file's flow (load → DSL preprocess → module transform → enrich → eval-table assembly
+→ write) is smeared across transform_rawdata.py and dispatcher.py and communicates by MUTATING
+shared dicts — verify current specifics (e.g. whether transform_rawdata still loads
+roster/email files from disk and injects the dataframes into module_config, and whether
+dispatcher still injects reporting_week and a raw_data_pretransform_json column). Config must
+be immutable; enrichment data is an INPUT.
 
 Restructure into src/qpipeline/stages/transform.py as an explicit, ordered step pipeline:
   load_raw → preprocess(dsl) → snapshot_raw_json → module_transform → enrich(roster, email)
-  → compute_content_week → to_uqv2 → write_parquet
+  → compute_content_week → to_eval_row → write_parquet
 1. Each step is a named function: (ItemContext) -> ItemContext, where ItemContext is a small
    dataclass holding df, ProjectMetadata, enrichment inputs (roster_df, email_map_df loaded
    by a dedicated step, NOT stuffed into module_config), the ItemReport, and output info.
@@ -673,123 +654,23 @@ Restructure into src/qpipeline/stages/transform.py as an explicit, ordered step 
    a generated ingestion report in the tests if not already covered).
 3. dispatcher.py shrinks to pure module resolution (STANDARD_DISPATCHER + ADHOC import);
    its pre/post-processing moves into the named steps.
-4. The AGGREGATE branch stays a separate early exit (it will be reworked in S16) — just make
-   the branching explicit and documented at the top of the stage.
-5. INGESTION REPORT LOCATION: generate_report currently writes the .txt reports NEXT TO the
-   raw files (inside RAWDATA_ROOT, deleting older reports by glob) — incompatible with the
-   one-way EC2 inbound sync (S18). Move them to a reports/<project>/<week>/ area under
-   PIPELINE_ROOT. Content stays IDENTICAL; only the destination changes. Update docs.
-6. Public behaviour unchanged apart from point 5: same parquet outputs, same reports, same
+4. The PREAGGREGATED branch (canonicalised from the legacy DSL value "AGGREGATE" before
+   dispatch) already writes directly into the QL ladder via preaggregated_engine.py in the
+   current code — it does not need the rework this plan's old S16 proposed (that section has
+   been removed, its premise — a separate UQA schema — no longer applies). Just make the
+   branching explicit and documented at the top of this stage; do not change its behaviour here.
+   (5 PREAGGREGATED reshape modules confirmed 2026-09-14: the three Churchill variants —
+   ChurchillPriceandAvailability, ChurchillCorrectnessMedia, ChurchillStructured —,
+   Stonecoalv43PD, and Teapot.)
+5. INGESTION REPORT LOCATION: verify whether generate_report still writes the .txt reports
+   NEXT TO the raw files (inside RAWDATA_ROOT, deleting older reports by glob) — CLAUDE.md
+   confirms this is still the case ("Reports are written NEXT TO the raw files under
+   RAWDATA_ROOT_PATH"). This is incompatible with the one-way EC2 inbound sync (S18). Move them
+   to a reports/<project>/<week>/ area under PIPELINE_ROOT. Content stays IDENTICAL; only the
+   destination changes. Update docs.
+6. Public behaviour unchanged apart from point 5: same parquet outputs, same QL tables, same
    ledger/queue writes.
 Commit per step extracted. Goldens after each commit.
-```
-
-### S14 — Schema UQA + derivazione per base (additivo, nessun consumer) · Opus
-
-```text
-Work in C:\Users\steco\myprojects\quality_pipeline on a new branch feat/uqa-schema.
-Read CLAUDE.md, docs/pipeline.md, config.py (UQ_V2_DTYPES), and ALL smr_*/uqv2_*.sql
-templates first — the derivation must absorb their shared heavy lifting. Golden tests green
-(this section is ADDITIVE: no existing output changes).
-
-Context (agreed design): UQA (Universal Quality Aggregated) is a second canonical parquet
-schema at grain (project, reporting_week, workflow, rater_id, label) with additive counters.
-Granular projects derive it from UQv2 via one SQL per base; aggregate projects will map into
-it directly (S16). All non-granular reports will later read UQA only (S15).
-
-1. Define UQA_DTYPES in config.py next to UQ_V2_DTYPES: mercury_project_id, segment,
-   pipeline_project_id, reporting_week, workflow, rater_id (nullable), label (nullable),
-   source_grain ('rater_label'|'rater'|'workflow'), jobs_total, jobs_correct, labels_total,
-   labels_correct, tp, fp, tn, fn, labels_exact, labels_relative (ordm only, else 0),
-   weight_total, weight_correct, pipeline_base, pipeline_metric, pipeline_project_target —
-   all counters float64, dims string. Adjust only if the template analysis below demands it;
-   document every deviation.
-2. src/qpipeline/reporting/derive_uqa_{halo,multi,audit,ordm}.sql: DuckDB queries reading the
-   week's UQv2 parquet and producing UQA rows. Move INTO these the logic currently duplicated
-   across report templates: the (project_id, job_id, rater_id, parent_label) ROW_NUMBER dedup,
-   the multi/ordm consensus chain (label_occurrences → majority → consensus → final_decision),
-   the audit/halo job_override_score→job_correct handling, ordm's TRY_CAST ±1 exact/relative
-   flags. Study smr_workflow_{multi,ordm,audit,halo}.sql side by side before writing.
-3. Wire UQA production into the olap stage: after (or alongside) current report generation,
-   write <project>/<week>/*_UQA.parquet atomically (tmp + os.replace, like UQv2). Existing
-   reports keep running UNCHANGED off UQv2 — UQA has no consumer yet.
-4. Verification (since no golden gate applies yet): a pytest test per base computing 3-4
-   headline metrics from the new UQA parquet (e.g. workflow-level pass rate, a rater's
-   correct/total, TP+FP+TN+FN sums) and asserting they equal the same numbers read from the
-   CURRENT golden report CSVs for the fixture projects. This is the equivalence
-   ground-preparation for S15.
-Summarise: final UQA schema, what each base's derivation absorbs, any metric that could NOT
-be reproduced at UQA grain (candidate to stay granular-only in S15).
-```
-
-### S15 — Report unificati su UQA (gate golden) · Opus
-
-```text
-Work in C:\Users\steco\myprojects\quality_pipeline on a new branch feat/reports-on-uqa.
-Merge feat/uqa-schema and feat/postgres-state first. Read docs/refactor-plan.md §4, all
-report SQL templates, queryrun.py, olap_sync.py. THE GATE: golden OLAP CSVs byte-identical.
-
-1. Rewrite the aggregatable reports as SINGLE templates over UQA (no per-base variants):
-   smr-workflow, smr-rater-label, smr-error-contribution, uqv2-quality-rater,
-   uqv2-quality-rater-job, smr-rubric-analysis (halo-only: keep the halo restriction in the
-   report registry, not in SQL duplication). Where base-specific columns exist in current
-   outputs (e.g. ordm exact/relative roll-ups) use conditional column logic driven by a
-   {base} parameter — the golden CSVs define exactly what each base's output must contain.
-2. dmp-job-incorrect and smr-job-label are inherently granular: keep them per-base over UQv2
-   (they may share Jinja macros if trivial, but do not force it).
-3. queryrun.py: replace str.format_map(SafeDict) with Jinja2 StrictUndefined rendering —
-   unknown placeholders must RAISE (today typos silently become bad SQL). Delete SafeDict.
-4. Introduce a declarative report registry (src/qpipeline/reporting/registry.py): for each
-   report — name, source ('uqa'|'uqv2'), template, required_grain
-   ('workflow'|'rater'|'rater_label'), bases (None = all), output filename pattern. olap
-   stage iterates the registry (replacing the hardcoded loop in olap_sync.generate_olap_reports)
-   and SKIPS with a clear log any report whose required_grain exceeds the project's available
-   source_grain. Report/partition completion is recorded in report_state (S9).
-5. Migrate ONE report end-to-end first (smr-workflow), run the golden OLAP tests for all four
-   bases, and only then proceed report by report, one commit each, goldens after each.
-6. When all reports pass: delete the superseded per-base .sql templates and reconcile the
-   final file count in the summary (expected: ~30 → ~4 derivations + ~6 reports + 2 granular
-   families).
-FALLBACK (agreed): if a report's golden equivalence genuinely cannot be met via UQA grain,
-keep that report on its current per-base templates, document why, and move on — unification
-is not all-or-nothing.
-```
-
-### S16 — Progetti AGGREGATE → mapper UQA · Opus
-
-```text
-Work in C:\Users\steco\myprojects\quality_pipeline on a new branch feat/aggregate-on-uqa.
-Merge feat/reports-on-uqa first. Read docs/dsl-reference.md §module-aggregate,
-aggregate_engine.py, and ALL THREE aggregate_transformers modules in full (they are ~95%
-identical: two differ only in docstring, FILE_PREFIX and QUESTION_AGREEMENT_COLUMNS; the
-third by ~53 lines). THE GATE: the aggregate fixture project's golden report CSVs must stay
-byte-identical.
-
-Today aggregate modules HAND-BUILD the final report CSV schemas (e.g. _rater_label_rows
-mirrors smr_rater_label_multi.sql's zero-fill convention — see comment ~168-171), so any
-template change silently diverges. Target: aggregate projects emit UQA and the S15 shared
-report templates produce their CSVs like every other project.
-
-1. New contract in src/qpipeline/transformers/aggregate/: per-project module exposes
-   map_to_uqa(level_dfs: dict[str, pd.DataFrame], week, project: ProjectMetadata)
-   -> pd.DataFrame conforming to UQA_DTYPES (validated on return — hard error listing
-   offending columns). Shared helpers (weighted means, count reconstruction) live in
-   aggregate/base.py.
-2. Inspect the three existing modules' outputs to confirm counts (tp/fn/jobs) are available
-   or reconstructible (rate × n). Where only workflow-grain data exists, emit
-   source_grain='workflow' rows with rater_id/label NULL — the report registry (S15) will
-   skip finer-grain reports for that project, matching today's hard-coded level lists.
-3. Rework aggregate_engine.process_aggregate_item: glob level files as today, call
-   map_to_uqa, write <project>/<week>/*_UQA.parquet atomically, mark the partition dirty in
-   report_state; DELETE the direct report-CSV writing. The olap stage then produces the CSVs
-   through the shared templates.
-4. Collapse the three near-identical modules: shared logic to aggregate/base.py; each
-   mod_<project_id>.py reduced to a config dict (FILE_PREFIX, QUESTION_AGREEMENT_COLUMNS,
-   supported levels/grain) + map_to_uqa built from base helpers.
-5. Golden compare: the aggregate fixture's report CSVs byte-identical to the S3 goldens.
-   If a column ordering/formatting difference appears from the shared templates, fix it in
-   the MAPPER (or report template parameter), never by editing goldens.
-Summarise: per-project module size before/after, any level that could not be mapped to UQA.
 ```
 
 ### S17 — Dockerfile + compose + compatibilità Linux · Opus
@@ -808,8 +689,8 @@ Read CLAUDE.md, settings.py, docs/refactor-plan.md §3. Prerequisites merged: S5
    running `qpipeline run --auto`.
 3. Linux compatibility sweep: grep for hardcoded backslashes, C:\ paths, Path.resolve on
    Windows-shaped paths, utf-8-sig writes (keep utf-8-sig ONLY where the output is consumed
-   by Excel/Power BI — OLAP CSVs — and document each occurrence), filename characters invalid
-   on either OS.
+   by Excel/Power BI — the QL CSVs under Data_Tables/csv/ — and document each occurrence),
+   filename characters invalid on either OS.
 4. Smoke test: docker compose run with the golden fixture tree mounted and backend=postgres —
    full `run --auto` must complete and the golden comparison must pass on the produced outputs.
 5. docs/deployment.md: image build, full env var reference (from Settings), volume layout,
@@ -824,8 +705,8 @@ Read docs/pipeline.md (filesystem contract) and docs/deployment.md. Mostly desig
 no pipeline code changes.
 
 Context: on EC2, raw exports arrive in SharePoint and outputs must return to SharePoint (the
-Data team syncs SharePoint→Databricks; Power BI reads the synced dashboard share). The
-pipeline stays filesystem-based.
+Data team syncs SharePoint→Databricks; Power BI reads Data_Tables/csv on the synced dashboard
+share). The pipeline stays filesystem-based.
 
 1. docs/ec2-runbook.md — rclone-based sync layer:
    - rclone remote for SharePoint/OneDrive (document the app-registration/auth flow — flag
@@ -839,10 +720,12 @@ pipeline stays filesystem-based.
      folders older than the window from /data/rawdata (ledger rows for aged-out files remain
      as history — see S9 note). Note that the change-detection hash is name+size so recommend
      --track-renames and flag that same-size in-place edits are invisible (known limitation),
-   - outbound: /data/pipeline/{Data_Transformed,UniversalQualityV2,OLAP_Export} → dashboard
-     library, one-way, AFTER the run, filtered to the partitions of the window (or, better,
-     only the (project, week) partitions the run actually touched, read from pipeline_run
-     summary); NEVER --delete (live Power BI dashboard and historical outputs behind it),
+   - outbound: /data/pipeline/Data_Tables (the current output tree: parquet/ and csv/, per
+     project/week — NOT the old c:\dashboard tree, which was retired in 2026-08 along with
+     OLAP_Export/Data_Process/Data_Transformed/UniversalQualityV2) → dashboard library, one-way,
+     AFTER the run, filtered to the partitions of the window (or, better, only the (project,
+     week) partitions the run actually touched, read from pipeline_run summary); NEVER --delete
+     (live Power BI dashboard and historical outputs behind it),
    - DECLARED LIMITATION to write in the runbook: raw files re-delivered for weeks OLDER than
      the window are not picked up by EC2. Escape hatch: temporarily raise SYNC_WINDOW_WEEKS or
      one-shot-sync a specific week folder, then run the pipeline.
@@ -856,8 +739,8 @@ pipeline stays filesystem-based.
 2. systemd service + timer units (or cron) with journald logging.
 3. Secrets: source env vars from AWS SSM Parameter Store at boot (fetch script in
    ExecStartPre): postgres DSN, PBI webhook, Mode credentials, rclone config. State in the
-   runbook that the current plaintext folderpath.env.local values (Mode password, PBI webhook
-   signature) MUST be rotated at migration time.
+   runbook that the current plaintext .env values (Mode password, PBI webhook signature) MUST
+   be rotated at migration time.
 4. EC2 provisioning checklist: sizing (pandas/DuckDB memory-bound — start t3.large/8GB), EBS
    for /data, security group (egress only: SharePoint/Graph, Mode API, PBI webhook; ingress
    none/SSM), Postgres choice (recommend RDS db.t4g.micro — state-only workload) vs container.
@@ -868,18 +751,22 @@ pipeline stays filesystem-based.
 
 ---
 
-## 7. Decisioni aperte (verificare prima della sezione indicata)
+## 6. Decisioni aperte (verificare prima della sezione indicata)
 
 1. **(prima di S9)** Power BI o il team Data leggono direttamente `snapshot_rawdata_folders.csv`
    o `transformation_queue.csv` dallo share? Se sì, mantenere un export CSV dopo il cutover.
-2. **(prima di S9)** L'output legacy Parquet (`OUTPUT_LEGACY=1`) è ancora consumato da qualcuno,
-   o si può spegnere e restare solo su UQv2 (+ UQA)?
-3. **(prima di S14)** Il team Data/Databricks vuole consumare anche i Parquet UQA oltre a UQv2 e
-   ai CSV OLAP? (Uscirebbero gratis dal sync — potrebbero semplificare i loro job.)
-4. **(prima di S17)** RDS vs Postgres in container su EC2 (raccomandato RDS db.t4g.micro).
-5. **(prima di S18)** App registration Microsoft Graph per rclone: coinvolgere IT/M365 per tempo.
-6. **(dopo S2)** Decommissionare manualmente la cartella `CQR_ROOT_PATH` su SharePoint ed eventuali
-   consumer schedulati del file `cqr_*.xlsx`.
+2. ~~Esiste ancora un output legacy Parquet parallelo (`OUTPUT_LEGACY`)?~~ **CHIUSA (2026-09-14)**:
+   confermato rimosso dal codice; `docs/pipeline.md:316` dichiara esplicitamente che i toggle
+   `OUTPUT_LEGACY`/`OUTPUT_UQV2` non esistono più. Nessuna azione richiesta per S9 su questo punto.
+3. **(prima di S17)** RDS vs Postgres in container su EC2 (raccomandato RDS db.t4g.micro).
+4. **(prima di S18)** App registration Microsoft Graph per rclone: coinvolgere IT/M365 per tempo.
+5. **(prima di S18)** Il team Data/Databricks vuole consumare anche le tabelle QL (parquet sotto
+   `Data_Tables/parquet/`) oltre ai CSV già sincronizzati, dato che il sync SharePoint→Databricks
+   esistente le vedrebbe comunque passare?
+6. **(indipendente dal codice, se non già fatto)** Decommissionare manualmente la cartella
+   `CQR_ROOT_PATH` su SharePoint (se esiste ancora) ed eventuali consumer schedulati del file
+   `cqr_*.xlsx` — il CQR è stato rimosso dal codice nel 2026-08, ma la parte SharePoint/ops va
+   verificata a parte.
 7. **(deciso 2026-07-09)** Sync EC2↔SharePoint a finestra scorrevole di ~13 settimane (3 mesi):
    lo storico resta su SharePoint e continua a fluire verso Databricks via DataOps. Correzioni
    a settimane fuori finestra richiedono un allargamento temporaneo della finestra.
