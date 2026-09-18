@@ -439,7 +439,7 @@ see `EVAL_DTYPES` for those):
 | `is_label_binary` | True if a binary positive value is defined for the label |
 | `confusion_type` | `TP`, `FP`, `TN`, `FN`, or empty |
 | `weight` | Label weight (default 1.0) |
-| `rubric_credit` | Rubric score contribution (HALO only) |
+| `rubric_credit` | Fractional partial-credit override for `labels_correct`/`weight_correct` in `fact_halo.sql`/`fact_audit.sql` (HALO rubric rows, or a UQD `multiselect_overlap_labels` label - see `transformer_utils.apply_multiselect_overlap`); NULL falls back to the plain `is_label_correct` boolean |
 | `scoring_methodology` | `weighted_labels` or `rubric_penalty`, set after schema reindexing |
 
 ---

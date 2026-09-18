@@ -57,7 +57,11 @@ SELECT
 
     -- additive counters (float: weights admitted)
     1.0 AS labels_total,
-    CASE WHEN k.is_label_correct THEN 1.0 ELSE 0.0 END AS labels_correct,
+    -- rubric_credit, when present, is a partial-credit fraction that overrides the plain
+    -- boolean (e.g. a multiselect-overlap label via transformer_utils.apply_multiselect_overlap -
+    -- same contract as fact_halo.sql's rubric rows, just with the priority flipped since
+    -- is_label_correct is always a real boolean here, never NULL).
+    COALESCE(k.rubric_credit, CASE WHEN k.is_label_correct THEN 1.0 ELSE 0.0 END) AS labels_correct,
     CASE WHEN k.confusion_type = 'TP' THEN 1.0 ELSE 0.0 END AS tp,
     CASE WHEN k.confusion_type = 'FP' THEN 1.0 ELSE 0.0 END AS fp,
     CASE WHEN k.confusion_type = 'TN' THEN 1.0 ELSE 0.0 END AS tn,
@@ -65,7 +69,7 @@ SELECT
     0.0 AS labels_exact,     -- ordm only
     0.0 AS labels_relative,  -- ordm only
     COALESCE(k.weight, 1.0) AS weight_total,
-    CASE WHEN k.is_label_correct THEN COALESCE(k.weight, 1.0) ELSE 0.0 END AS weight_correct,
+    COALESCE(k.weight, 1.0) * COALESCE(k.rubric_credit, CASE WHEN k.is_label_correct THEN 1.0 ELSE 0.0 END) AS weight_correct,
 
     -- carried through for fact_job (job grain aggregation)
     k.job_override_score,

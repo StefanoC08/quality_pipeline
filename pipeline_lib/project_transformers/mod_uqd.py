@@ -291,7 +291,13 @@ def uqd_transform(df, stats, mod_config):
                 "label3": 1,
                 "label4": 2
         },
-        "na_on_blank_response": False  # blank vs blank (non-applicable sub-question) -> excluded, not counted correct
+        "na_on_blank_response": False,  # blank vs blank (non-applicable sub-question) -> excluded, not counted correct
+        "multiselect_overlap_labels": []  # e.g. ["bait_types"]: multi-value checkbox labels
+        # (comma-joined) scored as partial-credit overlap - weight = MAX(|rater set|,
+        # |auditor set|), rubric_credit = |intersection|/weight - instead of the generic
+        # exact-string is_correct match (which is both order-sensitive and all-or-nothing).
+        # Requires needs_auditor (quality_methodology in "audit"/"golden"); see
+        # transformer_utils.apply_multiselect_overlap.
     }
     """
 
@@ -311,6 +317,7 @@ def uqd_transform(df, stats, mod_config):
     label_weights = mod_config.get("label_weights", {})
     use_provided_job_score = mod_config.get("use_provided_job_score", False)
     na_on_blank_response = mod_config.get("na_on_blank_response", False)
+    multiselect_overlap_labels = mod_config.get("multiselect_overlap_labels", [])
 
     stats["quality_methodology"] = quality_methodology
     stats["use_extracted"] = use_extracted
@@ -320,6 +327,7 @@ def uqd_transform(df, stats, mod_config):
     stats["label_weights"] = label_weights
     stats["use_provided_job_score"] = use_provided_job_score
     stats["na_on_blank_response"] = na_on_blank_response
+    stats["multiselect_overlap_labels"] = multiselect_overlap_labels
 
     
     needs_auditor = quality_methodology in ("audit", "golden")
@@ -565,6 +573,9 @@ def uqd_transform(df, stats, mod_config):
 
     #AUDIT [workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response, auditor_response] [is_label_binary, confusion_type] [is_correct] [weight]
     #MULTI [workflow, job_date, rater_id, auditor_id, job_id] [job_override_score] [parent_label] [rater_response] [weight]
+
+    if needs_auditor and multiselect_overlap_labels:
+        df = tu.apply_multiselect_overlap(df, multiselect_overlap_labels)
 
     # Compile stats
     stats["rows_final"] = len(df)

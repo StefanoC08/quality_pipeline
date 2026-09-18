@@ -294,6 +294,57 @@ def add_responses_match(df_long: pd.DataFrame,
 
 
 
+def apply_multiselect_overlap(df_long: pd.DataFrame,
+                               multiselect_labels: list[str],
+                               separator: str = ",") -> pd.DataFrame:
+    """Override is_correct/weight/rubric_credit for multi-select checkbox labels
+    (e.g. UQD's 'bait_types') with a partial-credit overlap score instead of the
+    generic exact-string match: 'weight' becomes the per-row denominator
+    MAX(|rater set|, |auditor set|), 'rubric_credit' the fraction of that
+    denominator both parties agree on (|intersection| / denominator) - mirrors
+    fact_audit.sql's rubric_credit fallback (same contract as fact_halo.sql's
+    rubric rows). Rows are normally already past the na_if_blank filter (both
+    rater_response and auditor_response non-blank); a row with either side still
+    blank (e.g. called standalone, ahead of that filter) is left untouched rather
+    than scored - a blank means "not applicable", not "the other party selected zero".
+    """
+    if not multiselect_labels or "auditor_response" not in df_long.columns:
+        return df_long
+
+    out = df_long.copy()
+    mask = out["parent_label"].isin(multiselect_labels)
+    if not mask.any():
+        return out
+
+    def _split(s):
+        return {v.strip() for v in str(s).split(separator) if v.strip()}
+
+    rater_raw = out.loc[mask, "rater_response"].fillna("")
+    auditor_raw = out.loc[mask, "auditor_response"].fillna("")
+    rater_sets = rater_raw.apply(_split)
+    auditor_sets = auditor_raw.apply(_split)
+    idx = rater_sets.index
+
+    denom = pd.Series([max(len(r), len(a)) for r, a in zip(rater_sets, auditor_sets)], index=idx, dtype="float64")
+    intersection = pd.Series([len(r & a) for r, a in zip(rater_sets, auditor_sets)], index=idx, dtype="float64")
+    # A blank string on either side means the sub-question wasn't applicable/answered -
+    # same na_if_blank contract as add_responses_match - not "the other party selected zero".
+    both_answered = (rater_raw != "") & (auditor_raw != "")
+    valid = (denom > 0) & both_answered
+
+    if "rubric_credit" not in out.columns:
+        out["rubric_credit"] = pd.NA
+
+    is_correct = pd.Series(pd.NA, index=idx, dtype="boolean")
+    is_correct[valid] = (intersection[valid] == denom[valid])
+
+    out.loc[idx[valid], "weight"] = denom[valid]
+    out.loc[idx[valid], "rubric_credit"] = (intersection[valid] / denom[valid])
+    out.loc[idx[valid], "is_correct"] = is_correct[valid]
+
+    return out
+
+
 def generate_rubric(
     df,
     rubric_column,
