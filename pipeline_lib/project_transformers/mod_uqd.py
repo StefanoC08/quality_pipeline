@@ -501,11 +501,6 @@ def uqd_transform(df, stats, mod_config):
                 auditor_labels_pivoted.drop(columns=[a_col], inplace=True)
 
 
-    # Concatenate
-    result = pd.concat([df, rater_labels_pivoted, auditor_labels_pivoted], axis=1)
-    result = result.drop(columns=["rater_labels", "auditor_labels"], errors="ignore")
-   
-
     # Extract labels found and create a list (all_labels)
     def extract_labels(expanded_df, prefix):
         keys = []

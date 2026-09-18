@@ -1,18 +1,43 @@
-# Refactor Plan — Quality Pipeline (v3)
+# Refactor Plan — Quality Pipeline (v4)
 
-> Piano di refactoring verso un'architettura containerizzata (Docker su EC2) con stato su Postgres.
-> Versione 3 (2026-09-14): rimuove le sezioni superate dal refactor pragmatico della QL table ladder
-> avvenuto nel codice reale (2026-08, vedi `CLAUDE.md`), indipendentemente da questo piano.
-> **In particolare sono state rimosse per intero**: la vecchia S2 (deprecazione CQR/SPOTCHECK — già
-> avvenuta nel repo), l'intera sezione §4 "UQA" e le sezioni S14-S16 che la implementavano (lo
-> schema aggregato unificato che proponevano non è mai stato costruito così; al suo posto esiste
-> oggi, nel codice, la **QL table ladder** — 6 livelli + `ql-stream` — con un design diverso: vedi
-> `CLAUDE.md` per lo schema autorevole e aggiornato). Le sezioni superstiti sono state corrette dove
-> citavano file/moduli/nomi non più esistenti (layer OLAP legacy: `olap_sync.py`, `queryrun.py`,
-> i template `smr_*.sql`, `query_map_info.py`, il vecchio schema `UQv2`/`UQ_V2_DTYPES`, il modulo
-> `AGGREGATE`/`aggregate_engine.py`), ma **non sono state riverificate riga per riga**: prima di
-> eseguire una sezione, un agente deve comunque leggere il codice reale e trattare questo piano come
-> intento/target, non come verità corrente. Vedi le note "⚠️ da rivalidare" sparse nel documento.
+> Piano di refactoring verso un'architettura containerizzata su **AWS Fargate**, con **RDS Postgres**
+> come unico storage di stato (registry progetti, ledger file, cache lookup, log run) e **S3** come
+> unica sorgente per i dati raw e destinazione per gli output (eval table + QL ladder). Eseguito come
+> "cronjob" via **EventBridge Scheduler** (4 esecuzioni/giorno), non più su un'istanza EC2 sempre
+> accesa.
+>
+> **Versione 4 (2026-09-14)**: decisione presa con l'utente — **niente più SharePoint, niente più
+> masterfile Excel, niente ponte intermedio**: il primo deploy funzionante punta direttamente a
+> Postgres+S3 (non a un backend CSV/EFS "temporaneo" da migrare dopo). Conseguenze non ovvie di
+> questa scelta, esplicitate nel documento dove rilevante:
+> - **Elimina interamente la dipendenza Windows-only** (Excel COM/`pywin32`): senza più un file
+>   Excel da editare via COM, sia il masterfile sia `--project-sync` diventano operazioni Postgres
+>   native, eseguibili in Linux/container come tutto il resto. Non serve più una macchina Windows
+>   separata per questo.
+> - **Elimina la sliding window e il mirroring locale dei raw file**: con S3 come sorgente diretta
+>   (non un mirror EC2 di un file share), non serve più mantenere una finestra di N settimane su
+>   disco locale — si legge direttamente la chiave S3 che serve, quando serve.
+> - **Elimina `rclone` e tutto il layer di sync SharePoint↔EC2** descritto nella v3 di questo piano
+>   (vecchia S18): non c'è più nulla da sincronizzare, S3 e Postgres SONO la sorgente di verità.
+> - La **migrazione dei dati storici** (contenuto dell'attuale masterfile Excel, storico raw file da
+>   SharePoint, contenuto delle cache CSV) verso Postgres/S3 è **gestita da un altro team/processo,
+>   fuori scope per questo piano**: le sezioni sotto assumono che le tabelle Postgres e i bucket S3
+>   siano già popolati, e si occupano solo del codice che li legge/scrive.
+> - **Non deciso in questo documento**: come verrà autorato il masterfile una volta sparito l'Excel
+>   (CRUD diretto su Postgres via che strumento? Serve un admin tool?). Segnalato come decisione
+>   aperta in fondo al documento — non blocca il lavoro sul container, ma blocca l'operatività
+>   quotidiana del team che oggi edita l'Excel.
+> - **Non deciso in questo documento**: come Power BI si aggancerà a S3 (connector S3 diretto,
+>   Athena su Data_Tables, altro) — competenza del team Power BI/Data, fuori scope codice Python,
+>   ma è una dipendenza esterna bloccante per dichiarare "fatto" il taglio.
+>
+> Restano valide dalla v3: la rimozione delle sezioni superate dal refactor pragmatico della QL
+> table ladder avvenuto nel codice reale (2026-08, vedi `CLAUDE.md`) — **rimosse per intero**: la
+> vecchia S2 (CQR/SPOTCHECK, già rimossi dal repo), l'intera sezione "UQA" e le sezioni che la
+> implementavano (sostituita nel codice reale dalla QL table ladder, design diverso). Le sezioni
+> superstiti sono state corrette dove citavano file/moduli/nomi non più esistenti (layer OLAP
+> legacy, `UQv2`/`UQ_V2_DTYPES`, `AGGREGATE`/`aggregate_engine.py`) e i punti relativi a bug/debiti
+> tecnici sono stati **riverificati riga per riga nel codice il 2026-09-14** (vedi §2).
 >
 > I prompt sono in inglese (rendono meglio) e pronti da incollare in una nuova sessione Claude Code.
 
@@ -25,12 +50,14 @@ queste regole (sono ripetute nei prompt, ma valgono sempre):
 
 1. Leggere `CLAUDE.md` e i documenti indicati **prima** di toccare il codice — `CLAUDE.md` è la
    fonte di verità sullo stato attuale del codice, questo piano è il target/intento.
-2. La pipeline è in produzione (alimenta un dashboard Power BI attivo sulle tabelle QL). Nessun file
-   sotto `PIPELINE_ROOT_PATH` va toccato. Niente big-bang: ogni sezione lascia la pipeline funzionante.
-3. Dalla sezione S3 in poi, la **suite golden-master è il gate di accettazione**: `pytest` verde
-   prima di iniziare e alla fine, output byte-identici salvo dove la sezione dichiara il contrario.
-   Se un golden diverge inaspettatamente: fermarsi e riconciliare, mai "aggiornare" i golden per
-   far passare il test.
+2. La pipeline è oggi in produzione su SharePoint/Excel/CSV (fino al cutover verso Postgres+S3
+   pianificato in questo documento). Finché il cutover non è avvenuto, nessun file sotto
+   `PIPELINE_ROOT_PATH` va toccato. Niente big-bang: ogni sezione lascia la pipeline funzionante
+   (sul suo backend corrente) fino a quando il nuovo backend non è verificato end-to-end.
+3. Dalla sezione S3 (golden harness) in poi, la **suite golden-master è il gate di accettazione**:
+   `pytest` verde prima di iniziare e alla fine, output byte-identici salvo dove la sezione dichiara
+   il contrario. Se un golden diverge inaspettatamente: fermarsi e riconciliare, mai "aggiornare" i
+   golden per far passare il test.
 4. Commit piccoli e atomici (uno per file/modulo migrato); sintassi verificata con
    `python -c "import ast; ast.parse(open('<path>').read())"` quando non si può eseguire.
 5. Nel riepilogo finale: cosa è cambiato, come è stato verificato, cosa è rimasto fuori.
@@ -46,25 +73,31 @@ queste regole (sono ripetute nei prompt, ma valgono sempre):
   `import`; `powerbi.py:9` bakea l'URL del webhook PBI a import invece di rileggerlo dentro
   `powerbi_refresh()`. `main.py` importa questi tre moduli in modo lazy dentro `main()` proprio per
   aggirare il problema — ma la sua stessa `setup_logging()` (riga 56) gira a import time, non dentro
-  `main()`. Nessun modulo è importabile senza l'albero cartelle. Testabilità zero.
+  `main()`. Nessun modulo è importabile senza l'albero cartelle. Testabilità zero. (Con la migrazione
+  a Postgres, "lettura Excel a import" diventa "query Postgres a import" — stesso problema, sorgente
+  diversa: va comunque eliminato in S5/S7.)
 - **`pipeline_utils.py` god-module**: registry, date, I/O, hashing, eval table, code — tutto insieme
   (CONFERMATO 1233 righe al 2026-09-14, in crescita rispetto alle 852 di luglio 2026).
 - **Stato su CSV fragile**: coda riscritta per intero a ogni item senza atomicità in più punti;
   `FileLock` con race TOCTOU, non crash-safe (confermato ancora presente: vedi il gotcha "`FileLock`
   doesn't clean up on crash" in `CLAUDE.md`); `pop()` non marca l'in-flight (confermato: gotcha
-  "`TransformationQueueManager.pop()` has no processing marker" in `CLAUDE.md` — **questo debito è
-  ancora reale oggi**, non è stato risolto dal refactor QL).
+  "`TransformationQueueManager.pop()` has no processing marker" in `CLAUDE.md`). **Con la decisione
+  di andare direttamente a Postgres, questo intero blocco di debiti sparisce per costruzione**
+  (transazioni + `FOR UPDATE SKIP LOCKED`) invece di essere "risolto" — non serve più patchare
+  `queues.py`, va sostituito.
 - **Nessuna validazione DSL**: config malformata → `{}` silenzioso (confermato ancora vero in
-  `CLAUDE.md`: "There is no schema validation on this JSON: a malformed config silently becomes
-  `{}`"); contratti = dict non tipizzati; errori transformer via `stats["transform_error"]` per
-  convenzione.
+  `CLAUDE.md`). Resta un debito reale anche in Postgres: una colonna JSONB malformata fallisce allo
+  stesso modo se non c'è validazione applicativa (S7).
 - **Duplicazione nei transformer**: ~40-50% mechanical duplication stimata nel 2026-07 tra i moduli
   `mod_*.py` (⚠️ da rivalidare quantitativamente, ma la struttura a moduli paralleli non è cambiata).
-- **Config Windows-coupled**: default `C:\` nei path (ancora veri, per design — Postgres/S9 li
-  rimuoverà). **RISOLTO per la parte dotenv**: confermato che `.env` è oggi risolto rispetto alla
-  root del repo (`config.py:7-9`, `Path(__file__).resolve().parent.parent / ".env"`), non alla CWD —
-  questa parte del debito non esiste più, S5 non deve rifarla, solo preservarla in `Settings`. Excel
-  COM per `--project-sync` resta Windows-only per design. CSV `utf-8-sig`.
+  Non correlato allo storage backend — vedi S10-S12.
+- **Config Windows-coupled**: **la parte più pesante di questo debito sparisce con la decisione
+  Postgres-nativo**: Excel COM/`pywin32` (masterfile + `--project-sync`) non serve più a nessuno,
+  perché non c'è più un file Excel da scrivere via COM — `--project-sync` diventa un semplice
+  `UPDATE` su Postgres, eseguibile in container Linux come tutto il resto. Restano da sistemare solo
+  i default `C:\` nei path (S5) e CSV `utf-8-sig` (dove serve ancora, S17). **RISOLTO per la parte
+  dotenv**: confermato che `.env` è oggi risolto rispetto alla root del repo
+  (`config.py:7-9`), non alla CWD.
 
 ~~**Client Mode API duplicato tra `queue_lookup.py` e `project_lookup.py`**~~ — **RISOLTO nel
 codice reale**, non più un debito: esiste oggi `pipeline_lib/lookups/mode_client.py` come unica
@@ -76,57 +109,51 @@ ridotta a una verifica di conformità, non riscritta da zero.
 legacy (`olap_sync.py`, `queryrun.py`/SafeDict, i ~30 template `smr_*.sql`) è stato **rimosso dal
 repository nel 2026-08**, non refactorizzato. Al suo posto esiste oggi un set molto più piccolo e
 già de-duplicato di template DuckDB (`pipeline_lib/sql/levels/*.sql`, 4 fact + 6 level, resi con un
-renderer strict in `runner.py`) — vedi §"SQL templates" in `CLAUDE.md`. Le sezioni che proponevano
-di deduplicare l'OLAP legacy (S15, e parti di S9/S13) sono superate da questo fatto, non solo dal
-design UQA proposto qui.
+renderer strict in `runner.py`) — vedi §"SQL templates" in `CLAUDE.md`.
 
-### Debiti di design (modifiche strutturali ancora da fare)
-- **Snapshot/diff → ledger per-file**: il diff "ultime due snapshot" è ancora oggi una CDC fatta in
-  casa (`rawdata_fetch.generate_rawdata_snapshot`/`compare_rawdata_snapshots`), con stato implicito
-  e crescita illimitata del CSV. Debito reale, non risolto dal refactor QL. Sostituibile da una
-  tabella per-file (`hash_corrente` vs `hash_processato`): idempotente per costruzione.
-- **Tracking della materializzazione fuori dalla coda**: nel codice reale oggi il tracking della QL
-  sync vive come colonna `ql_sync` su `transformation_queue.csv` (valori `""`/`true`/`failed`/
-  `no_parquet`/`aggregate`/`skipped_backfill`, vedi `CLAUDE.md` §"Queue tracking") — non nel design
-  "report_state per-partizione" che questo piano proponeva per l'OLAP legacy (ormai rimosso). Il
-  problema di fondo (stato di derivazione bolted-on sulla riga di coda invece che su una vera tabella
-  per-partizione) resta valido come debito, ma S9 va riletto sostituendo "OLAP dirty-partition" con
-  "QL sync per (progetto, settimana, livello)".
+### Debiti di design (superati dalla decisione Postgres+S3, non più "da fare" ma "da sostituire")
+- **Snapshot/diff → ledger per-file**: il diff "ultime due snapshot" era una CDC fatta in casa su
+  CSV. Con S3 come sorgente, il fingerprint per-file (ETag/size) arriva gratis dalla `list_objects_v2`
+  API — il ledger Postgres si popola da quello, non serve più hashare nulla localmente (vedi S19).
+- **Tracking della materializzazione fuori dalla coda**: nel codice reale oggi vive come colonna
+  `ql_sync` su `transformation_queue.csv`. Diventa una vera tabella `ql_sync_state` in Postgres
+  (S9), niente più bolted-on su una riga CSV.
 - **Pipeline di trasformazione esplicita**: oggi il flusso load→preprocess→transform→enrich→eval→write
   è ancora spalmato su più file (`transform_rawdata.py`, `dispatcher.py`) e comunica mutando dict
-  condivisi. Debito reale, non risolto.
-- **Status masterfile non documentati**: il masterfile live può contenere anche `Blocked - Issue`,
-  `In Progress`, `Unknown`; il codice esclude solo Hidden/Deprecated, quindi questi vengono
-  processati come attivi (alcuni con config vuota → falliranno in silenzio a transform). ⚠️ da
-  rivalidare con un censimento aggiornato del masterfile live. Gestione esplicita proposta in S7.
+  condivisi. Debito reale, indipendente dallo storage backend — non risolto, vedi S13.
+- **Status masterfile non documentati**: il masterfile (oggi Excel, domani riga Postgres) può
+  contenere status come `Blocked - Issue`, `In Progress`, `Unknown`; il codice esclude solo
+  Hidden/Deprecated, quindi questi vengono processati come attivi. Esempio reale confermato
+  2026-09-14: il progetto Waxmallow (`a01TR000011RENbYAO-1`) è oggi in status **"In Progress"**.
+  Gestione esplicita proposta in S7, indipendente da dove vive il registry.
 
-### Bug puntuali (CONFERMATI 2026-09-14, pronti per S1)
-> Il layer OLAP legacy citato in due delle voci originali (`smr_workflow_multi.sql`,
-> `query_map_info.py`) è stato rimosso interamente dal repository nel 2026-08 — quelle voci sono
-> state tolte da questa lista perché i file non esistono più. Tutte le voci sotto sono state
-> riverificate riga per riga nel codice reale.
+### Bug puntuali (CONFERMATI 2026-09-14, pronti per S1 — indipendenti dallo storage backend)
 - `rawdata_fetch.py:192` — `raise` nudo senza eccezione attiva (dentro `scan_rawdata_project_folder`,
   quando `project_config` è vuoto e il progetto è attivo). Solleva `RuntimeError: No active
-  exception to re-raise` se non c'è un'eccezione in corso.
-- `queues.py:139` (spostato da 125) — `SnapshotManager.get_snapshot_item` rotto: usa la variabile
-  `snapshot_id` (mai definita nello scope, il parametro si chiama `item`) alla riga 148 → `NameError`
-  certo se chiamato. Nessun chiamante in tutto il repo.
+  exception to re-raise` se non c'è un'eccezione in corso. (Questa funzione sparisce comunque con
+  S19 — se S19 arriva prima, questo fix diventa moot; altrimenti va applicato lo stesso in S1.)
+- `queues.py:139` — `SnapshotManager.get_snapshot_item` rotto: usa la variabile `snapshot_id` (mai
+  definita nello scope, il parametro si chiama `item`) alla riga 148 → `NameError` certo se
+  chiamato. Nessun chiamante in tutto il repo. (`queues.py` sparisce comunque con S9 — stesso discorso.)
 - `mod_uqd.py:505-506` / `535-536` — `result` costruito due volte; la prima costruzione (505-506) è
-  morta, tra le due si usano solo `rater_labels_pivoted`/`auditor_labels_pivoted`.
+  morta, tra le due si usano solo `rater_labels_pivoted`/`auditor_labels_pivoted`. **Non toccato
+  dalla migrazione storage, va comunque fixato.**
 - **Riscritture non atomiche della coda**: CONFERMATO su tutti i metodi di scrittura di
-  `TransformationQueueManager` — nessuno usa il pattern atomico. Tutti scrivono con
-  `df.to_csv(self.filepath, index=False)` diretto sul file live: `pop` (riga 358),
-  `complete_transform` (402), `mark_ql_sync` (426), `reset_ql_sync` (445),
-  `mark_ql_backfill_skipped` (468). Per confronto, `SnapshotManager.prune` (186-188) nello stesso
-  file usa correttamente tmp-file + `os.replace()` — è il pattern da replicare sugli altri cinque.
+  `TransformationQueueManager` — nessuno usa il pattern atomico (`pop`:358, `complete_transform`:402,
+  `mark_ql_sync`:426, `reset_ql_sync`:445, `mark_ql_backfill_skipped`:468). Con la decisione di
+  andare subito a Postgres, questo intero file viene sostituito (S9) invece di patchato — se S1 gira
+  PRIMA di S9, vale comunque la pena fixarlo per igiene, ma non è più un blocco per il container.
 
 ### Cosa si preserva
 - Il modello a stadi indipendenti e rilanciabili singolarmente.
-- Lo schema canonico **eval table** (`EVAL_DTYPES` in `pipeline_lib/config.py` — rinominato da
-  `UQ_V2_DTYPES`/"UQv2" nel refactor 2026-08) e le scritture Parquet atomiche.
-- DuckDB come motore di derivazione/report embedded sui Parquet (oggi: la QL table ladder via
-  `pipeline_lib/sql/levels/`).
-- La DSL config-driven nel masterfile Excel (con validazione aggiunta).
+- Lo schema canonico **eval table** (`EVAL_DTYPES` in `pipeline_lib/config.py`) e le scritture
+  Parquet atomiche — con target S3, "atomico" diventa un singolo `PUT` (S3 non ha rename parziali
+  visibili, il pattern tmp+replace locale non serve più lì, ma resta utile per lo storage effimero
+  del task Fargate durante l'elaborazione).
+- DuckDB come motore di derivazione/report — supporta nativamente lettura/scrittura S3 (`httpfs`),
+  nessuna riscrittura in dialetto Postgres.
+- La DSL config-driven per-progetto — sopravvive al cambio di storage: da cella JSON in un file
+  Excel diventa colonna JSONB in una riga Postgres, stessa semantica applicativa (S7).
 
 ---
 
@@ -134,13 +161,17 @@ design UQA proposto qui.
 
 | Decisione | Scelta |
 |---|---|
-| Ruolo Postgres | Stato e orchestrazione: registry progetti, **file ledger**, claim di lavorazione, stato di sincronizzazione QL (equivalente del vecchio "report_state" ma per livello QL, non per report OLAP), log dei run. Non è un data warehouse: i dati restano Parquet. |
-| Motore report | DuckDB sui Parquet (eval table + QL ladder). Nessuna riscrittura in dialetto Postgres. Non si introduce un nuovo schema aggregato "UQA": quello che l'UQA doveva risolvere (unificare progetti granulari e PREAGGREGATED) è già risolto nel codice reale dalla QL ladder — vedi `CLAUDE.md`. |
-| Masterfile Excel | Resta l'interfaccia di authoring; stage `registry-sync` lo valida (pydantic, fail-fast per progetto) e lo materializza in Postgres. `--project-sync` (Excel COM) resta utility Windows-only fuori dal container. |
-| Percorsi dati | Un solo schema canonico multi-livello: l'**eval table** (livello 0, granulare) + la **QL table ladder** (livelli 1-6 più `ql-stream`), già derivata via DuckDB nel codice attuale. Il container esegue esattamente questa pipeline, non ne introduce una parallela. |
-| Scambio SharePoint su EC2 | Sidecar `rclone`: sync-in raw → run → sync-out output. Contratto col team Data (SharePoint→Databricks) invariato. |
-| Scheduling | cron/systemd timer (o equivalente in container) che lancia `python main.py --auto`; log dei run in Postgres. |
-| Secrets | Env var da AWS SSM/Secrets Manager; rotazione delle credenziali Mode e del webhook PBI alla migrazione. |
+| Ruolo Postgres (RDS) | **Tutto lo stato applicativo**: registry progetti (sostituisce interamente il masterfile Excel), file ledger, cache lookup (objective/target, queue→objective — sostituiscono le 7 CSV + mirror SQLite attuali), stato di sincronizzazione QL, log dei run, lock di concorrenza (advisory lock). Non è un data warehouse: eval table e QL ladder restano file Parquet/CSV, ma su S3 invece che su disco/SharePoint. |
+| Ruolo S3 | Due bucket separati (richiesti in PEO-6199): **`falcontools-quality-intake`** (sostituisce `RAWDATA_ROOT_PATH`/SharePoint — organizzazione a chiavi tipo `<project>/WE YYYY.MM.DD/<file>`, stessa struttura logica di oggi; accesso **read/write** dal task, non read-only — altri producer scrivono qui) e **`falcontools-quality-pipeline-output`** (sostituisce `PIPELINE_ROOT_PATH/Data_Tables` — eval parquet livello 0 + le 6 tabelle QL + `ql-stream`, parquet e CSV; read/write dal task). Power BI si aggancia al bucket output (connector S3/Athena — competenza del team PBI, fuori scope codice). |
+| Motore report | DuckDB legge/scrive direttamente `s3://...` via `httpfs` (o pandas/pyarrow + boto3 se serve più controllo). Nessuna riscrittura in dialetto Postgres. Non si introduce un nuovo schema aggregato "UQA": quello che l'UQA doveva risolvere è già coperto dalla QL ladder esistente nel codice. |
+| Masterfile | **Niente più Excel.** Tabella Postgres nativa (`project`), popolata inizialmente da una migrazione fuori scope per questo piano. `--project-sync` (sync stato progetti da Mercury/Mode) diventa un `UPDATE` diretto su questa tabella — **non è più Windows-only**, gira nel container come ogni altro stage. Come verrà autorata la tabella a regime (nuovi progetti, modifiche alla DSL) è una decisione aperta, non coperta da questo piano (vedi §6). |
+| Percorsi dati | Un solo schema canonico multi-livello: l'**eval table** (livello 0, granulare) + la **QL table ladder** (livelli 1-6 più `ql-stream`), su S3 invece che su filesystem locale. Nessuna finestra scorrevole da mantenere: si legge/scrive direttamente la chiave S3 che serve, quando serve — elimina il problema della "sliding window" che un mirror locale avrebbe richiesto. |
+| Scambio dati | **Nessun sync esterno**: niente `rclone`, niente SharePoint, niente EC2 sempre acceso da tenere sincronizzato. Il container Fargate legge/scrive S3 e Postgres direttamente via SDK (boto3, psycopg3/asyncpg) usando ruoli IAM — non credenziali statiche dove evitabile. |
+| Scheduling | **EventBridge Scheduler** (espressione cron, 4 esecuzioni/giorno) che invoca `ecs:RunTask` su un Task Definition Fargate. Nessuna istanza da tenere accesa tra un run e l'altro. |
+| Compute | ECS Fargate, task on-demand (non un servizio long-running): 2 vCPU / 8 GB per iniziare (pandas/DuckDB memory-bound), da tarare su CloudWatch dopo i primi run reali. |
+| Concorrenza | Un run che supera l'intervallo tra due schedulazioni non deve sovrapporsi al successivo: `pg_try_advisory_lock` in Postgres all'inizio di `main.py --auto`, rilasciato alla fine — niente più bisogno di `FileLock` su filesystem condiviso. |
+| Secrets | AWS Secrets Manager/SSM Parameter Store: DSN RDS, credenziali Mode, webhook PBI — iniettati nel Task Definition ECS come env var, letti da `Settings` come oggi (nessuna modifica al codice applicativo per questo). |
+| Rete | VPC Gateway Endpoint per S3 (traffico S3 non esce mai su internet, niente NAT Gateway per quello); NAT Gateway o subnet pubblica con security group ristretto solo per le chiamate esterne reali (Mode API, webhook PBI) — da valutare quale costa meno per 4 run/giorno (vedi S18). |
 
 ### Layout target del repository
 
@@ -148,39 +179,43 @@ design UQA proposto qui.
 quality_pipeline/
 ├── pyproject.toml
 ├── Dockerfile
-├── docker-compose.yml              # pipeline + postgres per sviluppo locale
+├── docker-compose.yml              # pipeline + postgres (+ localstack per S3 locale) per sviluppo
 ├── migrations/                     # SQL numerate + runner minimale
 ├── src/qpipeline/
-│   ├── cli.py                      # typer: snapshot|transform|ql|pbi|registry-sync|migrate|run --auto
-│   ├── settings.py                 # pydantic-settings, fail-fast, niente default C:\
+│   ├── cli.py                      # typer: transform|ql|pbi|migrate|run --auto
+│   ├── settings.py                 # pydantic-settings: postgres_dsn, s3_intake_bucket, s3_output_bucket, aws_region
 │   ├── models/                     # ProjectMetadata, DSL (union su "module"), TransformResult
-│   ├── registry/                   # loader Excel → validazione → tabella project
-│   ├── state/                      # repos Postgres: ledger, ql_sync_state, runs (psycopg3)
-│   ├── stages/                     # scan.py, transform.py (pipeline a step), ql.py, publish.py
+│   ├── registry/                   # loader Postgres → validazione → ProjectMetadata (niente più Excel)
+│   ├── state/                      # repos Postgres: project, ledger, ql_sync_state, caches, runs (psycopg3)
+│   ├── io/
+│   │   ├── s3_raw.py               # list/fingerprint dei raw file su S3 (sostituisce rawdata_fetch.py)
+│   │   ├── s3_output.py            # scrittura eval+QL su S3 (parquet via DuckDB httpfs, csv via boto3)
+│   │   └── mode_client.py
+│   ├── stages/                     # transform.py (pipeline a step), ql.py, publish.py
 │   ├── transformers/
 │   │   ├── core.py                 # step condivisi (info columns, clean id/date, output assembly)
 │   │   ├── strategies/             # outcome.py, multi_unpivoted.py, pivoted.py, rubric.py
 │   │   ├── sources/                # uqd.py, cvs.py, halo.py, gala.py (thin adapter)
 │   │   ├── adhoc/                  # mod_<project_id>.py (config + hook)
-│   │   └── preaggregated/          # engine + reshape module per-progetto (ex "aggregate/")
-│   ├── ql/                         # i template pipeline_lib/sql/levels/ attuali, portati nel nuovo layout
-│   └── io/                         # storage/fs helpers, mode_client.py
-├── tests/                          # golden harness + fixtures
-└── tools/                          # ex utils/ + project_sync_windows.py + script di migrazione
+│   │   └── preaggregated/          # engine + reshape module per-progetto
+│   └── ql/                         # i template pipeline_lib/sql/levels/ attuali, portati nel nuovo layout
+├── tests/                          # golden harness + fixtures (locali, non dipendono da S3/Postgres reali)
+└── tools/                          # ex utils/ + script di migrazione
 ```
 
-### Flusso in produzione (EC2)
+### Flusso in produzione (AWS)
 
 ```
-SharePoint (raw exports)
-   │  rclone sync-in
+EventBridge Scheduler (cron, 4x/giorno)
+   │  ecs:RunTask
    ▼
-/data/rawdata ──► container qpipeline ──► /data/pipeline (Data_Tables: eval + QL parquet/csv)
-                        │    ▲                   │  rclone sync-out
-                        ▼    │                   ▼
-                   Postgres (stato)         SharePoint ──► team Data ──► Databricks
-                                                 │
-                                                 └──► Power BI (webhook refresh invariato, legge Data_Tables/csv)
+ECS Fargate task (immagine da ECR)
+   │
+   ├──► S3 bucket "falcontools-quality-intake" ──(legge/scrive)──┐
+   ├──► RDS Postgres (stato: registry, ledger, cache, ql_sync_state, lock)
+   └──► S3 bucket "output" ──(scrive)─┘  eval parquet + QL ladder (parquet/csv)
+                                              │
+                                              └──► Power BI (connector S3/Athena — fuori scope codice)
 ```
 
 ---
@@ -188,38 +223,38 @@ SharePoint (raw exports)
 ## 4. Mappa delle sezioni
 
 ```
-Wave A (subito, indipendente):      S1 igiene+bugfix (voci confermate riga per riga il 2026-09-14, pronta per l'esecuzione)
-Wave B (prerequisito di tutto):     S3 golden harness  ← ⚠️ da riscrivere: confronto contro l'eval table + QL ladder attuali, non più contro OLAP/queryrun (rimossi)
-Wave C (fondamenta):                S4 src layout → S5 settings/lazy-init → S6 logging
-Wave D (modelli):                   S7 registry tipizzato → S8 contratto transform
-Wave E (stato):                     S9 Postgres (ledger + claim + stato QL sync + runs)
+Wave A (subito, indipendente):      S1 igiene+bugfix (verificata riga per riga il 2026-09-14)
+Wave B (prerequisito di tutto):     S3 golden harness  ← locale/fixture-based, non dipende da S3/Postgres reali
+Wave C (fondamenta):                S4 src layout → S5 settings (AWS-aware) → S6 logging
+Wave D (modelli):                   S7 registry tipizzato su Postgres (niente più Excel) → S8 contratto transform
+Wave E (stato + I/O AWS):           S9 Postgres nativo (registry + ledger + cache + runs + lock) → S19 S3 raw I/O
 Wave F (transformer):               S10 core condiviso → S11 strategie generic → S12 famiglia rubric
                                     → S13 pipeline a step esplicita
-Wave H (deploy):                    S17 Docker → S18 rclone/EC2 runbook
+Wave H (deploy):                    S17 Docker (Fargate-ready) → S18 Fargate + EventBridge Scheduler runbook
 ```
 
-> **Rimosse in questa revisione**: la vecchia S2 (CQR/SPOTCHECK — già rimossi dal repo, non serve più
-> una sezione dedicata) e l'intera Wave G (S14 schema UQA, S15 report su UQA, S16 progetti
-> PREAGGREGATED → UQA): l'unificazione dei percorsi granulare/PREAGGREGATED che proponevano è già
-> avvenuta nel codice reale, con un design diverso (la QL table ladder), indipendentemente da questo
-> piano. Non c'è più un'unificazione da fare in quella direzione.
+> **Rimosse rispetto alla v3**: la vecchia S18 "rclone/EC2 runbook" è stata **sostituita per intero**
+> da una nuova S18 basata su Fargate/EventBridge (niente più SharePoint da sincronizzare). La vecchia
+> S9 "backend switch csv/postgres" è stata riscritta: non c'è più un backend CSV di transizione,
+> Postgres è l'unico backend fin dal primo deploy.
 
 | Sez. | Contenuto | Modello | Rischio | Dipende da |
 |---|---|---|---|---|
-| S1 | Dead code + bugfix (verificata riga per riga il 2026-09-14, pronta per l'esecuzione) | Sonnet | Basso | — |
-| S3 | Golden-master harness (⚠️ da riscrivere contro eval+QL, non OLAP) | Opus | Medio | S1 |
+| S1 | Dead code + bugfix (verificata riga per riga il 2026-09-14) | Sonnet | Basso | — |
+| S3 | Golden-master harness (locale, fixture-based) | Opus | Medio | S1 |
 | S4 | pyproject + src layout | Sonnet | Basso | S3 |
-| S5 | Settings pydantic + niente side-effect import | Opus | Medio | S4 |
+| S5 | Settings pydantic (AWS-aware: DSN RDS, bucket S3, region) + niente side-effect import | Opus | Medio | S4 |
 | S6 | Logging unificato | Sonnet | Basso | S5 |
-| S7 | Registry tipizzato + validazione DSL (il client Mode unico esiste già, vedi §2) | Opus | Medio | S5 |
+| S7 | Registry tipizzato su Postgres + validazione DSL | Opus | Medio | S5, S9 |
 | S8 | Contratto transformer tipizzato | Sonnet | Basso | S7 |
-| S9 | Stato su Postgres (ledger, claim, stato QL sync, runs) | Opus | Medio | S7 |
+| S9 | Stato su Postgres nativo (registry, ledger, cache, ql_sync, runs, lock) | Opus | **Alto** | S5 |
+| S19 | S3 raw ingestion + output writer | Opus | **Alto** | S9 |
 | S10 | Step condivisi transformer | Opus | **Alto** | S3, S8 |
 | S11 | mod_generic → strategie | Opus | **Alto** | S10 |
 | S12 | Famiglia rubric (HALO/GALA) + adhoc | Opus | **Alto** | S10 |
 | S13 | Pipeline di trasformazione a step espliciti | Opus | Medio | S10–S12 |
-| S17 | Dockerfile + compose + compat Linux | Opus | Medio | S5, S9 |
-| S18 | rclone/EC2 runbook + secrets | Opus | Basso | S17 |
+| S17 | Dockerfile + compose (Fargate-ready) + compat Linux | Opus | Medio | S5, S9, S19 |
+| S18 | Fargate + EventBridge Scheduler runbook + secrets | Opus | Medio | S17 |
 
 ---
 
@@ -261,20 +296,21 @@ BUGFIXES (minimal, no behaviour change beyond the fix):
    df.to_csv(self.filepath, index=False) directly on the live file (crash = truncated queue).
    Make each atomic with the tmp-file + os.replace pattern SnapshotManager.prune already uses
    (lines 186-188 of the same file). Keep locking and semantics identical.
+   NOTE: this whole file is superseded by Postgres in S9 — do this fix anyway for hygiene if S1
+   runs before S9, but don't be surprised if it becomes dead code shortly after.
 ```
 
 ### S3 — Golden-master harness (prerequisito di tutto) · Opus
 
-> ⚠️ **Questa sezione va riscritta prima di essere eseguita**, non solo aggiornata: la sua STEP 2
-> originale confrontava l'output contro il layer di report OLAP (`queryrun.py`/`olap_sync.py`,
-> template `smr_*.sql`), che non esiste più nel repository (rimosso 2026-08). Il confronto va fatto
-> oggi contro l'**eval table** (parquet livello 0, invariato nel principio) e contro le **tabelle QL**
-> prodotte da `ql_sync.py`/`pipeline_lib/sql/levels/` (6 livelli + `ql-stream`, vedi `CLAUDE.md` per lo
-> schema). Le liste di fixture per progetto (STEP 1) restano presumibilmente valide come canovaccio
-> — verificare che i progetti citati esistano ancora e non siano stati deprecati/rinominati nel
-> masterfile — ma vanno anche aggiunti fixture che esercitino i livelli QL e il percorso
-> PREAGGREGATED (rinominato da "AGGREGATE" nel 2026-08; la vecchia sezione qui sotto usa ancora il
-> nome legacy "AGGREGATE" e va corretta).
+> Il confronto va fatto oggi contro l'**eval table** (parquet livello 0) e contro le **tabelle QL**
+> prodotte da `ql_sync.py`/`pipeline_lib/sql/levels/` (6 livelli + `ql-stream`). Il layer OLAP legacy
+> (`queryrun.py`/`olap_sync.py`) non esiste più (rimosso 2026-08) — non confrontare contro quello.
+>
+> **Questo harness resta locale e basato su fixture**, indipendentemente dalla migrazione a
+> Postgres/S3: monkeypatcha `pipeline_lib.config`/i repository per puntare a fixture su disco, non
+> a un vero bucket S3 o una vera RDS. Verificare la logica di trasformazione/derivazione QL non
+> richiede l'infrastruttura AWS reale — è un vantaggio da preservare, non da buttare quando arriverà
+> S9/S19: quei repository andranno mockati nell'harness, non sostituiti con chiamate reali ad AWS.
 >
 > **Censimento fixture rifatto il 2026-09-14** sul masterfile live: 3 dei progetti del vecchio
 > censimento 2026-07-09 sono spariti DEL TUTTO dal masterfile (righe rimosse, non solo
@@ -282,12 +318,9 @@ BUGFIXES (minimal, no behaviour change beyond the fix):
 > `a01TR00000Eb8K1YAJ` (MAdLlama), `a01Hs00001ocUa0IAE` (Clickbait V2, copriva CVS). Vanno
 > sostituiti con altri progetti attivi che coprano UQD-multi e CVS prima di poter costruire le
 > fixture. Il progetto Calathea usa i segmenti `1`/`2` (non `n1`/`n2`, quella era solo una
-> notazione informale nel censimento originale). Il masterfile ha oggi una sola riga
-> Hidden/Deprecated in tutto (Chive segmento 1) — la prassi reale sembra essere rimuovere la riga
-> piuttosto che marcarla Deprecated, utile da sapere per STEP 1d. Bonus: esiste già un caso reale
-> di status non canonico da poter usare al posto del progetto sintetico "Blocked - Issue" previsto
-> al punto (d) sotto — `a01TR000011RENbYAO-1` (Waxmallow, segmento ADHOC) è oggi in status
-> **"In Progress"**.
+> notazione informale nel censimento originale). Bonus: esiste già un caso reale di status non
+> canonico da poter usare al posto del progetto sintetico "Blocked - Issue" previsto al punto (d)
+> sotto — `a01TR000011RENbYAO-1` (Waxmallow, segmento ADHOC) è oggi in status **"In Progress"**.
 
 ```text
 Work in C:\Users\steco\myprojects\quality_pipeline on a new branch test/golden-harness.
@@ -295,7 +328,9 @@ Read CLAUDE.md, docs/pipeline.md, docs/project-objective-plan.md and docs/dsl-re
 
 Goal: a pytest golden-master harness that captures CURRENT transform + QL-sync behaviour, so the
 refactor can prove behavioural equivalence. Do NOT modify pipeline code except where strictly
-needed to inject paths (prefer monkeypatching pipeline_lib.config constants).
+needed to inject paths (prefer monkeypatching pipeline_lib.config constants). Keep this harness
+storage-agnostic: it must keep working unchanged after S9/S19 introduce Postgres/S3, by mocking
+the repository/S3-client interfaces those sections introduce rather than hitting real AWS.
 
 STEP 1 — Fixture extraction (tools/make_fixtures.py, re-runnable):
 Re-run a fresh census of the LIVE masterfile (project_master_list.xlsx under PIPELINE_ROOT_PATH,
@@ -352,9 +387,11 @@ Read CLAUDE.md. Run pytest (golden suite) at start and at end — must be green 
 
 Mechanical package conversion, zero logic changes:
 1. pyproject.toml (setuptools or hatchling): name qpipeline, Python >=3.11. Runtime deps from
-   requirements.txt into [project.dependencies]; move streamlit/altair/pydeck/vulture/GitPython
-   to optional extras ([client]/[dev]); pywin32 to a [windows] extra with a
-   sys_platform=='win32' marker.
+   requirements.txt into [project.dependencies]; ADD boto3 and psycopg3 as core dependencies
+   (needed from S9/S19 onward); move streamlit/altair/pydeck/vulture/GitPython to optional extras
+   ([client]/[dev]). pywin32 is NOT needed anymore (masterfile/--project-sync move to Postgres in
+   S9) — do not add a [windows] extra for it; if it's still imported anywhere by that point, flag
+   it in the summary instead of guessing why.
 2. Move pipeline_lib/ → src/qpipeline/ preserving structure; rewrite every import
    (pipeline_lib.X → qpipeline.X) repo-wide including main.py, sql_client.py, tests/, utils/.
 3. main.py stays at repo root as a thin shim; move its argparse logic verbatim into
@@ -364,31 +401,32 @@ Mechanical package conversion, zero logic changes:
 Two commits: (a) pyproject, (b) move + import rewrite.
 ```
 
-### S5 — Settings pydantic + eliminazione side-effect a import-time · Opus
+### S5 — Settings pydantic (AWS-aware) + eliminazione side-effect a import-time · Opus
 
 ```text
 Work in C:\Users\steco\myprojects\quality_pipeline on a new branch refactor/settings-lazy-init.
-Read CLAUDE.md and docs/pipeline.md. Golden tests green before and after. No behaviour change.
+Read CLAUDE.md and docs/pipeline.md. Golden tests green before and after. No behaviour change to
+the CURRENT (pre-S9) code path in this task — this only prepares the Settings surface.
 
-A) src/qpipeline/settings.py — pydantic-settings Settings class: rawdata_root_path,
-   pipeline_root_path (Path, REQUIRED, no C:\ defaults), pbi_refresh_webhook_url (optional),
-   mode_username/mode_password/mode_report_token (optional SecretStr), plus placeholders used
-   later: state_backend ('csv'|'postgres', default 'csv'), postgres_dsn (optional).
+A) src/qpipeline/settings.py — pydantic-settings Settings class. Fields needed for the AWS target
+   architecture (S9/S19/S17/S18 will consume these; add them now even if unused until then):
+   postgres_dsn (required, SecretStr), s3_intake_bucket (`falcontools-quality-intake`),
+   s3_output_bucket (`falcontools-quality-pipeline-output`), aws_region, plus the
+   existing pbi_refresh_webhook_url (optional), mode_username/mode_password/mode_report_token
+   (optional SecretStr). Do NOT add rawdata_root_path/pipeline_root_path as required — they become
+   legacy/optional once S9+S19 land, since the target has no local filesystem roots.
    Check first whether `.env` is already resolved relative to the repo root (CLAUDE.md claims
    this was already fixed) rather than the CWD — if so, this task only needs to preserve that
    behaviour in Settings, not fix it.
-   config.py keeps exporting the same constant NAMES (derived paths, DATASET_HEADER,
-   EVAL_DTYPES, BASE_CODE_MAP, START_DATE_DEFAULT, OUTPUT_*) computed from Settings, so
-   downstream modules don't change in this task.
-   queue_lookup.py / project_lookup.py / objective_cache.py currently read MODE_* env vars —
-   point them at Settings instead (verify current behaviour first; CLAUDE.md documents a single
-   shared mode_client.py, this is a smaller change than the original plan assumed).
+   config.py keeps exporting the same constant NAMES (DATASET_HEADER, EVAL_DTYPES, BASE_CODE_MAP,
+   START_DATE_DEFAULT) computed from Settings, so downstream modules don't change in this task.
 
 B) Remove import-time side effects:
    - rawdata_fetch.py, transform_rawdata.py, ql_sync.py each instantiate queue managers and/or
      call load_project_info (an Excel read!) at module import — verify which ones still do this.
      Move inside entry-point functions or functools.lru_cache accessors (masterfile read at most
-     once per process).
+     once per process). This code will be replaced in S9/S19 anyway, but keep the pipeline
+     testable/importable in the meantime.
    - powerbi.py bakes the webhook URL at import — read inside powerbi_refresh().
    - cli.py: setup_logging() inside main(), not at import.
    - Add a test asserting `import qpipeline.transform_rawdata` succeeds in an empty tmp cwd
@@ -404,31 +442,35 @@ Work in C:\Users\steco\myprojects\quality_pipeline on a new branch refactor/logg
 Read CLAUDE.md. Golden tests green before and after.
 
 Nearly every function both print()s and logger.info()s the same line; stage banners are
-print-only. Needed for Docker (stdout = log stream):
-1. logging_config.setup_logging(): keep the rotating file handler, ADD a stdout StreamHandler
-   (format: %(asctime)s %(levelname)s %(name)s: %(message)s).
+print-only. Needed for Fargate (stdout = CloudWatch log stream):
+1. logging_config.setup_logging(): keep the rotating file handler (still useful for local dev),
+   ADD a stdout StreamHandler (format: %(asctime)s %(levelname)s %(name)s: %(message)s).
 2. Remove ALL print() from src/qpipeline/ (cli included): keep the logger call where both
    exist; otherwise convert print → logger at a sensible level (info=progress,
    warning=skips/fallbacks, error=failures).
 3. DO NOT touch the strings composed for the per-file ingestion report .txt
-   (generate_report in transform_rawdata.py) — those are file content, not logging.
+   (generate_report in transform_rawdata.py) — those are file content, not logging (S19 will
+   decide where these land in S3; not this task's concern).
 4. sql_client.py and tools/ out of scope.
 Commit per file; pytest at the end.
 ```
 
-### S7 — Registry tipizzato + validazione DSL · Opus
+### S7 — Registry tipizzato su Postgres + validazione DSL · Opus
 
 ```text
 Work in C:\Users\steco\myprojects\quality_pipeline on a new branch refactor/typed-registry.
 Read CLAUDE.md, docs/dsl-reference.md (FULL formal spec of _project_config) and
-docs/dsl-authoring-guide.md. Golden tests green before and after.
+docs/dsl-authoring-guide.md. Merge feat/postgres-state (S9) first — this section reads from the
+`project` table S9 creates, not from Excel. Golden tests green before and after.
 
 Note: the Mode API client duplication this section originally targeted has ALREADY been fixed in
 the current code (a single pipeline_lib/lookups/mode_client.py is the sole implementation; other
 lookup modules are thin users) — do not redo that work, just verify it and move on.
 
 Goal: typed, validated project registry — malformed configs must fail LOUDLY per-project
-(today malformed JSON silently becomes {} and dies later at transform time).
+(today malformed JSON silently becomes {} and dies later at transform time). NOTE: there is no
+more Excel masterfile in the target architecture (decided 2026-09-14) — the source of truth is
+the Postgres `project` table S9 creates (project_config as JSONB). Do not build an Excel loader.
 
 1. src/qpipeline/models/project.py:
    - ProjectConfig: pydantic discriminated union on "module" (HALO, GENERIC, UQD, CVS, GALA,
@@ -438,31 +480,32 @@ Goal: typed, validated project registry — malformed configs must fail LOUDLY p
      defaults). ConfigDict(extra='allow') + a warning listing unknown keys, so undocumented-but-used
      keys don't break loading.
    - ProjectMetadata: fields currently produced by pipeline_utils.get_project_metadata: ids,
-     names, status, is_active, raw_folder_name, start/end dates, target normalised to 0-1 float,
-     methodology, metric, data_type, base, config. CONFIRMED target resolution today: the
-     masterfile column `_project_target` (old name) is gone, but pipeline_utils.get_project_target
-     (lines ~272-298) still reads a `project_target` column from the masterfile and is used as a
-     FALLBACK by ql_sync.py:174 when the objective/target cache doesn't resolve — model both paths
-     (cache first, masterfile fallback), don't assume cache-only. Add a cached compiled
-     files_filter regex property: CONFIRMED rawdata_fetch.py:208 compiles the regex and
-     rawdata_fetch.py:215-216 mutates the shared project_config dict in place
-     (project_config['files_filter_regex']/['files_filter_pattern']) — remove that mutation.
-2. src/qpipeline/registry/loader.py: load_projects(masterfile_path) -> list[ProjectMetadata].
-   Absorbs load_project_info + get_project_metadata + related helpers. On validation error for
-   one project: log a clear error (project_id + offending field), EXCLUDE it, continue; report
-   all invalid projects at the end of loading. Never abort the whole run for one bad row.
-   STATUS VOCABULARY: re-census the live masterfile for non-canonical statuses ("Blocked - Issue",
-   "In Progress", "Unknown", etc. — only Hidden/Deprecated are excluded today, so these are
-   silently processed as active). Model status as an enum with an explicit policy: keep processing
-   them (current behaviour) but log a warning per project with a non-canonical status; make the
-   accepted set a single constant so tightening it later is a one-line change.
-3. Migrate callers (rawdata_fetch, transform_rawdata, ql_sync, preaggregated_engine, dispatcher,
-   transformers) to the typed objects; give ProjectMetadata a .module_config property; keep a
-   .to_dict() escape hatch so ADHOC modules keep working unchanged.
-4. tools/validate_masterfile.py: loads the LIVE masterfile through the new loader, prints a
-   per-project OK/error table. Run it against the real masterfile; where real projects have
-   quirky-but-working configs, loosen the models minimally and document each loosening.
-Golden suite green + validate_masterfile output in the summary.
+     names, status, is_active, raw_folder_name (becomes an S3 key prefix, not a filesystem folder
+     name — coordinate with S19), start/end dates, target normalised to 0-1 float, methodology,
+     metric, data_type, base, config. CONFIRMED target resolution today: pipeline_utils
+     .get_project_target (lines ~272-298) reads a `project_target` column from the masterfile as a
+     FALLBACK when the objective/target cache doesn't resolve — in the Postgres target, both the
+     registry table and the target cache live in Postgres, so this becomes two queries against the
+     same database rather than an Excel-vs-cache split; preserve the same fallback ORDER (cache
+     first, registry column fallback), just change where each read comes from.
+2. src/qpipeline/registry/loader.py: load_projects(pg_conn) -> list[ProjectMetadata]. Queries the
+   `project` table (from S9), validates each row into ProjectConfig/ProjectMetadata. On validation
+   error for one project: log a clear error (project_id + offending field), EXCLUDE it, continue;
+   report all invalid projects at the end of loading. Never abort the whole run for one bad row.
+   STATUS VOCABULARY: query the live `project` table (or, if S9 hasn't run yet, the current
+   masterfile) for non-canonical statuses ("Blocked - Issue", "In Progress" — confirmed present via
+   Waxmallow segment -1 as of 2026-09-14 — "Unknown", etc. — only Hidden/Deprecated are excluded
+   today, so these are silently processed as active). Model status as an enum with an explicit
+   policy: keep processing them (current behaviour) but log a warning per project with a
+   non-canonical status; make the accepted set a single constant so tightening it later is a
+   one-line change.
+3. Migrate callers (transform_rawdata, ql_sync, preaggregated_engine, dispatcher, transformers) to
+   the typed objects; give ProjectMetadata a .module_config property; keep a .to_dict() escape
+   hatch so ADHOC modules keep working unchanged.
+4. tools/validate_registry.py: loads the LIVE `project` table through the new loader, prints a
+   per-project OK/error table (replaces the old validate_masterfile.py idea, now against Postgres
+   not Excel).
+Golden suite green + validate_registry output in the summary.
 ```
 
 ### S8 — Contratto transformer tipizzato · Sonnet
@@ -487,70 +530,124 @@ Golden suite byte-identical. Add one fixture with a deliberately broken config a
 failed-item path still marks the queue item failed with the same transform_info keys.
 ```
 
-### S9 — Stato su Postgres: ledger per-file, claim, stato QL sync, runs · Opus
+### S9 — Stato su Postgres nativo: registry, ledger, cache, runs, lock · Opus
 
 ```text
 Work in C:\Users\steco\myprojects\quality_pipeline on a new branch feat/postgres-state.
-Read CLAUDE.md, docs/pipeline.md (§Queue Management), pipeline_lib/queues.py and
-pipeline_lib/rawdata_fetch.py IN FULL first. Golden tests green throughout (backend csv stays
-default).
+Read CLAUDE.md (especially §"Objective/target lookup cache" and §"Queue tracking"),
+pipeline_lib/queues.py, pipeline_lib/pipeline_utils.py (load_project_info/get_project_metadata)
+and pipeline_lib/lookups/objective_cache.py IN FULL first.
 
-Goal: replace the snapshot-pair/CSV design with a per-file LEDGER in Postgres, behind a
-repository interface; CSV backend remains available until cutover.
+Goal (decided 2026-09-14, NOT incremental): Postgres becomes the ONLY state backend from day one —
+no CSV/Excel fallback to preserve, no dual-backend switch. This is a bigger scope than a typical
+"add a ledger" task: it replaces (a) the Excel masterfile entirely, (b) transformation_queue.csv +
+snapshot_rawdata_folders.csv, and (c) the 7 objective-cache CSVs + queue_lookup_cache.csv + their
+SQLite mirror. The historical DATA migration into these tables is being handled by another
+team/process — OUT OF SCOPE here. This task only builds the schema and the code that reads/writes
+it, and MUST work against tables that are either empty or already populated by that other process.
 
-Design rationale (agreed): today change detection = diff of the LAST TWO full snapshots
-(unbounded append-only CSV, fragile pairing, no explicit "processed" state). Target: one row
-per physical file with current vs processed hash — "needs work" is a WHERE clause,
-idempotent by construction. QL-sync tracking moves out of the queue's ql_sync column into a
-dedicated dirty-partition table (this replaces the old "OLAP tracking" framing of this section —
-there is no OLAP layer left, but the same structural problem exists for the ql_sync column today).
-
-1. docker-compose.yml: postgres:16 service, named volume, env-driven credentials (local dev).
-2. migrations/ with numbered SQL files + minimal runner (qpipeline/state/migrate.py applying
-   files not yet in schema_migrations; no Alembic). 001_initial.sql:
-   - project: materialisation of ProjectMetadata + config jsonb + loaded_at (refreshed by a
-     new `qpipeline registry-sync` CLI command).
-   - file_ledger: id bigserial PK, project_id text, data_week date, filename text,
-     current_hash text, current_seen_at timestamptz, processed_hash text,
-     processed_at timestamptz, state text CHECK (state IN
-     ('pending','processing','transformed','failed')) DEFAULT 'pending',
-     transform_info jsonb, output_files jsonb, content_weeks jsonb, updated_at,
-     UNIQUE (project_id, data_week, filename).
+1. docker-compose.yml: postgres:16 service, named volume, env-driven credentials (local dev only —
+   production is RDS, provisioned outside this repo).
+2. migrations/ with numbered SQL files + minimal runner (qpipeline/state/migrate.py applying files
+   not yet in schema_migrations; no Alembic). 001_initial.sql:
+   - project: REPLACES the Excel masterfile entirely. One row per project-segment (mirrors today's
+     "one row per project-segment" masterfile model): mercury_project_id, pipeline_segment,
+     pipeline_segment_name, pipeline_full_segment_id (= project_id used everywhere else), status,
+     is_active computed or derived, raw_folder_prefix (S3 key prefix, replaces raw_folder_name),
+     start_date, end_date, methodology, metric, data_type, base, project_config jsonb (the DSL),
+     project_target numeric (nullable, legacy fallback column — see S7), updated_at.
+   - file_ledger: id bigserial PK, project_id text, data_week date, s3_key text, current_etag text,
+     current_seen_at timestamptz, processed_etag text, processed_at timestamptz, state text CHECK
+     (state IN ('pending','processing','transformed','failed')) DEFAULT 'pending', transform_info
+     jsonb, output_keys jsonb, content_weeks jsonb, updated_at, UNIQUE (project_id, data_week,
+     s3_key). Uses S3's ETag as the change-detection fingerprint (populated by S19, not this task) —
+     no local hashing needed.
    - ql_sync_state: project_id, reporting_week date, ql_level text, input_fingerprint text,
      generated_at timestamptz, ok bool, PK (project_id, reporting_week, ql_level).
+   - objective_cache tables: materialise the 7 Mode-sourced mappings CLAUDE.md documents (project
+     objectives registry, srt→cta, cta→assignments, queue→objective, objective→market,
+     objective→target, project_registry/display-name) as proper Postgres tables instead of CSV +
+     SQLite mirror. Preserve the exact semantics documented in CLAUDE.md (e.g. objective→market
+     keyed by project_objective_id, not deduped by market). Refresh logic (Mode → these tables)
+     stays conceptually the same as today's refresh_cache(), just writing SQL instead of CSV+manifest
+     — the whole "manifest/checksum against a half-synced SharePoint copy" problem this cache
+     currently guards against DISAPPEARS with Postgres transactions; simplify accordingly, don't
+     port the manifest/checksum dance.
+   - queue_lookup_cache: same idea, one Postgres table instead of a single CSV file.
    - pipeline_run: id, stage, started_at, finished_at, ok bool, summary jsonb.
-3. src/qpipeline/state/: LedgerRepo + QlSyncStateRepo + RunRepo (psycopg3, plain SQL, short
-   transactions). Claim must be REAL: UPDATE ... SET state='processing' WHERE id = (SELECT id
-   FROM file_ledger WHERE state='pending' AND current_hash IS DISTINCT FROM processed_hash
-   ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING * — fixes the documented
-   double-processing hazard (`TransformationQueueManager.pop()` has no "processing" marker today).
-4. Stage adaptation behind a backend switch (Settings.state_backend):
-   - scan stage: keep the fast folder-hash short-circuit from rawdata_fetch, then upsert
-     per-file rows into the ledger (current_hash/current_seen_at). Enqueue disappears as a
-     separate stage: "pending work" is derived. Keep the CSV code path working when
-     backend='csv' (the old snapshot+queue flow) — do not delete it in this task.
-     WINDOW TOLERANCE (agreed with the sliding-window sync design, see S18): on EC2 only the
-     most recent ~13 weeks of raw data are on local disk. A ledger row whose file is no longer
-     present on disk must NOT be treated as changed, deleted or reprocessable — it simply
-     stops receiving current_seen_at updates and its history stays intact. Scanning must
-     iterate what exists on disk, never assume every ledger row has a backing file.
-   - transform stage: claim → process → mark transformed/failed (processed_hash=current_hash,
-     transform_info/output_files/content_weeks as today). On success, mark the touched
-     (project, reporting_week) partitions DIRTY by deleting their ql_sync_state rows.
-   - ql stage: driven by dirty partitions (transformed ledger rows whose (project, week, level)
-     lacks a ql_sync_state row) instead of the queue's ql_sync column; write ql_sync_state on
-     success. Full QL regeneration = DELETE FROM ql_sync_state (expose as
-     `qpipeline ql --reset[-project X]`, replacing reset_ql_sync).
-5. tools/migrate_state_to_postgres.py: one-shot, idempotent: latest snapshot batch in
-   snapshot_rawdata_folders.csv → ledger current_* fields (file_list cells are Python-repr →
-   ast.literal_eval); transformation_queue.csv rows → processed_*/state/output fields
-   (these cells are JSON). Cross-check counts and print a reconciliation table.
-6. Tests: golden suite green with backend=csv; Postgres repo tests that SKIP cleanly when no
-   PG is reachable, covering upsert, claim semantics and the concurrent-claim case (two
-   connections claim different rows).
-FLAG in the summary (user must verify before cutover): does Power BI or the Data team consume
-snapshot_rawdata_folders.csv / transformation_queue.csv directly from the share? If yes we
-need a CSV export step post-cutover.
+3. src/qpipeline/state/: ProjectRepo, LedgerRepo, QlSyncStateRepo, ObjectiveCacheRepo,
+   QueueLookupCacheRepo, RunRepo (psycopg3, plain SQL, short transactions). Claim must be REAL:
+   UPDATE ... SET state='processing' WHERE id = (SELECT id FROM file_ledger WHERE state='pending'
+   AND current_etag IS DISTINCT FROM processed_etag ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+   RETURNING * — fixes the documented double-processing hazard
+   (`TransformationQueueManager.pop()` has no "processing" marker today).
+4. CONCURRENCY LOCK (new requirement, needed for the Fargate/EventBridge scheduling model in S18):
+   wrap `main.py --auto` in `pg_try_advisory_lock(<fixed key>)` acquired at start, released at end
+   (or on exception) — if the lock is already held, log clearly and exit 0 (not an error: it just
+   means the previous run is still going). This replaces the FileLock-on-shared-filesystem approach
+   that doesn't make sense once there's no shared filesystem.
+5. project_lookup.sync_project_statuses (the Mercury→masterfile status sync, today via Excel COM):
+   rewrite to UPDATE the `project` table directly. This REMOVES the Windows-only constraint this
+   stage had — it can now run in the same Linux container as everything else, no more Excel COM,
+   no more pywin32. Verify this explicitly in the summary — it's a notable simplification.
+6. Tests: Postgres repo tests that SKIP cleanly when no PG is reachable, covering upsert, claim
+   semantics, the concurrent-claim case (two connections claim different rows), and the advisory
+   lock behaviour (second concurrent `--auto` call is a clean no-op, not an error).
+Explicitly OUT OF SCOPE for this task: any one-shot migration script moving real Excel/CSV data
+into these tables — that's handled elsewhere. Summarise what you'd need FROM that migration (exact
+column mapping, expected row counts) so whoever owns it can validate against this schema.
+```
+
+### S19 — S3 raw ingestion + output writer · Opus
+
+```text
+Work in C:\Users\steco\myprojects\quality_pipeline on a new branch feat/s3-io.
+Merge feat/postgres-state (S9) first — this section populates the file_ledger table S9 created.
+Read CLAUDE.md (§"Filesystem layout", the Output layout section) and pipeline_lib/rawdata_fetch.py
+IN FULL first.
+
+Goal: replace ALL local-filesystem raw-data scanning and ALL local Parquet/CSV writes with S3,
+using the same S3 bucket layout implied by the `project.raw_folder_prefix` column S9 introduced
+(one S3 "folder" per project/week, mirroring today's `<pipeline_project_id>_<clean_name>_<segment>`
+naming under a `WE YYYY.MM.DD` prefix — confirm the exact key convention against whatever the data
+migration (out of scope here) actually produced in the raw bucket before assuming this).
+
+1. src/qpipeline/io/s3_raw.py:
+   - list_project_files(project: ProjectMetadata, s3_client) -> list[S3FileRef]: paginated
+     list_objects_v2 under the project's raw prefix, returning (key, etag, size, last_modified).
+     This REPLACES rawdata_fetch.generate_rawdata_snapshot's local os.walk + hashing entirely —
+     ETag is the fingerprint, no local hashing needed (works for non-multipart uploads; flag
+     multipart-upload ETags, which are NOT a content hash, as a known limitation if the raw bucket
+     ever receives multipart uploads for large files).
+   - upsert into file_ledger (S9's LedgerRepo) using ETag as current_etag. This REPLACES the
+     snapshot-pair-diff logic in rawdata_fetch.compare_rawdata_snapshots — "pending work" is now a
+     WHERE clause on the ledger, not a diff of two CSV snapshots.
+   - fetch_file(s3_key, s3_client) -> bytes/local temp path for the transform stage to read (via
+     get_object, streamed into the existing load_df_from_filepath-style parsers — verify whether
+     those need a real filesystem path or can accept a file-like object/BytesIO; adapt minimally).
+2. src/qpipeline/io/s3_output.py:
+   - write_eval_parquet(df, project, week, s3_client): writes the eval table parquet directly to
+     the output bucket. Prefer DuckDB's native S3 write (`COPY ... TO 's3://...'` via httpfs) over
+     "write locally then upload" where it's a straight parquet write; fall back to
+     upload_fileobj/put_object where the current code does something DuckDB can't do in one step
+     (check ql_sync.write_ql_table's exact write sequence before assuming).
+   - write_ql_table(df, ...): same idea for the 6 QL levels + ql-stream, both parquet and CSV
+     variants, preserving the exact `<owner>_<week>_ql-<level>.parquet`/`.csv` naming CLAUDE.md
+     documents (Power BI's S3/Athena connector — set up by another team — will likely depend on
+     this naming/partitioning staying stable; do not change it without checking with them first).
+   - INGESTION REPORTS: today's per-file .txt reports are written NEXT TO the raw files. There is
+     no writable "next to" on a source bucket you should treat as read-mostly — write these to a
+     `reports/<project>/<week>/` prefix in the OUTPUT bucket instead. Content stays IDENTICAL, only
+     the destination changes.
+3. Remove/replace call sites: rawdata_fetch.py's snapshot/enqueue logic and queues.py's
+   SnapshotManager become dead code once this lands — do not leave both code paths half-wired;
+   either delete the old ones in this task or clearly TODO-mark them for a follow-up deletion PR,
+   your choice, but say which in the summary.
+4. Tests: mock boto3 (moto library or a hand-rolled fake S3 client) so the golden harness (S3)
+   keeps running without real AWS credentials — this MUST NOT require live S3/RDS access to pass
+   in CI or locally.
+Explicitly OUT OF SCOPE: populating the raw S3 bucket with historical data (handled elsewhere) and
+deciding the exact IAM permissions the task role needs (that's S18).
 ```
 
 ### S10 — Step condivisi dei transformer · Opus
@@ -656,127 +753,142 @@ Restructure into src/qpipeline/stages/transform.py as an explicit, ordered step 
    its pre/post-processing moves into the named steps.
 4. The PREAGGREGATED branch (canonicalised from the legacy DSL value "AGGREGATE" before
    dispatch) already writes directly into the QL ladder via preaggregated_engine.py in the
-   current code — it does not need the rework this plan's old S16 proposed (that section has
-   been removed, its premise — a separate UQA schema — no longer applies). Just make the
-   branching explicit and documented at the top of this stage; do not change its behaviour here.
+   current code — it does not need rework here. Just make the branching explicit and documented
+   at the top of this stage; do not change its behaviour here.
    (5 PREAGGREGATED reshape modules confirmed 2026-09-14: the three Churchill variants —
    ChurchillPriceandAvailability, ChurchillCorrectnessMedia, ChurchillStructured —,
    Stonecoalv43PD, and Teapot.)
-5. INGESTION REPORT LOCATION: verify whether generate_report still writes the .txt reports
-   NEXT TO the raw files (inside RAWDATA_ROOT, deleting older reports by glob) — CLAUDE.md
-   confirms this is still the case ("Reports are written NEXT TO the raw files under
-   RAWDATA_ROOT_PATH"). This is incompatible with the one-way EC2 inbound sync (S18). Move them
-   to a reports/<project>/<week>/ area under PIPELINE_ROOT. Content stays IDENTICAL; only the
-   destination changes. Update docs.
-6. Public behaviour unchanged apart from point 5: same parquet outputs, same QL tables, same
-   ledger/queue writes.
+5. If S19 has already landed, load_raw/write_parquet in this stage should already be calling
+   into src/qpipeline/io/s3_raw.py / s3_output.py — don't reintroduce local filesystem I/O here.
+6. Public behaviour unchanged apart from point 5: same outputs, same QL tables, same ledger
+   writes.
 Commit per step extracted. Goldens after each commit.
 ```
 
-### S17 — Dockerfile + compose + compatibilità Linux · Opus
+### S17 — Dockerfile + compose (Fargate-ready) + compatibilità Linux · Opus
 
 ```text
 Work in C:\Users\steco\myprojects\quality_pipeline on a new branch feat/docker.
-Read CLAUDE.md, settings.py, docs/refactor-plan.md §3. Prerequisites merged: S5, S9.
+Read CLAUDE.md, settings.py, docs/refactor-plan.md §3. Prerequisites merged: S5, S9, S19.
 
-1. Dockerfile: python:3.12-slim, multi-stage (wheels → runtime), non-root user, installs
-   .[postgres] — NO windows extra. Verify project_lookup.py imports pywin32 lazily INSIDE the
-   function so the module imports on Linux; the CLI must hide or clearly error --project-sync
-   on non-Windows.
-2. docker-compose.yml: qpipeline + postgres:16 + named volumes; bind mounts /data/rawdata and
-   /data/pipeline; env_file for Settings. Entrypoint runs `qpipeline migrate` then the CLI;
-   default command = help. Scheduling: a supercronic-based service (or documented host cron)
-   running `qpipeline run --auto`.
+1. Dockerfile: python:3.12-slim, multi-stage (wheels → runtime), non-root user. No pywin32, no
+   Windows-only code path should remain reachable at all by this point (S9 removed the Excel COM
+   dependency) — grep to confirm and flag anything unexpected in the summary.
+2. docker-compose.yml (LOCAL DEV ONLY — production is Fargate, provisioned in S18, not via this
+   file): qpipeline + postgres:16 (+ optionally localstack for S3 emulation, if S19's tests don't
+   already cover this via mocking). env_file for Settings (postgres_dsn pointing at the compose
+   postgres, s3_* pointing at localstack or a real dev bucket). Entrypoint runs `qpipeline migrate`
+   then the CLI; default command = help.
 3. Linux compatibility sweep: grep for hardcoded backslashes, C:\ paths, Path.resolve on
    Windows-shaped paths, utf-8-sig writes (keep utf-8-sig ONLY where the output is consumed
-   by Excel/Power BI — the QL CSVs under Data_Tables/csv/ — and document each occurrence),
-   filename characters invalid on either OS.
-4. Smoke test: docker compose run with the golden fixture tree mounted and backend=postgres —
-   full `run --auto` must complete and the golden comparison must pass on the produced outputs.
-5. docs/deployment.md: image build, full env var reference (from Settings), volume layout,
+   by Excel/Power BI — the QL CSVs — and document each occurrence), filename characters invalid
+   on either OS.
+4. Smoke test: docker compose run (postgres:16 + mocked/local S3) — full `run --auto` must
+   complete and the golden comparison must pass on the produced outputs.
+5. docs/deployment.md: image build, full env var reference (from Settings), ECR push flow,
    per-stage commands, migrations at startup.
 ```
 
-### S18 — Sync SharePoint (rclone) + runbook EC2 + secrets · Opus
+### S18 — AWS Fargate + EventBridge Scheduler runbook + secrets · Opus
 
 ```text
-Work in C:\Users\steco\myprojects\quality_pipeline on a new branch feat/ec2-runbook.
-Read docs/pipeline.md (filesystem contract) and docs/deployment.md. Mostly design + scripts,
-no pipeline code changes.
+Work in C:\Users\steco\myprojects\quality_pipeline on a new branch feat/fargate-runbook.
+Read docs/deployment.md (from S17) and docs/refactor-plan.md §3. Mostly design + IaC/scripts, not
+pipeline Python code changes (light exceptions noted below).
 
-Context: on EC2, raw exports arrive in SharePoint and outputs must return to SharePoint (the
-Data team syncs SharePoint→Databricks; Power BI reads Data_Tables/csv on the synced dashboard
-share). The pipeline stays filesystem-based.
+Context (decided 2026-09-14): the pipeline runs on ECS Fargate as an on-demand task, invoked 4x/day
+by EventBridge Scheduler — NOT a long-running service, NOT an EC2 instance kept alive between runs.
+There is no SharePoint/rclone layer to build: raw input is a real S3 bucket (populated by another
+process) and output is a real S3 bucket (consumed by Power BI via a connector set up by another
+team) from day one.
 
-1. docs/ec2-runbook.md — rclone-based sync layer:
-   - rclone remote for SharePoint/OneDrive (document the app-registration/auth flow — flag
-     that M365/IT involvement is needed and should be requested EARLY),
-   - SLIDING WINDOW (agreed policy): EC2 mirrors only the most recent SYNC_WINDOW_WEEKS
-     (default 13, configurable) of data in BOTH directions; full history stays on SharePoint
-     and keeps flowing to Databricks via the DataOps sync, untouched.
-   - inbound: raw document library → /data/rawdata, one-way, BEFORE each run, filtered to the
-     window: the wrapper computes the window's week-ending Fridays and generates an rclone
-     filter file of /<project>/WE YYYY.MM.DD/** include rules. A local prune step deletes WE
-     folders older than the window from /data/rawdata (ledger rows for aged-out files remain
-     as history — see S9 note). Note that the change-detection hash is name+size so recommend
-     --track-renames and flag that same-size in-place edits are invisible (known limitation),
-   - outbound: /data/pipeline/Data_Tables (the current output tree: parquet/ and csv/, per
-     project/week — NOT the old c:\dashboard tree, which was retired in 2026-08 along with
-     OLAP_Export/Data_Process/Data_Transformed/UniversalQualityV2) → dashboard library, one-way,
-     AFTER the run, filtered to the partitions of the window (or, better, only the (project,
-     week) partitions the run actually touched, read from pipeline_run summary); NEVER --delete
-     (live Power BI dashboard and historical outputs behind it),
-   - DECLARED LIMITATION to write in the runbook: raw files re-delivered for weeks OLDER than
-     the window are not picked up by EC2. Escape hatch: temporarily raise SYNC_WINDOW_WEEKS or
-     one-shot-sync a specific week folder, then run the pipeline.
-   - INGESTION REPORTS: transform currently writes the per-file ingestion .txt reports NEXT TO
-     the raw files (inside /data/rawdata) — incompatible with a one-way inbound sync. Relocate
-     them to a reports/ area under /data/pipeline (small behaviour change; coordinate with S13
-     if not already done there) or exclude *_report_*.txt from inbound sync and accept they
-     stay EC2-local.
-   - tools/run_cycle.sh: sync-in → qpipeline run --auto → sync-out → prune, per-step exit
-     codes, flock against overlapping fires.
-2. systemd service + timer units (or cron) with journald logging.
-3. Secrets: source env vars from AWS SSM Parameter Store at boot (fetch script in
-   ExecStartPre): postgres DSN, PBI webhook, Mode credentials, rclone config. State in the
-   runbook that the current plaintext .env values (Mode password, PBI webhook signature) MUST
-   be rotated at migration time.
-4. EC2 provisioning checklist: sizing (pandas/DuckDB memory-bound — start t3.large/8GB), EBS
-   for /data, security group (egress only: SharePoint/Graph, Mode API, PBI webhook; ingress
-   none/SSM), Postgres choice (recommend RDS db.t4g.micro — state-only workload) vs container.
-5. Document what does NOT move to EC2: --project-sync (Excel COM, manual Windows-side until
-   the registry lives fully in Postgres) and sql_client.py (Streamlit, optional; can run in
-   the container with a published port).
+1. docs/aws-runbook.md:
+   - ECR: repository for the image built in S17; document the build+push flow (manual or via
+     whatever CI the team already uses — this repo has none today, don't invent a CI system here
+     unless asked, just document the docker build/push commands).
+   - IAM: task EXECUTION role (ECR pull, CloudWatch Logs write, Secrets Manager read for the
+     secrets injected into the task) and a separate task ROLE (S3 read/write on
+     `falcontools-quality-intake`, S3 read/write on `falcontools-quality-pipeline-output`, RDS
+     connect to `falcon-hub-prod-db` (own dedicated schema/database, created and managed by this
+     project's own migrations in S9 — PEO only provisions the access, per PEO-6199) — prefer IAM
+     database authentication
+     over a static Postgres password if the team's RDS setup supports it; otherwise Secrets
+     Manager for the DSN). Least-privilege: scope S3 permissions to the specific bucket
+     ARNs/prefixes, not `s3:*`.
+   - Networking: put the task in a private subnet with a VPC Gateway Endpoint for S3 (free, no
+     NAT needed for S3 traffic) and RDS in the same VPC (no NAT needed for that either). How the
+     task reaches the genuinely external calls (Mode API, PBI refresh webhook) is left to PEO to
+     decide per their own network standards (NAT Gateway vs public subnet, etc.) — not requested
+     or compared in the ticket, out of scope for this plan to prescribe.
+   - ECS Task Definition: Fargate, 2 vCPU / 8 GB to start (pandas/DuckDB memory-bound — this is a
+     starting point, not a hard requirement; note in the runbook to retune from CloudWatch
+     Container Insights after the first real runs), ephemeral storage default (20 GB) unless S19's
+     local staging needs more. Command = `qpipeline run --auto` (or equivalent CLI entrypoint from
+     S4). Secrets from Secrets Manager/SSM wired into the task definition's `secrets` field —
+     Settings (S5) already reads these as plain env vars, no code change needed here.
+   - EventBridge Scheduler: cron expression for 4 runs/day (confirm exact times with the user —
+     e.g. spaced ~6h apart, aligned to when the raw bucket actually receives new data if that's
+     known), target = ECS RunTask on the cluster/task definition above, with a retry policy and a
+     flexible time window as EventBridge Scheduler supports.
+   - CONCURRENCY: rely on the Postgres advisory lock S9 added (`pg_try_advisory_lock`) as the
+     actual overlap guard — document it here as the mechanism, don't build a second one (no
+     DynamoDB lock table needed).
+   - CloudWatch: Logs (stdout from S6's logging setup), a metric alarm for task failures, and an
+     alarm for "zero successful runs in the last N hours" as a health signal.
+   - Secrets: not requested from PEO in this ticket — document here how the pipeline itself will
+     manage its own secrets (Mode password, PBI webhook signature, RDS credentials) once storage is
+     decided; the current plaintext .env values MUST NOT be copied in as-is long-term regardless of
+     where they end up living.
+2. Document what is DIFFERENT from the old on-prem/EC2 assumption now removed from this plan:
+   --project-sync no longer needs a separate Windows machine (S9 made it a plain Postgres UPDATE)
+   — it can run as part of the same Fargate task/schedule if desired. sql_client.py (Streamlit,
+   optional) is NOT part of the scheduled task — if still needed, document it as a separate,
+   manually-run container/service, not part of the cron path.
+3. Document the two external dependencies this plan does NOT resolve, flagged for the owning
+   teams: (a) how Power BI connects to the output S3 bucket (S3 connector vs Athena vs something
+   else), (b) how the `project` table (S9) gets authored going forward now that there's no Excel
+   (who edits it, with what tool) — both block calling the migration "done" even once the
+   container itself works end-to-end.
 ```
 
 ---
 
 ## 6. Decisioni aperte (verificare prima della sezione indicata)
 
-1. **(prima di S9)** Power BI o il team Data leggono direttamente `snapshot_rawdata_folders.csv`
-   o `transformation_queue.csv` dallo share? Se sì, mantenere un export CSV dopo il cutover.
-2. ~~Esiste ancora un output legacy Parquet parallelo (`OUTPUT_LEGACY`)?~~ **CHIUSA (2026-09-14)**:
-   confermato rimosso dal codice; `docs/pipeline.md:316` dichiara esplicitamente che i toggle
-   `OUTPUT_LEGACY`/`OUTPUT_UQV2` non esistono più. Nessuna azione richiesta per S9 su questo punto.
-3. **(prima di S17)** RDS vs Postgres in container su EC2 (raccomandato RDS db.t4g.micro).
-4. **(prima di S18)** App registration Microsoft Graph per rclone: coinvolgere IT/M365 per tempo.
-5. **(prima di S18)** Il team Data/Databricks vuole consumare anche le tabelle QL (parquet sotto
-   `Data_Tables/parquet/`) oltre ai CSV già sincronizzati, dato che il sync SharePoint→Databricks
-   esistente le vedrebbe comunque passare?
-6. **(indipendente dal codice, se non già fatto)** Decommissionare manualmente la cartella
-   `CQR_ROOT_PATH` su SharePoint (se esiste ancora) ed eventuali consumer schedulati del file
-   `cqr_*.xlsx` — il CQR è stato rimosso dal codice nel 2026-08, ma la parte SharePoint/ops va
-   verificata a parte.
-7. **(deciso 2026-07-09)** Sync EC2↔SharePoint a finestra scorrevole di ~13 settimane (3 mesi):
-   lo storico resta su SharePoint e continua a fluire verso Databricks via DataOps. Correzioni
-   a settimane fuori finestra richiedono un allargamento temporaneo della finestra.
-8. **(annotato 2026-08-06, da valutare per il codice nuovo v2)** Polars al posto di pandas per i
-   moduli scritti da zero in v2. NON un retrofit dell'esistente: il contratto dei transformer è
-   `pd.DataFrame` ovunque (dispatcher, `EVAL_DTYPES`, semantiche `pd.NA` di `mod_generic`), non
-   c'è test suite a coprire le differenze di semantica null/casting, e il lavoro CPU-bound
-   (consensus/scoring/livelli QL) vive già in DuckDB multi-thread — il guadagno su un retrofit
-   sarebbe marginale a fronte di rischio alto. Dove invece paga in v2: parsing CSV multi-thread,
-   lazy/streaming per contenere la memoria in container, interop Arrow zero-copy con DuckDB
-   (`con.register` accetta frame Polars). Nota: Polars non è una leva per la containerizzazione
-   in sé — i veri blocchi sono Excel COM/pywin32 (masterfile) e lo stato su file SharePoint,
-   già indirizzati altrove in questo piano.
+1. **(prima di S18, NUOVO)** Come verrà autorato il masterfile una volta sparito l'Excel (tabella
+   `project` in Postgres, S9)? Serve un admin tool/UI, o CRUD manuale via SQL/script per ora? Non
+   blocca il container, blocca l'operatività di chi oggi edita l'Excel.
+2. **(prima di S18, NUOVO)** Come si aggancia Power BI al bucket S3 di output (connector S3
+   diretto, Athena su Data_Tables, altro)? Competenza del team Power BI/Data — dipendenza esterna
+   bloccante per dichiarare "fatto" il cutover, non per far girare il container.
+3. **(prima di S9)** Conferma formato/organizzazione esatta delle chiavi in `falcontools-quality-intake` (mirror
+   1:1 della struttura `<project>_<clean_name>_<segment>/WE YYYY.MM.DD/<file>` di oggi, o
+   qualcos'altro deciso da chi fa la migrazione dati)? S19 assume la prima ipotesi ma va confermato
+   contro cosa produce davvero la migrazione (fuori scope per questo piano).
+4. **(prima di S18)** Cadenza esatta delle 4 esecuzioni/giorno (orari specifici, allineati a quando
+   arrivano davvero nuovi dati nel bucket raw, o semplicemente ogni 6h)?
+5. **(prima di S18)** Regione AWS target, e se RDS/S3/ECS sono già provisionati o vanno richiesti
+   (vedi il blocco IAM/SSO spesso citato come collo di bottiglia in migrazioni simili — verificare
+   con chi gestisce l'account AWS).
+6. ~~RDS vs Postgres in container su EC2~~ **CHIUSA (2026-09-14)**: deciso RDS Postgres, nessun
+   Postgres containerizzato in produzione (solo per sviluppo locale via docker-compose).
+7. ~~App registration Microsoft Graph per rclone~~ **CHIUSA/non più rilevante (2026-09-14)**:
+   niente più SharePoint/rclone nell'architettura target.
+8. ~~Sliding window EC2↔SharePoint a ~13 settimane~~ **CHIUSA/non più rilevante (2026-09-14)**: con
+   S3 come sorgente diretta non serve più mirrorare una finestra di dati su disco locale.
+9. ~~Il team Data/Databricks vuole le tabelle QL oltre ai CSV?~~ Ridiscussa: con l'output ora
+   nativamente su S3 (non più un file share SharePoint sincronizzato verso Databricks), verificare
+   con il team Data se il loro sync SharePoint→Databricks esistente va rifatto per puntare al nuovo
+   bucket S3, o se è un flusso indipendente da ricostruire.
+10. **(indipendente dal codice, se non già fatto)** Decommissionare manualmente la cartella
+    `CQR_ROOT_PATH` su SharePoint (se esiste ancora) ed eventuali consumer schedulati del file
+    `cqr_*.xlsx` — il CQR è stato rimosso dal codice nel 2026-08, ma la parte SharePoint/ops va
+    verificata a parte (indipendente dalla migrazione AWS).
+11. **(annotato 2026-08-06, da valutare per il codice nuovo v2)** Polars al posto di pandas per i
+    moduli scritti da zero in v2. NON un retrofit dell'esistente: il contratto dei transformer è
+    `pd.DataFrame` ovunque (dispatcher, `EVAL_DTYPES`, semantiche `pd.NA` di `mod_generic`), non
+    c'è test suite a coprire le differenze di semantica null/casting, e il lavoro CPU-bound
+    (consensus/scoring/livelli QL) vive già in DuckDB multi-thread — il guadagno su un retrofit
+    sarebbe marginale a fronte di rischio alto. Dove invece paga in v2: parsing CSV multi-thread,
+    lazy/streaming per contenere la memoria in container, interop Arrow zero-copy con DuckDB
+    (`con.register` accetta frame Polars).

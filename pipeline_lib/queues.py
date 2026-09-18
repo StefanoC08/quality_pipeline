@@ -136,19 +136,6 @@ class SnapshotManager:
         finally:
             self.lock.release()
 
-    def get_snapshot_item(self, item):
-        self.lock.acquire()
-        try:
-            if not os.path.exists(self.filepath):
-                return pd.DataFrame(columns=self.columns)
-            df = pd.read_csv(self.filepath)
-            if "snapshot_id" not in df.columns:
-                return pd.DataFrame(columns=df.columns)
-            df["snapshot_id"] = pd.to_numeric(df["snapshot_id"], errors="coerce")
-            return df[df["snapshot_id"] == snapshot_id].copy()
-        finally:
-            self.lock.release()
-
     def get_last_snapshot_no(self):
         return self._get_last_id()
 
@@ -297,10 +284,6 @@ class TransformationQueueManager:
         finally:
             self.lock.release()
 
-    def append_df(self, df):
-        for _, row in df.iterrows():
-            self.push(row.to_dict())
-
     def count(self, status="enqueued"):
         self.lock.acquire()
         try:
@@ -355,7 +338,9 @@ class TransformationQueueManager:
 
             result_row = df[df["item_id"] == record_id].iloc[0].to_dict()
             df = self._clean_columns(df)
-            df.to_csv(self.filepath, index=False)
+            tmp_path = f"{self.filepath}.tmp"
+            df.to_csv(tmp_path, index=False)
+            os.replace(tmp_path, self.filepath)
 
             return result_row
 
@@ -399,7 +384,9 @@ class TransformationQueueManager:
                     clean_value = _defuse_csv_formula(clean_value)
                     df.loc[df["item_id"] == record_id, key] = clean_value
 
-            df.to_csv(self.filepath, index=False)
+            tmp_path = f"{self.filepath}.tmp"
+            df.to_csv(tmp_path, index=False)
+            os.replace(tmp_path, self.filepath)
         finally:
             self.lock.release()
 
@@ -423,7 +410,9 @@ class TransformationQueueManager:
                 df["ql_sync"] = ""
             df.loc[df["item_id"] == record_id, "ql_sync"] = str(value)
             df = self._clean_columns(df)
-            df.to_csv(self.filepath, index=False)
+            tmp_path = f"{self.filepath}.tmp"
+            df.to_csv(tmp_path, index=False)
+            os.replace(tmp_path, self.filepath)
             return True
         finally:
             self.lock.release()
@@ -442,7 +431,9 @@ class TransformationQueueManager:
             mask = df["item_id"].isin(item_ids) if item_ids is not None else pd.Series(True, index=df.index)
             df.loc[mask, "ql_sync"] = ""
             df = self._clean_columns(df)
-            df.to_csv(self.filepath, index=False)
+            tmp_path = f"{self.filepath}.tmp"
+            df.to_csv(tmp_path, index=False)
+            os.replace(tmp_path, self.filepath)
             return int(mask.sum())
         finally:
             self.lock.release()
@@ -465,7 +456,9 @@ class TransformationQueueManager:
             mask = transformed & empty
             df.loc[mask, "ql_sync"] = "skipped_backfill"
             df = self._clean_columns(df)
-            df.to_csv(self.filepath, index=False)
+            tmp_path = f"{self.filepath}.tmp"
+            df.to_csv(tmp_path, index=False)
+            os.replace(tmp_path, self.filepath)
             return int(mask.sum())
         finally:
             self.lock.release()

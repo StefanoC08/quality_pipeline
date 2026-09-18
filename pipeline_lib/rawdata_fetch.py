@@ -189,7 +189,7 @@ def scan_rawdata_project_folder(project_metadata, raw_data_root, last_snapshot, 
     if not project_config:
         if project_is_active:
             print(f"Error: No project_config found for ACTIVE project {project_id} ({project_name}).")
-            raise
+            raise ValueError(f"No project_config found for ACTIVE project {project_id} ({project_name}).")
         else:
             logger.warning(f"No project_config found for {project_id} ({project_name}).")
             print(f"WARNING: No project_config found for {project_id} ({project_name}).")
