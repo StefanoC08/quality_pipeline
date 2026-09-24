@@ -67,20 +67,12 @@ def adhoc_transform(df, stats):
     stats["skipped_invalid_datetime"] = int(df["job_date"].isnull().sum())
     df = df[df["job_date"].notnull()].copy()
 
-    # Remove " from job_id to avoid issues with ID format check
-    df["job_id"] = df["job_id"].str.replace('"', '', regex=False)
-    df["job_id"] = df["job_id"].apply(tu.id_format_check)
+    # Remove " from job_id / rater_id to avoid issues with ID format check
+    df["job_id"]   = df["job_id"].str.replace('"', '', regex=False)
+    df["rater_id"] = df["rater_id"].str.replace('"', '', regex=False)
 
-    # Remove " from rater_id to avoid issues with ID format check
-    df["rater_id"]   = df["rater_id"].str.replace('"', '', regex=False)
-    df["rater_id"]   = df["rater_id"].apply(tu.id_format_check)
-
-    #Skip format check on worker_id
-    # df["auditor_id"] = df["auditor_id"].apply(tu.id_format_check)
-
-    mask_invalid_id  = df[["job_id", "rater_id"]].isnull().any(axis=1)
-    stats["skipped_invalid_id"] = int(mask_invalid_id.sum())
-    df = df[~mask_invalid_id].copy()
+    # Skip format check on worker_id (auditor_id): only job_id / rater_id are validated
+    df = tu.apply_id_checks(df, stats, ["job_id", "rater_id"])
 
     # Normalise so spacing/case variants can't miss the known vocabulary.
     df["rater_response"]   = df["rater_decision"].astype(str).str.strip().str.lower()

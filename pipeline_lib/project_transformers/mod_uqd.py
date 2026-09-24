@@ -369,22 +369,18 @@ def uqd_transform(df, stats, mod_config):
 
     
 
-    # ID Format check
-    df["job_id"] = df["job_id"].apply(tu.id_format_check)
-    df["rater_id"] = df["rater_id"].apply(tu.id_format_check)
-    mask_cols = ["job_id", "rater_id"]
-    if needs_auditor:
-        df["auditor_id"] = df["auditor_id"].apply(tu.id_format_check)
-        mask_cols.append("auditor_id")
-        if ignore_missing_auditor_id:
-            # replace null/nan with a placeholder
-            df["auditor_id"] = df["auditor_id"].fillna("999999999999")
-        
-    # Count invalid IDs
-    mask_invalid_id = df[mask_cols].isnull().any(axis=1)
-    stats["skipped_invalid_id"] = int(mask_invalid_id.sum())
-    # Remove from df
-    df = df[~mask_invalid_id].copy()
+    # ID checks: blank auditor = unaudited job (skipped_not_audited), malformed ID =
+    # source defect (skipped_invalid_id) - see tu.apply_id_checks. With
+    # ignore_missing_auditor_id the missing auditor takes a placeholder instead.
+    mask_cols = ["job_id", "rater_id"] + (["auditor_id"] if needs_auditor else [])
+    df = tu.apply_id_checks(
+        df, stats, mask_cols,
+        auditor_col="auditor_id" if needs_auditor else None,
+        auditor_placeholder="999999999999" if (needs_auditor and ignore_missing_auditor_id) else None,
+    )
+    if df.empty and stats.get("skipped_not_audited") and not stats["skipped_invalid_id"]:
+        stats["transform_error"] = "no_audited_rows"
+        return pd.DataFrame()
 
     
     # Remove empty rows

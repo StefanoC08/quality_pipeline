@@ -124,16 +124,12 @@ def adhoc_transform(df, stats):
         return pd.DataFrame()
     
 
-    # ID Format check
-    df["job_id"] = df["job_id"].apply(tu.id_format_check)
-    df["rater_id"] = df["rater_id"].apply(tu.id_format_check)
-    df["auditor_id"] = df["auditor_id"].apply(tu.id_format_check)
-    mask_cols = ["job_id", "rater_id", "auditor_id"]
-    # Count invalid IDs
-    mask_invalid_id = df[mask_cols].isnull().any(axis=1)
-    stats["skipped_invalid_id"] = int(mask_invalid_id.sum())
-    # Remove from df
-    df = df[~mask_invalid_id].copy()
+    # ID checks: blank auditor = unaudited job (skipped_not_audited), malformed ID =
+    # source defect (skipped_invalid_id) - see tu.apply_id_checks.
+    df = tu.apply_id_checks(df, stats, ["job_id", "rater_id", "auditor_id"], auditor_col="auditor_id")
+    if df.empty and stats.get("skipped_not_audited") and not stats["skipped_invalid_id"]:
+        stats["transform_error"] = "no_audited_rows"
+        return pd.DataFrame()
 
 
     # Fix empty cols

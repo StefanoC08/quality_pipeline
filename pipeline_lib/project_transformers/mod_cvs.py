@@ -160,14 +160,8 @@ def cvs_transform(df, stats, mod_config):
     # Remove invalid json rows
     df = df[~(mask_rater | mask_auditor)].copy()
 
-    # ID Format check
-    df["rater_id"] = df["rater_id"].apply(tu.id_format_check)
-    df["job_id"] = df["job_id"].apply(tu.id_format_check)
-    # Count invalid IDs
-    mask_invalid_id = df[["rater_id", "job_id"]].isnull().any(axis=1)
-    stats["skipped_invalid_id"] = int(mask_invalid_id.sum())
-    # Remove from df
-    df = df[~mask_invalid_id].copy()
+    # ID Format check (no auditor id validated here)
+    df = tu.apply_id_checks(df, stats, ["rater_id", "job_id"])
     #########################
 
     # Expand key values

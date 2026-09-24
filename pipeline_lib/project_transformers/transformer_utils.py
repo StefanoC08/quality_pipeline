@@ -100,6 +100,57 @@ def id_format_check(val):
     return pd.NA
 
 
+def _is_blank_id(series: pd.Series) -> pd.Series:
+    """True where an ID cell carries no value at all (NA, empty, or only quotes/whitespace)."""
+    as_str = series.astype("string").str.strip().str.strip("'\"")
+    return series.isna() | as_str.isna() | (as_str == "")
+
+
+def apply_id_checks(df, stats, id_cols, auditor_col=None, auditor_placeholder=None):
+    """Validate the ID columns and drop the rows that can't be kept, splitting the drop
+    into two distinct causes so the ingestion report doesn't conflate them:
+
+      skipped_not_audited : ``auditor_col`` is blank in the raw file. For an audit-based
+                            methodology this is an UNAUDITED job - expected attrition
+                            (typically 90%+ of an "all jobs" export), not a data error.
+      skipped_invalid_id  : an ID is present but malformed (Excel exponential notation
+                            / rounding, non-numeric, <= 10 digits). Unrecoverable - the
+                            export must be regenerated.
+
+    ``id_cols`` is the full list of columns to run through ``id_format_check`` (include
+    ``auditor_col`` there too when the methodology needs an auditor). ``auditor_col`` is
+    the column whose *blank* values mean "not audited"; pass None when the module has
+    no auditor or fills it with a placeholder itself. ``auditor_placeholder`` (UQD's
+    ``ignore_missing_auditor_id``) fills blank auditors with the placeholder instead of
+    dropping them, and reports how many under ``auditor_placeholder_filled``.
+
+    ``skipped_invalid_id`` is always written (0 when nothing dropped) and
+    ``skipped_not_audited`` whenever ``auditor_col`` is given, so the funnel in
+    ``transform_rawdata.generate_report`` stays complete. Returns the filtered copy.
+    """
+    id_cols = list(id_cols)
+    use_placeholder = auditor_col and auditor_placeholder is not None
+    if auditor_col and auditor_col in df.columns and not use_placeholder:
+        blank = _is_blank_id(df[auditor_col])
+        stats["skipped_not_audited"] = int(blank.sum())
+        df = df[~blank].copy()
+    else:
+        df = df.copy()
+
+    for col in id_cols:
+        df[col] = df[col].apply(id_format_check)
+    if use_placeholder and auditor_col in df.columns:
+        # Legacy UQD semantics: blank AND malformed auditors both take the placeholder
+        # (the fill always ran after the format check), so nothing is dropped for it.
+        missing = df[auditor_col].isnull()
+        df.loc[missing, auditor_col] = auditor_placeholder
+        stats["auditor_placeholder_filled"] = int(missing.sum())
+        stats["skipped_not_audited"] = 0
+    mask_invalid = df[id_cols].isnull().any(axis=1)
+    stats["skipped_invalid_id"] = int(mask_invalid.sum())
+    return df[~mask_invalid].copy()
+
+
 #####################
 # DATAFRAME FUNCTIONS
 #####################

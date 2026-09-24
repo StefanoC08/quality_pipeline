@@ -144,7 +144,19 @@ def _build_diagnosis(ingestion_result, transform_error, rows_in, rows_out, drops
     ranked = sorted(drops.items(), key=lambda kv: kv[1], reverse=True)
     top_reason, top_count = ranked[0] if ranked else (None, 0)
 
-    if rows_out == 0 and top_count and rows_in and top_count >= rows_in:
+    all_unaudited = (
+        rows_out == 0 and rows_in and drops.get("skipped_not_audited", 0) >= rows_in
+    )
+    not_audited_noted = bool(all_unaudited)
+
+    if all_unaudited:
+        notes.append(
+            "(!!) The export contains NO audited rows: every job lacks an auditor id.\n"
+            "     The IDs themselves are fine. Either no audits were run this week, or\n"
+            "     the export was generated before the audit columns were populated -\n"
+            "     ask the source to regenerate it once the audits are in."
+        )
+    elif rows_out == 0 and top_count and rows_in and top_count >= rows_in:
         notes.append(
             f"(!!) EVERY row was rejected by a single filter: '{top_reason}'.\n"
             f"     A filter that rejects 100% of the input almost always means the source\n"
@@ -153,10 +165,18 @@ def _build_diagnosis(ingestion_result, transform_error, rows_in, rows_out, drops
             f"     do not assume the transformer logic broke."
         )
     elif top_count and rows_in and (top_count / rows_in) * 100 >= DOMINANT_DROP_PCT:
-        notes.append(
-            f"(!!) Dominant drop reason: '{top_reason}' removed\n"
-            f"     {top_count:,} rows ({_fmt_pct(top_count, rows_in)} of the input)."
-        )
+        if top_reason == "skipped_not_audited":
+            not_audited_noted = True
+            notes.append(
+                f"(i) Dominant drop reason: '{top_reason}' removed {top_count:,} rows\n"
+                f"    ({_fmt_pct(top_count, rows_in)} of the input) - unaudited jobs, the\n"
+                f"    expected attrition of an audit-based methodology, not a data error."
+            )
+        else:
+            notes.append(
+                f"(!!) Dominant drop reason: '{top_reason}' removed\n"
+                f"     {top_count:,} rows ({_fmt_pct(top_count, rows_in)} of the input)."
+            )
 
     if unaccounted is not None and unaccounted > 0:
         notes.append(
@@ -181,9 +201,15 @@ def _build_diagnosis(ingestion_result, transform_error, rows_in, rows_out, drops
 
     if drops.get("skipped_invalid_id"):
         notes.append(
-            "(!) Rows were excluded for invalid IDs. Check the source export: Excel alters\n"
-            "    long numeric IDs (exponential notation like 6.15886E+13, rounding, trailing\n"
-            "    quotes). Those rows cannot be recovered - the export must be regenerated."
+            "(!) Rows were excluded for MALFORMED IDs (present but not a valid id). Check the\n"
+            "    source export: Excel alters long numeric IDs (exponential notation like\n"
+            "    6.15886E+13, rounding, trailing quotes). Those rows cannot be recovered -\n"
+            "    the export must be regenerated."
+        )
+    if drops.get("skipped_not_audited") and not not_audited_noted:
+        notes.append(
+            f"(i) {drops['skipped_not_audited']:,} rows are unaudited jobs (blank auditor id):\n"
+            f"    expected attrition for an audit-based methodology, not a data error."
         )
     if drops.get("skipped_invalid_datetime"):
         notes.append("(!) Rows were excluded for unparseable dates - check the source date format.")
@@ -519,7 +545,11 @@ def process_file(raw_file_path, project_metadata, data_week):
 
         if df_transformed is None or df_transformed.empty:
             logger.warning(f"Empty Transformed Dataframe: {raw_file_path}")
-            process_file_dict["transform_info"] = {"transform_error": "empty_output_file" } | transformed_dict
+            # Prefer the module's own reason (e.g. no_audited_rows, df_empty_after_filtering)
+            # over the generic marker, so the queue row is readable without the report.
+            module_error = (transformed_dict.get("etl") or {}).get("transform_error") \
+                if isinstance(transformed_dict, dict) else None
+            process_file_dict["transform_info"] = {"transform_error": module_error or "empty_output_file"} | transformed_dict
             return False, process_file_dict
         
         logger.debug(f"Done processing dataframe.")

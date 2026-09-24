@@ -98,11 +98,7 @@ def adhoc_transform(df, stats, mod_config):
     stats["skipped_invalid_datetime"] = int(df["job_date"].isnull().sum())
     df = df[df["job_date"].notnull()].copy()
 
-    df["job_id"] = df["job_id"].apply(tu.id_format_check)
-    df["rater_id"] = df["rater_id"].apply(tu.id_format_check)
-    mask_invalid_id = df[["job_id", "rater_id"]].isnull().any(axis=1)
-    stats["skipped_invalid_id"] = int(mask_invalid_id.sum())
-    df = df[~mask_invalid_id].copy()
+    df = tu.apply_id_checks(df, stats, ["job_id", "rater_id"])
 
     # Defensive - the sample export never had a duplicate (job_id, rater_id) pair, but nothing
     # guarantees that holds for every future delivery.

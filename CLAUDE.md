@@ -367,7 +367,15 @@ can process the same file twice. Don't run concurrent transforms against the sam
 `.lock` manually.
 
 **`id_format_check()` rejects Excel-auto-formatted IDs**: any job/rater/auditor ID containing `e`/`E`
-(scientific notation) is discarded. Check raw exports if rows silently drop.
+(scientific notation) is discarded. Check raw exports if rows silently drop. All transformer modules
+run it through the shared `transformer_utils.apply_id_checks()`, which splits the drop into two
+counters: **`skipped_not_audited`** (the auditor column is *blank* in the raw file — an unaudited job,
+expected attrition of 90%+ on an "all jobs" export) and **`skipped_invalid_id`** (an ID is present
+but malformed — the real Excel case). A file whose rows are 100% unaudited fails with
+`transform_error = no_audited_rows` (not the generic `empty_output_file`), and the report says the
+export carries no audits rather than blaming the IDs. UQD's `ignore_missing_auditor_id` keeps its
+legacy semantics through the helper's `auditor_placeholder` (blank *and* malformed auditors both
+take the placeholder, nothing is dropped for them).
 
 **`pipeline_utils.load_csv_file()` is two-pass**: strict C-engine (UTF-8, then Latin-1) with a
 permissive Python-engine fallback (`escapechar='\\'`) that can silently mis-read quoted-comma headers.
@@ -379,7 +387,10 @@ True, `"disagree"/"incorrect"` → False; unexpected values become `pd.NA` (coun
 folds any transformer counter named `skipped_*`/`discarded_*`/`rows_skipped_*` into the input→output
 funnel; rows dropped without a matching counter are flagged "unaccounted (silent filters)". When adding
 a row filter to a transformer, emit a prefixed counter or the drop is invisible. Reports are written
-NEXT TO the raw files under `RAWDATA_ROOT_PATH` (`<rawfile>_report_<ts>.txt`).
+NEXT TO the raw files under `RAWDATA_ROOT_PATH` (`<rawfile>_report_<ts>.txt`). When the transformer
+returns an empty frame, `process_file` promotes the module's own `etl.transform_error` (e.g.
+`no_audited_rows`, `df_empty_after_filtering`) to the queue row's top-level `transform_error`;
+`empty_output_file` is only the fallback when the module gave no reason.
 
 **QL score semantics**: `score_label` = `weight_correct/weight_total` (weighted), `score_job` =
 `jobs_correct/jobs_total` (scorable jobs only) — these two are internal/informative and are only

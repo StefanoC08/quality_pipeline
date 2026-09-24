@@ -266,15 +266,12 @@ def halo_transform(df, stats, mod_config):
     for col in ["rater_id", "auditor_id", "job_id"]:
         df[col] = df[col].astype("string").str.strip("'")
 
-    # ID Format check
-    df['rater_id'] = df['rater_id'].apply(tu.id_format_check)
-    df['auditor_id'] = df['auditor_id'].apply(tu.id_format_check)
-    df['job_id'] = df['job_id'].apply(tu.id_format_check)
-    # Count invalid IDs
-    mask_invalid_id = df[['rater_id', 'auditor_id', 'job_id']].isnull().any(axis=1)
-    stats["skipped_invalid_id"] = int(mask_invalid_id.sum())
-    # Remove from df
-    df = df[~mask_invalid_id].copy()
+    # ID checks: blank auditor = unaudited job (skipped_not_audited), malformed ID =
+    # source defect (skipped_invalid_id) - see tu.apply_id_checks.
+    df = tu.apply_id_checks(df, stats, ["rater_id", "auditor_id", "job_id"], auditor_col="auditor_id")
+    if df.empty and stats.get("skipped_not_audited") and not stats["skipped_invalid_id"]:
+        stats["transform_error"] = "no_audited_rows"
+        return pd.DataFrame()
 
 
     # Calculating Outcome
