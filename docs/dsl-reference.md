@@ -299,10 +299,10 @@ An optional array of rubric entry declarations. Each entry names a rubric column
 | Key | Required | Description |
 |---|---|---|
 | `rubric_extended` | Yes | Exact column name in the raw file |
-| `rubric_name` | Yes | Slug used in the output (alphanumeric + underscores) |
+| `rubric_name` | Yes | Slug used in the output (alphanumeric + underscores). Must be unique within the rubric: a duplicate is suffixed `_2`, `_3`, ... with a warning, never merged. |
 | `rubric_penalty` | Yes | Numeric penalty per occurrence. Can be an integer (`25`), a decimal (`0.25`), or a percentage string (`"25%"`). Values ≥ 1 are treated as percentages and divided by 100 automatically. |
 
-**Auto-generation.** If `rubric` is empty or omitted, the transformer auto-generates the rubric by analysing rows where only a single rubric column is non-zero and back-computing the penalty as `deduction ÷ factor`. It then propagates through multi-column rows iteratively. Explicitly declared entries take priority and are never overwritten by auto-detection.
+**Auto-generation.** If `rubric` is empty or omitted, the transformer auto-generates the rubric by analysing rows where only a single rubric column is non-zero and back-computing the penalty as `deduction ÷ factor`. It then propagates through multi-column rows iteratively. Explicitly declared entries take priority and are never overwritten by auto-detection; auto-detection still runs for any raw rubric column not declared. (Until 2026-09 the generator only read the legacy keys `rubric_entry`/`rubric_column`, so declared entries were silently ignored and the heuristic always ran - fixed; both spellings are accepted now.)
 
 **Job correctness.** A job is `job_correct = True` if `vendor_tag == "Approved"`. Jobs with an empty vendor tag are considered unaudited and are excluded entirely.
 

@@ -396,6 +396,23 @@ def apply_multiselect_overlap(df_long: pd.DataFrame,
     return out
 
 
+def _penalty_to_points(pen):
+    """Normalise a DSL `rubric_penalty` to the 0-100 "points" space generate_rubric()
+    works in (deduction = 100 - score). Accepts an int/float (25), a fraction (0.25) or
+    a percentage string ("25%", "25,5"); values < 1 are fractions and scaled x100 -
+    the same >= 1 convention as the HALO module's norm_penalty(). None/blank -> None."""
+    if pen is None:
+        return None
+    s = str(pen).strip().rstrip("%").replace(",", ".")
+    if s == "":
+        return None
+    try:
+        p = float(s)
+    except ValueError:
+        return None
+    return p if p >= 1.0 else p * 100.0
+
+
 def generate_rubric(
     df,
     rubric_column,
@@ -433,16 +450,23 @@ def generate_rubric(
     seed_penalties = {}
     seed_meta = {}  # extended -> full provided object (for priority output)
 
+    # The DSL key is `rubric_extended` (docs/dsl-reference.md, HALO/GALA module docstrings);
+    # `rubric_entry`/`rubric_column` are accepted as legacy spellings. Until 2026-09 only
+    # the legacy keys were read here, so every rubric declared in a masterfile was silently
+    # skipped and the auto-detection heuristic always ran instead.
     for item in provided_rubric:
-        ext = item.get("rubric_entry", item.get("rubric_column"))
+        ext = None
+        for key in ("rubric_extended", "rubric_entry", "rubric_column"):
+            if item.get(key) not in (None, ""):
+                ext = item[key]
+                break
         if ext is None:
             continue
         ext = str(ext).strip()
 
-        pen = item.get("rubric_penalty", None)
+        pen = _penalty_to_points(item.get("rubric_penalty", None))
         if pen is None:
             continue
-        pen = float(pen)
 
         seed_penalties[ext] = pen
         seed_meta[ext] = {
@@ -567,6 +591,19 @@ def generate_rubric(
         short = obj.get("rubric_name") or to_short_name(ext)
         short = to_short_name(short)  # normalize even if user provided something odd
         pen = float(obj["rubric_penalty"])
+
+        # rubric_name must be unique: the HALO module renames one raw column per entry to
+        # r_<rubric_name> and melts them, so two entries sharing a name would produce
+        # duplicate column labels and corrupt the unpivot. Suffix like discovered entries.
+        if short in used_short:
+            base, i = short, 2
+            while short in used_short:
+                short = f"{base}_{i}"
+                i += 1
+            print(
+                f"WARNING: provided rubric_name '{base}' is declared more than once - "
+                f"entry '{ext}' renamed to '{short}'"
+            )
 
         final.append({
             "rubric_extended": ext,

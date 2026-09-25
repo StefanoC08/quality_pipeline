@@ -291,16 +291,16 @@ Use when:
 (`"25%"`). Values ≥ 1 are interpreted as percentages and divided by 100. Do
 **not** mix conventions within the same rubric.
 
-**Many extended names → one short name:** if multiple rubric columns roll up
-to the same logical category, repeat `rubric_name`:
+**`rubric_name` must be unique.** Each entry becomes one output label (the HALO
+module renames the raw column to `r_<rubric_name>` and unpivots it), so two entries
+sharing a name are not merged: the second is suffixed (`_2`, `_3`, ...) with a
+warning in the transform log. There is no "many raw columns → one label" grouping.
 
-```json
-[
-  { "rubric_extended": "Sentiment",                       "rubric_name": "sentiment_incorrect", "rubric_penalty": 5 },
-  { "rubric_extended": "Sentiment/Endorsement (+ Ad)",   "rubric_name": "sentiment_incorrect", "rubric_penalty": 10 },
-  { "rubric_extended": "Sentiment/Endorsement (- Ad)",   "rubric_name": "sentiment_incorrect", "rubric_penalty": 10 }
-]
-```
+**Freezing an auto-detected rubric.** Run one transform without `rubric`, copy the
+`rubric_used` list from the ingestion report into the DSL (dropping the module's own
+`default_rubric`/`freetext_auditor_comment` entries), and keep the auto-generated
+`rubric_name` slugs verbatim so the output labels stay continuous with the weeks
+already in the eval parquet.
 
 ### Output schema (set automatically)
 `workflow`, `job_date`, `rater_id`, `auditor_id`, `job_id`, `job_correct`,
