@@ -186,8 +186,14 @@ label grain gets no degenerate rows (finer undeclared label levels stay absent).
 modules declare `contributor_label` (daily rater×question rates) and `project_label` (weekly
 per-question totals) — same files as `contributor`/`project`, so the DSL `source_grains` lists them
 with the same `file_pattern` — with `weight_* == labels_*` (weight 1 per question) so the base-multi
-rule works natively on this chain, no job fallback. Backfill: `utils/ql_backfill_label_ladder.py`
-(SQL for eval owners, degenerate for PREAGGREGATED ones; dry-run default).
+rule works natively on this chain, no job fallback. **`ql-stream-label`** (`stream_label`, in
+`cfg.QL_SQL_ONLY_LEVELS` next to `stream`, `level_stream_label.sql`) is stream's label twin — key
+(queue, PO, label), same label-ladder rules — and inherits stream's declare-only status (no
+coarsening chain reaches it); when a PREAGGREGATED module doesn't declare it, `build_ladder()` writes
+the cut the SQL path would produce: from `objective_label` with the queue NULL if the module has real
+label rows, else from `stream` with the label NULL (`derive_stream_label()`). Backfill:
+`utils/ql_backfill_label_ladder.py` (SQL for eval owners, degenerate for PREAGGREGATED ones,
+`stream_label` included; dry-run default).
 
 (A sibling table, `ql-queue` — keyed `(rating_queue_name, market)`, PO deliberately excluded and
 consolidated by market instead — existed from 2026-08 until it was removed once `ql-stream` was judged
@@ -232,8 +238,10 @@ collide in the globs). `<owner_id>` = `pipeline_project_id` for levels 0–5, `m
 `<owner_id>` = `pipeline_project_id`) for every project: PREAGGREGATED ones get the queue-less cut of
 their `ql-objective` unless the module declares "stream" itself via `source_grains` (see above). The
 label ladder follows the same layout with tags `ql-contributor-label`/`ql-objective-label`/
-`ql-workflow-label` (`<owner_id>` = `pipeline_project_id`) and `ql-project-label` (`<owner_id>` =
-`mercury_project_id`, next to `ql-project`).
+`ql-workflow-label`/`ql-stream-label` (`<owner_id>` = `pipeline_project_id`) and `ql-project-label`
+(`<owner_id>` = `mercury_project_id`, next to `ql-project`). The tag is `ql_sync.level_tag(level)`
+(`ql-` + level with `_`→`-`); anchor any downstream file pattern to the full tag (`_ql-label\.csv$`
+vs `_ql-contributor-label\.csv$`, `_ql-project\.csv$` vs `_ql-project-label\.csv$`).
 
 **SQL templates** (`pipeline_lib/sql/levels/`): 4 per-base fact derivations (`fact_halo/multi/audit/
 ordm.sql` — consensus, dedup and scoring live HERE, once) + `fact_job.sql` (job grain; `jobs_total`

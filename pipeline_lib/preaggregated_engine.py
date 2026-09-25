@@ -307,6 +307,18 @@ LEVEL_COLUMN_ORDER = {
         "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
         "pipeline_base", "pipeline_metric",
     ),
+    # level_stream_label.sql final SELECT: stream's label twin - `label` after the PO key,
+    # no target panel, jobs_* always NULL (LABEL_LADDER_NULL_COLUMNS).
+    "stream_label": (
+        "mercury_project_id", "segment", "pipeline_project_id", "reporting_week",
+        "rating_queue_id", "rating_queue_name",
+        "project_objective_id", "label", "project_objective_name", "market", "market_overridden",
+        "contributors_active", "jobs_distinct", "auditors_distinct", "audit_queues_distinct",
+        "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
+        "weight_total", "weight_correct", "jobs_total", "jobs_correct",
+        "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
+        "pipeline_base", "pipeline_metric",
+    ),
     # level_stream.sql final SELECT: the "objective" panel keyed additionally by rating
     # queue. Note it has NO rating_queues_distinct (the queue IS the key) and NO
     # objectives_distinct (PO is a key too) - see derive_stream_from_objective().
@@ -709,6 +721,21 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
             project_id, data_week_str, len(ladder["stream"]),
         )
 
+    # Degenerate "stream_label" (2026-09): stream's label twin, same declare-only status.
+    # From the real "objective_label" rows with the queue NULL when the module has labels,
+    # else from "stream" with the label NULL - see derive_stream_label().
+    if "stream_label" not in ladder:
+        stream_label = derive_stream_label(ladder)
+        if stream_label is not None:
+            ladder["stream_label"] = stream_label
+            origins["stream_label"] = "preaggregated_rollup"
+            logger.info(
+                "Project %s week %s: 'stream_label' not declared - written as the degenerate "
+                "cut of %s (%d row(s))", project_id, data_week_str,
+                "'objective_label' (queue NULL)" if label_declared else "'stream' (label NULL)",
+                len(stream_label),
+            )
+
     # Declared-"project"-grain backfill: a reshape module that declares "project" as its
     # own source grain (e.g. the three Churchill modules, whose weekly overall-stats file
     # is a single project-wide total with no per-objective/per-rater breakdown at all)
@@ -757,7 +784,7 @@ def derive_label_level_from_twin(twin_df, level):
     job-grain-only source's (Teapot, Stonecoal) score into NULL for no gain. Projected
     onto LEVEL_COLUMN_ORDER[level]; columns write_ql_table injects are stripped, since
     the caller re-injects them. Pure function; also used by utils/ql_backfill_label_ladder.py."""
-    if level not in cfg.QL_LABEL_LEVELS:
+    if level not in cfg.QL_LABEL_TWIN:
         raise ValueError(f"derive_label_level_from_twin: '{level}' is not a label-ladder level")
     out = twin_df.copy()
     out = out.drop(columns=[c for c in ("project_name", "segment_name", "data_origin") if c in out.columns])
@@ -767,7 +794,7 @@ def derive_label_level_from_twin(twin_df, level):
     return out.reindex(columns=list(LEVEL_COLUMN_ORDER[level])).reset_index(drop=True)
 
 
-def derive_stream_from_objective(objective_df):
+def derive_stream_from_objective(objective_df, level="stream"):
     """The degenerate, queue-less ql-stream table for an "objective" table whose source
     has no rating-queue signal: one row per objective row, `rating_queue_id` /
     `rating_queue_name` NULL, every other column copied as-is, projected onto
@@ -775,15 +802,34 @@ def derive_stream_from_objective(objective_df):
     as `rating_queues_distinct`; any stream column the objective frame lacks lands as an
     explicit NA). No measure is recomputed - with a single NULL queue per PO the (queue,
     PO) group IS the PO group, so this equals what level_stream.sql returns for an eval
-    project with no queue data. Pure function; also used by utils/ql_backfill_stream.py
-    to fill historical weeks from their already-written ql-objective parquet. Columns
-    write_ql_table injects (project_name, segment_name, data_origin) are stripped if
-    present, since the caller re-injects them."""
+    project with no queue data. `level="stream_label"` does the same from an
+    "objective_label" table (label kept in the key) onto level_stream_label.sql's columns.
+    Pure function; also used by utils/ql_backfill_stream.py / ql_backfill_label_ladder.py
+    to fill historical weeks from already-written parquet. Columns write_ql_table injects
+    (project_name, segment_name, data_origin) are stripped if present, since the caller
+    re-injects them."""
+    if level not in ("stream", "stream_label"):
+        raise ValueError(f"derive_stream_from_objective: unsupported level '{level}'")
     out = objective_df.copy()
     out = out.drop(columns=[c for c in ("project_name", "segment_name", "data_origin") if c in out.columns])
     out["rating_queue_id"] = pd.NA
     out["rating_queue_name"] = pd.NA
-    return out.reindex(columns=list(LEVEL_COLUMN_ORDER["stream"])).reset_index(drop=True)
+    return out.reindex(columns=list(LEVEL_COLUMN_ORDER[level])).reset_index(drop=True)
+
+
+def derive_stream_label(ladder):
+    """The degenerate ql-stream-label for a ladder that didn't declare "stream_label":
+    from "objective_label" with the queue NULL when the module produced real label rows
+    (mirrors level_stream_label.sql on a queue-less fact), else from "stream" with the
+    label NULL (the module has no label dimension at all). Returns None when neither
+    source is in `ladder`. Pure function; shared with utils/ql_backfill_label_ladder.py."""
+    objective_label = ladder.get("objective_label")
+    if objective_label is not None and len(objective_label) and objective_label["label"].notna().any():
+        return derive_stream_from_objective(objective_label, level="stream_label")
+    stream = ladder.get("stream")
+    if stream is not None:
+        return derive_label_level_from_twin(stream, "stream_label")
+    return None
 
 
 def _safe_ratio(num, den):

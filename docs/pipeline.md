@@ -160,8 +160,11 @@ and `accuracy == score_label`; no target panel. Templates `level_<twin>_label.sq
 table only; `ql-project-label` is computed from the same sibling-segment union as `ql-project`
 (`cfg.QL_PROJECT_GRAIN_LEVELS`). PREAGGREGATED: `build_ladder()` rolls the chain up from whatever
 label grain the module declares (`source_grains`), or writes degenerate `label` NULL copies of the
-standard levels when none is declared (`derive_label_level_from_twin()`). Backfill of historical
-weeks: `utils/ql_backfill_label_ladder.py`. See CLAUDE.md for the full rule set.
+standard levels when none is declared (`derive_label_level_from_twin()`). `ql-stream-label`
+(`stream_label`, `level_stream_label.sql`) is stream's label twin — key (queue, PO, label) — declare-only
+like stream; undeclared, it is the cut of `objective_label` with the queue NULL (or of `stream` with
+the label NULL when the module has no labels). Backfill of historical weeks:
+`utils/ql_backfill_label_ladder.py`. See CLAUDE.md for the full rule set.
 
 **Fully deprecated and removed**: the old `USE_PIPELINE_STATE=0` layout (the frozen `c:\dashboard` /
 `c:\rawdata` trees — `Data_Process/`, `OLAP_Export/`, `Data_Transformed/`, `UniversalQualityV2/`).

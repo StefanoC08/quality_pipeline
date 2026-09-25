@@ -37,11 +37,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import pandas as pd
 
 import pipeline_lib.config as cfg
-from pipeline_lib.preaggregated_engine import derive_label_level_from_twin
+from pipeline_lib.preaggregated_engine import derive_label_level_from_twin, derive_stream_label
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
-SEGMENT_LEVELS = tuple(lv for lv in cfg.QL_LABEL_LEVELS if lv not in cfg.QL_PROJECT_GRAIN_LEVELS)
+# Segment-owner label levels, stream_label included (its twin "stream" is a segment-owner
+# table too); project_label is handled under the mercury owner.
+SEGMENT_LEVELS = tuple(lv for lv in cfg.QL_LABEL_LEVELS if lv not in cfg.QL_PROJECT_GRAIN_LEVELS) + ("stream_label",)
 
 
 def _tag(level):
@@ -60,7 +62,7 @@ def find_missing():
         week = os.path.basename(week_dir)
         owner = os.path.basename(os.path.dirname(week_dir))
         has = lambda tag: os.path.exists(os.path.join(week_dir, f"{owner}_{week}_{tag}.parquet"))
-        if has("ql-contributor") and not has(_tag("contributor_label")):
+        if has("ql-contributor") and not all(has(_tag(lv)) for lv in SEGMENT_LEVELS):
             out.append((owner, week, "segment"))
         if has("ql-project") and not has(_tag("project_label")):
             out.append((owner, week, "project"))
@@ -112,18 +114,31 @@ def main():
     for owner, week, kind in missing:
         try:
             if kind == "segment":
+                week_dir = os.path.join(cfg.QL_PARQUET_DIR_PATH, owner, week)
+                todo = [lv for lv in SEGMENT_LEVELS
+                        if not os.path.exists(os.path.join(week_dir, f"{owner}_{week}_{_tag(lv)}.parquet"))]
                 if _has_eval(owner, week):
                     base = _base_of(owner, owner, week, "contributor")
-                    res = runner.run_levels(owner, week, base, levels=SEGMENT_LEVELS)
-                    for lv in SEGMENT_LEVELS:
+                    res = runner.run_levels(owner, week, base, levels=todo)
+                    for lv in todo:
                         write_ql_table(res[lv], owner, week, lv)
                     how = "sql"
                 else:
-                    for lv in SEGMENT_LEVELS:
-                        twin = pd.read_parquet(os.path.join(
-                            cfg.QL_PARQUET_DIR_PATH, owner, week, f"{owner}_{week}_ql-{cfg.QL_LABEL_TWIN[lv]}.parquet"))
-                        write_ql_table(derive_label_level_from_twin(twin, lv), owner, week, lv,
-                                       data_origin="preaggregated_rollup")
+                    # PREAGGREGATED owner: replay build_ladder()'s degenerate rules on the
+                    # already-written tables. A module with real label grains (Churchill)
+                    # has a non-degenerate ql-objective-label on disk already, which
+                    # derive_stream_label() prefers for stream_label.
+                    def _read(level):
+                        path = os.path.join(week_dir, f"{owner}_{week}_{_tag(level)}.parquet")
+                        return pd.read_parquet(path) if os.path.exists(path) else None
+                    for lv in todo:
+                        if lv == "stream_label":
+                            derived = derive_stream_label({"objective_label": _read("objective_label"), "stream": _read("stream")})
+                            if derived is None:
+                                raise RuntimeError("neither ql-objective-label nor ql-stream present to derive stream_label")
+                        else:
+                            derived = derive_label_level_from_twin(_read(cfg.QL_LABEL_TWIN[lv]), lv)
+                        write_ql_table(derived, owner, week, lv, data_origin="preaggregated_rollup")
                     how = "degenerate"
             else:
                 # mercury-id owner: find the segments of this project that have eval parquet

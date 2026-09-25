@@ -627,7 +627,8 @@ to be edited. Full contract:
   grain (`"contributor_label"`/`"objective_label"`/`"workflow_label"`/`"project_label"`, `cfg.QL_LABEL_LEVELS`,
   2026-09: declare the finest one your source has — typically with the same `file_pattern` as its
   standard twin — and the coarser label levels roll up; declare none and they are written as `label`
-  NULL copies of the standard levels) — any other key is a loud
+  NULL copies of the standard levels; `"stream_label"` is declare-only like `"stream"` and otherwise
+  derived from your `objective_label` rows with the queue NULL) — any other key is a loud
   `ValueError` at transform time; the historical `smr-*`/`dmp-*`/`uqv2-*` identifiers from the retired
   SQL report layer are **not** valid anymore. Declare **only** the finest/coarsest
   grain(s) this project's source can actually produce — `preaggregated_engine.build_ladder()`

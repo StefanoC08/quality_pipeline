@@ -664,9 +664,11 @@ ladder** keys (`"contributor_label"`, `"objective_label"`, `"workflow_label"`, `
 `cfg.QL_LABEL_LEVELS`, 2026-09) are valid too: declare the finest label grain your source carries
 (e.g. the Churchill modules declare `contributor_label` and `project_label`, pointing at the same
 `file_pattern` as `contributor`/`project`) and the coarser label levels roll up generically; declare
-none and every label table is written as the `label` NULL copy of its standard twin. Label-ladder
-rows must leave `jobs_total`/`jobs_correct` NA and carry no target panel (see CLAUDE.md). See
-CLAUDE.md's QL table ladder section.
+none and every label table is written as the `label` NULL copy of its standard twin. `"stream_label"`
+(stream's label twin, key queue/PO/label) is declare-only like `"stream"`; undeclared, it is derived
+from your `objective_label` rows with the queue NULL. Label-ladder rows must leave
+`jobs_total`/`jobs_correct` NA and carry no target panel (see CLAUDE.md). See CLAUDE.md's QL table
+ladder section.
 
 **How it behaves:** every time a source file changes (detected by the normal snapshot/enqueue hashing), the transform stage re-globs the weekly folder for each declared `file_pattern` and hands the concatenated result to the project's reshape module. There's no "pending/incomplete" state — as more daily files arrive over the week, each new enqueue event simply recomputes the aggregate over the larger set of files, converging to the final correct numbers. A run before any matching file has arrived yet produces no output for that level (not an error).
 

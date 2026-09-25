@@ -98,7 +98,15 @@ QL_LEVELS = ("label", "job", "contributor", "objective", "workflow", "project")
 # (2026-08: the sibling "queue" level - keyed (rating_queue_name, market), PO excluded -
 # was removed once ql-stream covered the queue-drilldown need end to end; see git history
 # for level_queue.sql if that market-consolidated rollup is ever needed again.)
-QL_SQL_ONLY_LEVELS = ("stream",)
+#
+# "stream_label" (ql-stream-label, 2026-09) is stream's label-ladder twin: keyed
+# (rating_queue_name, project_objective_id, label), same label-ladder rules (jobs_* NULL,
+# no target panel, label-based score). Like "stream" it is outside every coarsening chain
+# (PO<->queue is many-to-many), so it is declare-only for PREAGGREGATED modules; when not
+# declared, build_ladder() writes the degenerate cut the SQL path would produce: from
+# "objective_label" with rating_queue_* NULL when the module declared a label grain, else
+# from "stream" with label NULL (QL_LABEL_TWIN).
+QL_SQL_ONLY_LEVELS = ("stream", "stream_label")
 
 # The LABEL LADDER (2026-09): a second coarsening chain parallel to
 # contributor/objective/workflow/project with `label` added to every key (file tags
@@ -124,6 +132,7 @@ QL_LABEL_TWIN = {
     "objective_label": "objective",
     "workflow_label": "workflow",
     "project_label": "project",
+    "stream_label": "stream",  # in QL_SQL_ONLY_LEVELS, not QL_LABEL_LEVELS (no coarsening chain)
 }
 
 # Every level valid on the eval/SQL path (QL_LEVELS plus the SQL-only additions above
