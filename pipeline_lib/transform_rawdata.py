@@ -636,7 +636,7 @@ def process_item(item):
     # PREAGGREGATED projects have no granular data and never produce eval parquet -
     # they're handled entirely by preaggregated_engine, which re-globs the weekly raw
     # folder for whatever source files currently exist and, per declared source grain,
-    # writes a real QL-ladder table (every level is in cfg.QL_LEVELS; the module also
+    # writes a real QL-ladder table (every level is in cfg.ALL_QL_LEVELS; the module also
     # cascades missing coarser levels via build_ladder()/_rollup() - see that module's
     # docstring). There is no legacy CSV path anymore.
     # "AGGREGATE" is the legacy DSL value for this module (back-compat only) -

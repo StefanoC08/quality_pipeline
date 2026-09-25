@@ -654,10 +654,19 @@ CSV fallback for unrecognised level names (the historical `smr-*`/`dmp-*`/`uqv2-
 identifiers from the retired SQL layer are **not** valid keys anymore). `"stream"` **is** a valid key
 (the domain is `cfg.ALL_QL_LEVELS`, not just the six `cfg.QL_LEVELS`): `ql-stream` (2026-08) is a real
 seventh QL table living in `cfg.QL_SQL_ONLY_LEVELS`, deliberately outside the `cfg.QL_LEVELS`
-finest-to-coarsest cascade chain — declaring it just means the module's own `generate_report("stream",
-...)` output is written as-is; `build_ladder()` never generically derives/rolls up a `QL_SQL_ONLY_LEVELS`
-member in either direction, because PO↔rating_queue is many-to-many for any engine, not a coarsening.
-See CLAUDE.md's QL table ladder section.
+finest-to-coarsest cascade chain — declaring it means the module's own `generate_report("stream",
+...)` output is written as-is (the real per-queue split); `build_ladder()` never generically rolls up a
+`QL_SQL_ONLY_LEVELS` member in either direction, because PO↔rating_queue is many-to-many for any
+engine, not a coarsening. If you do NOT declare it, `ql-stream` is still written (2026-09) as the
+queue-less cut of your `objective` rows (`rating_queue_name` NULL, one row per PO, measures copied
+verbatim), the same table the SQL path produces for a transformer with no queue signal. The **label
+ladder** keys (`"contributor_label"`, `"objective_label"`, `"workflow_label"`, `"project_label"`,
+`cfg.QL_LABEL_LEVELS`, 2026-09) are valid too: declare the finest label grain your source carries
+(e.g. the Churchill modules declare `contributor_label` and `project_label`, pointing at the same
+`file_pattern` as `contributor`/`project`) and the coarser label levels roll up generically; declare
+none and every label table is written as the `label` NULL copy of its standard twin. Label-ladder
+rows must leave `jobs_total`/`jobs_correct` NA and carry no target panel (see CLAUDE.md). See
+CLAUDE.md's QL table ladder section.
 
 **How it behaves:** every time a source file changes (detected by the normal snapshot/enqueue hashing), the transform stage re-globs the weekly folder for each declared `file_pattern` and hands the concatenated result to the project's reshape module. There's no "pending/incomplete" state — as more daily files arrive over the week, each new enqueue event simply recomputes the aggregate over the larger set of files, converging to the final correct numbers. A run before any matching file has arrived yet produces no output for that level (not an error).
 

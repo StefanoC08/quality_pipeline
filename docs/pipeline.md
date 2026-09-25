@@ -141,10 +141,27 @@ project_objective and rating_queue have no fixed hierarchy (verified N:M on real
 `ql-contributor`/`ql-objective`, PO stays IN the key here (a genuine per-PO drill-down within a
 specific queue); `market`/`market_overridden` ride along as informational columns only (PO→market is
 n:1, so they never re-split a group). It lives in `cfg.QL_SQL_ONLY_LEVELS`, excluded from the
-`preaggregated_engine.build_ladder()` cascade because the generic rollup can never derive "stream" for
-any engine (not because PREAGGREGATED can't have queue data) — a PREAGGREGATED module may still
-declare it directly via `source_grains` if its source carries that grain. See CLAUDE.md's QL table
+`preaggregated_engine.build_ladder()` cascade because the generic rollup can never derive a real
+per-queue split for any engine (not because PREAGGREGATED can't have queue data) — a PREAGGREGATED
+module may declare it directly via `source_grains` if its source carries that grain. Every project
+carries the table nonetheless (2026-09): when "stream" is not declared, `build_ladder()` writes the
+queue-less cut of the produced `objective` rows (`rating_queue_id`/`rating_queue_name` NULL, measures
+copied verbatim — `derive_stream_from_objective()`), i.e. exactly what `level_stream.sql` returns for
+an eval project whose transformer emits no rating queue. `utils/ql_backfill_stream.py` fills
+historical weeks the same way from their existing `ql-objective` parquet. See CLAUDE.md's QL table
 ladder section and `pipeline_lib/sql/levels/level_stream.sql` for the full reasoning.
+
+**The label ladder** (2026-09, `cfg.QL_LABEL_LEVELS`): `ql-contributor-label`, `ql-objective-label`,
+`ql-workflow-label`, `ql-project-label` — the twins of levels 3–6 with `label` added to the key, so
+per-label scores can be read per rater / objective (= market) / segment / project (the Churchill
+feeds' "questions" are labels). `ql-label` is the shared base of both chains. Rules: `jobs_total`/
+`jobs_correct` always NULL (a job spans several labels), hence `score` label-based for every base
+and `accuracy == score_label`; no target panel. Templates `level_<twin>_label.sql` read the `fact`
+table only; `ql-project-label` is computed from the same sibling-segment union as `ql-project`
+(`cfg.QL_PROJECT_GRAIN_LEVELS`). PREAGGREGATED: `build_ladder()` rolls the chain up from whatever
+label grain the module declares (`source_grains`), or writes degenerate `label` NULL copies of the
+standard levels when none is declared (`derive_label_level_from_twin()`). Backfill of historical
+weeks: `utils/ql_backfill_label_ladder.py`. See CLAUDE.md for the full rule set.
 
 **Fully deprecated and removed**: the old `USE_PIPELINE_STATE=0` layout (the frozen `c:\dashboard` /
 `c:\rawdata` trees — `Data_Process/`, `OLAP_Export/`, `Data_Transformed/`, `UniversalQualityV2/`).
@@ -222,11 +239,13 @@ the project's weekly raw folder for each `file_pattern` declared in `module_conf
 (fallback: the legacy key `aggregation_levels`, same shape) and hands the concatenated result to the
 project's `pipeline_lib/project_transformers/mod_<pipeline_project_id>_<Codename>.py` — the **same**
 package `ADHOC` uses, not a separate one. Every declared level key must be one of `cfg.ALL_QL_LEVELS`
-(the six QL levels `cfg.QL_LEVELS` plus the declare-only `cfg.QL_SQL_ONLY_LEVELS`, e.g. `"stream"`); an
+(the six QL levels `cfg.QL_LEVELS`, the declare-only `cfg.QL_SQL_ONLY_LEVELS`, e.g. `"stream"`, and
+the label ladder `cfg.QL_LABEL_LEVELS`, e.g. `"contributor_label"`); an
 unknown key is a loud, item-failing `ValueError` — there is no legacy CSV fallback anymore. A
 `QL_SQL_ONLY_LEVELS` member like `"stream"` may be **declared** here (written as-is if the module
-produces it) but is never generically derived/rolled up — the cascade below walks `cfg.QL_LEVELS` only,
-since PO↔rating_queue is many-to-many for any engine, not a coarsening. `preaggregated_engine.build_ladder()` then cascades the declared level(s) up the
+produces it) but is never generically rolled up — the cascade below walks `cfg.QL_LEVELS` only, since
+PO↔rating_queue is many-to-many for any engine, not a coarsening; an undeclared `"stream"` is instead
+written as the queue-less cut of `objective` (NULL queue, measures copied verbatim). `preaggregated_engine.build_ladder()` then cascades the declared level(s) up the
 rest of the ladder: a coarser, non-declared level is derived (first offered to the module via the
 `CASCADE_LEVELS_HANDLED` opt-in protocol, else by the generic `_rollup()`, which mirrors the four
 `level_<level>.sql` templates in Python); a level finer than every declared grain stays absent

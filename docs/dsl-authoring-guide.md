@@ -620,9 +620,14 @@ to be edited. Full contract:
   wrong file that matches the filter sails through to the module.
 - **`source_grains`**: a dict keyed by a QL level name in `cfg.ALL_QL_LEVELS` — either one of the six
   standard levels (`label`/`job`/`contributor`/`objective`/`workflow`/`project`, i.e. `cfg.QL_LEVELS`)
-  or the declare-only `"stream"` (`cfg.QL_SQL_ONLY_LEVELS` — `ql-stream`, 2026-08: valid to declare if
-  your source genuinely carries per-rating-queue-and-objective data, but never generically
-  derived/rolled up by `build_ladder()`, since PO↔rating_queue is many-to-many, not a coarsening) — any other key is a loud
+  or `"stream"` (`cfg.QL_SQL_ONLY_LEVELS` — `ql-stream`, 2026-08: declare it if your source genuinely
+  carries per-rating-queue-and-objective data; it is never rolled up by `build_ladder()`, since
+  PO↔rating_queue is many-to-many, not a coarsening — if you don't declare it, `ql-stream` is written
+  anyway as the queue-less cut of your `objective` rows, with `rating_queue_name` NULL), or a label-ladder
+  grain (`"contributor_label"`/`"objective_label"`/`"workflow_label"`/`"project_label"`, `cfg.QL_LABEL_LEVELS`,
+  2026-09: declare the finest one your source has — typically with the same `file_pattern` as its
+  standard twin — and the coarser label levels roll up; declare none and they are written as `label`
+  NULL copies of the standard levels) — any other key is a loud
   `ValueError` at transform time; the historical `smr-*`/`dmp-*`/`uqv2-*` identifiers from the retired
   SQL report layer are **not** valid anymore. Declare **only** the finest/coarsest
   grain(s) this project's source can actually produce — `preaggregated_engine.build_ladder()`

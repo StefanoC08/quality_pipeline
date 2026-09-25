@@ -31,14 +31,34 @@ grains (e.g. Teapot: a job-grain qa-report -> "contributor", an Overview tab ->
   - A level *finer* than every declared level can never be derived - rolling up loses
     information that can't be un-lost - and stays absent for the item. Logged once per
     item (not once per missing level).
-  - A cfg.QL_SQL_ONLY_LEVELS member (e.g. "stream") is declare-only: if the module's own
-    source_grains produces it, it is written as-is exactly like a standard declared
-    level; if not, it stays silently absent - never derived by the generic rollup (in
-    either direction) and never used as a rollup source for the standard chain, because
-    PO<->rating_queue is many-to-many, not a coarsening (see level_stream.sql). This is
-    true regardless of which engine (SQL or PREAGGREGATED) would be deriving it - the
-    limitation is topological, not "PREAGGREGATED can't have queue data" (a future
-    PREAGGREGATED source legitimately might).
+  - A cfg.QL_SQL_ONLY_LEVELS member (e.g. "stream") sits outside the coarsening chain:
+    if the module's own source_grains produces it, it is written as-is exactly like a
+    standard declared level, and it is never used as a rollup source for the standard
+    chain, because PO<->rating_queue is many-to-many, not a coarsening (see
+    level_stream.sql). When it is NOT declared, "stream" is filled in as the
+    *degenerate* queue-less cut of the produced "objective" rows (one row per PO,
+    rating_queue_id/rating_queue_name NULL, every measure copied verbatim -
+    `derive_stream_from_objective()`, data_origin="preaggregated_rollup"). This is
+    exactly what level_stream.sql yields for an eval project whose transformer emits no
+    rating queue at all (its GROUP BY collapses the NULL queue into one group per PO),
+    so every project - SQL or PREAGGREGATED - carries a ql-stream table with the same
+    shape; a PREAGGREGATED source that DOES know its queues must declare "stream"
+    itself to get the real per-queue split (2026-09, replacing the earlier
+    "stays silently absent" rule).
+
+Label ladder (cfg.QL_LABEL_LEVELS - contributor_label / objective_label / workflow_label /
+project_label, 2026-09): a second, independent coarsening chain with `label` in every
+key, walked by build_ladder() with the same rules as the standard chain (declared wins,
+CASCADE_LEVELS_HANDLED offer, generic _rollup() otherwise). Two rules fixed by design and
+mirrored by level_*_label.sql: jobs_total/jobs_correct are always NULL in these tables
+(LABEL_LADDER_NULL_COLUMNS - a job spans several labels), so the metric panel is
+label-based for every base; and there is no target panel. A module whose source has no
+label dimension declares no label grain and gets the degenerate label=NULL copy of each
+standard level it produced (derive_label_level_from_twin(), cfg.QL_LABEL_TWIN); a module
+that declares ANY label grain (e.g. the Churchill modules: contributor_label from the
+daily per-question rates, project_label from the weekly totals) gets the real chain and
+no degenerate rows. The two chains never feed each other: the standard levels are not
+collapsed from the label ones (job counters can't be recovered) and vice versa.
 
 CASCADE_LEVELS_HANDLED protocol: a reshape module MAY expose a module-level
 ``CASCADE_LEVELS_HANDLED`` set naming QL levels (beyond its own source_grains) it wants
@@ -127,7 +147,18 @@ ROLLUP_IDENTITY_COLUMNS = {
     "objective": ("project_objective_id",),
     "workflow": (),
     "project": (),
+    # Label ladder (cfg.QL_LABEL_LEVELS): same keys as the twin plus `label`. A NULL
+    # label (degenerate rows, or a source row with no label) is a group of its own -
+    # groupby(dropna=False) below keeps it, mirroring DuckDB's GROUP BY on NULL.
+    "contributor_label": ("rater_id", "label"),
+    "objective_label": ("project_objective_id", "label"),
+    "workflow_label": ("label",),
+    "project_label": ("label",),
 }
+
+# Label-ladder levels never carry job counters (a job spans several labels - summing a
+# per-label jobs_total double counts), mirroring level_*_label.sql's NULL::DOUBLE.
+LABEL_LADDER_NULL_COLUMNS = ("jobs_total", "jobs_correct")
 
 # Extra attribute columns carried through a rollup (first non-null value in the group -
 # the Python mirror of the SQL ANY_VALUE()/MAX() used for the same columns), keyed by
@@ -138,10 +169,15 @@ ROLLUP_IDENTITY_COLUMNS = {
 ROLLUP_CARRY_COLUMNS = {
     "contributor": ("project_objective_id", "project_objective_name", "market", "project_objective_target"),
     "objective": ("project_objective_name", "market", "project_objective_target"),
+    # label ladder: no target panel at all (targets are per-objective, not per-label)
+    "contributor_label": ("project_objective_id", "project_objective_name", "market"),
+    "objective_label": ("project_objective_name", "market"),
 }
 ROLLUP_BOOL_OR_COLUMNS = {
     "contributor": ("market_overridden",),
     "objective": ("market_overridden",),
+    "contributor_label": ("market_overridden",),
+    "objective_label": ("market_overridden",),
 }
 
 # project_objective_target at "workflow"/"project" grain: a workflow (segment) or a
@@ -173,6 +209,10 @@ ROLLUP_PASSTHROUGH_COLUMNS = {
     "objective": ("mercury_project_id", "segment", "pipeline_project_id", "reporting_week"),
     "workflow": ("mercury_project_id", "segment", "pipeline_project_id", "reporting_week"),
     "project": ("mercury_project_id", "reporting_week"),
+    "contributor_label": ("mercury_project_id", "segment", "pipeline_project_id", "reporting_week"),
+    "objective_label": ("mercury_project_id", "segment", "pipeline_project_id", "reporting_week"),
+    "workflow_label": ("mercury_project_id", "segment", "pipeline_project_id", "reporting_week"),
+    "project_label": ("mercury_project_id", "reporting_week"),
 }
 
 # Canonical column order per rollup target level - copied from the final SELECT of the
@@ -219,6 +259,62 @@ LEVEL_COLUMN_ORDER = {
         "mercury_project_id", "reporting_week",
         "segments_distinct", "contributors_active", "jobs_distinct", "auditors_distinct",
         "audit_queues_distinct", "rating_queues_distinct", "objectives_distinct",
+        "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
+        "weight_total", "weight_correct", "jobs_total", "jobs_correct",
+        "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
+        "project_objective_target", "raters_above_target", "raters_evaluated",
+        "pct_raters_above_target",
+        "pipeline_base", "pipeline_metric",
+    ),
+    # Label ladder (level_<twin>_label.sql final SELECTs): the twin's columns with `label`
+    # right after the twin's own key column(s) and WITHOUT the target panel
+    # (project_objective_target / is_above_target / raters_*). jobs_total/jobs_correct
+    # are kept as always-NULL columns (LABEL_LADDER_NULL_COLUMNS).
+    "contributor_label": (
+        "mercury_project_id", "segment", "pipeline_project_id", "reporting_week", "rater_id", "label",
+        "project_objective_id", "project_objective_name", "market", "market_overridden",
+        "jobs_distinct", "auditors_distinct", "audit_queues_distinct", "rating_queues_distinct",
+        "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
+        "weight_total", "weight_correct", "jobs_total", "jobs_correct",
+        "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
+        "pipeline_base", "pipeline_metric",
+    ),
+    "objective_label": (
+        "mercury_project_id", "segment", "pipeline_project_id", "reporting_week",
+        "project_objective_id", "label", "project_objective_name", "market", "market_overridden",
+        "contributors_active", "jobs_distinct", "auditors_distinct",
+        "audit_queues_distinct", "rating_queues_distinct",
+        "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
+        "weight_total", "weight_correct", "jobs_total", "jobs_correct",
+        "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
+        "pipeline_base", "pipeline_metric",
+    ),
+    "workflow_label": (
+        "mercury_project_id", "segment", "pipeline_project_id", "reporting_week", "label",
+        "contributors_active", "jobs_distinct", "auditors_distinct",
+        "audit_queues_distinct", "rating_queues_distinct", "objectives_distinct",
+        "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
+        "weight_total", "weight_correct", "jobs_total", "jobs_correct",
+        "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
+        "pipeline_base", "pipeline_metric",
+    ),
+    "project_label": (
+        "mercury_project_id", "reporting_week", "label",
+        "segments_distinct", "contributors_active", "jobs_distinct", "auditors_distinct",
+        "audit_queues_distinct", "rating_queues_distinct", "objectives_distinct",
+        "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
+        "weight_total", "weight_correct", "jobs_total", "jobs_correct",
+        "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
+        "pipeline_base", "pipeline_metric",
+    ),
+    # level_stream.sql final SELECT: the "objective" panel keyed additionally by rating
+    # queue. Note it has NO rating_queues_distinct (the queue IS the key) and NO
+    # objectives_distinct (PO is a key too) - see derive_stream_from_objective().
+    "stream": (
+        "mercury_project_id", "segment", "pipeline_project_id", "reporting_week",
+        "rating_queue_id", "rating_queue_name",
+        "project_objective_id", "project_objective_name", "market", "market_overridden",
+        "contributors_active", "jobs_distinct", "auditors_distinct", "audit_queues_distinct",
         "labels_total", "labels_correct", "tp", "fp", "tn", "fn", "labels_exact", "labels_relative",
         "weight_total", "weight_correct", "jobs_total", "jobs_correct",
         "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
@@ -424,18 +520,18 @@ def process_preaggregated_item(item, project_metadata):
 
     # Lazy import: keeps ql_sync (and its own imports) out of the PREAGGREGATED import
     # path until a project actually produces a real QL-ladder table.
-    from pipeline_lib.ql_sync import write_ql_table, sibling_project_ids, mercury_id_of
+    from pipeline_lib.ql_sync import write_ql_table, sibling_project_ids, mercury_id_of, ql_table_basename
 
     output_filenames = []
     for level, level_df in ladder.items():
-        if level == "project":
+        if level in cfg.QL_PROJECT_GRAIN_LEVELS:
             siblings = [s for s in sibling_project_ids(project_id) if s != project_id]
             if siblings:
                 logger.warning(
-                    "Skipping ql-project for %s: sibling segment(s) %s present - the SQL "
+                    "Skipping ql-%s for %s: sibling segment(s) %s present - the SQL "
                     "path (ql_sync.process_ql_item) recomputes this level from every "
                     "segment on its own schedule; writing it here would race that shared "
-                    "file.", project_id, siblings,
+                    "file.", level, project_id, siblings,
                 )
                 continue
             owner_id = mercury_id_of(project_id)
@@ -443,7 +539,7 @@ def process_preaggregated_item(item, project_metadata):
             owner_id = project_id
 
         write_ql_table(level_df, owner_id, data_week_str, level, data_origin=origins[level])
-        output_filenames.append(f"{owner_id}_{data_week_str}_ql-{level}")
+        output_filenames.append(ql_table_basename(owner_id, data_week_str, level))
 
     process_item_dict["transform_info"] = {
         "project_id": project_id,
@@ -478,7 +574,9 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
 
     handled_levels = getattr(report_module, CASCADE_LEVELS_HANDLED_ATTR, frozenset())
 
-    for level in cfg.ALL_QL_LEVELS:
+    # --- standard chain (+ the declare-only SQL-only levels); the label ladder is a
+    #     separate chain walked below ---
+    for level in cfg.QL_LEVELS + cfg.QL_SQL_ONLY_LEVELS:
         if level in declared:
             ladder[level] = declared[level]
             origins[level] = "preaggregated"
@@ -493,10 +591,10 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
             continue
 
         if level not in cfg.QL_LEVELS:
-            # Declare-only level not provided by this module: never derived by the
-            # generic rollup (same many-to-many reason as above) - stays absent,
-            # silently, no below_grain warning (the common case - no module declares
-            # these today).
+            # QL_SQL_ONLY_LEVELS member not provided by this module: never derived by
+            # the generic _rollup() (same many-to-many reason as above) and never a
+            # below_grain warning. "stream" specifically is filled in AFTER the loop as
+            # the degenerate queue-less cut of "objective" - see below.
             continue
 
         if last_available_df is None:
@@ -531,6 +629,84 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
             "Project %s week %s: QL level(s) %s are finer than every declared "
             "source_grain and cannot be derived by rolling up - staying absent for "
             "this item", project_id, data_week_str, below_grain,
+        )
+
+    # --- label ladder (cfg.QL_LABEL_LEVELS, 2026-09): its own finest-to-coarsest chain,
+    #     cascaded exactly like the standard one (declared wins, CASCADE_LEVELS_HANDLED
+    #     offer, generic _rollup() - label -> objective -> workflow -> project IS a real
+    #     coarsening). A module that declares NO label grain at all gets the degenerate
+    #     label=NULL copy of each standard level it produced (derive_label_level_from_twin),
+    #     so every project carries the same table set. A module that declares at least one
+    #     label grain gets NO degenerate rows: finer undeclared label levels stay absent
+    #     (below grain), coarser ones roll up from the real label data - mixing real
+    #     labels at one grain with a NULL label at a finer one would be incoherent. ---
+    label_declared = [lv for lv in cfg.QL_LABEL_LEVELS if lv in declared]
+    if label_declared:
+        label_cursor_level = None
+        label_cursor_df = None
+        label_below_grain = []
+        for level in cfg.QL_LABEL_LEVELS:
+            if level in declared:
+                ladder[level] = declared[level]
+                origins[level] = "preaggregated"
+                label_cursor_level, label_cursor_df = level, declared[level]
+                continue
+            if label_cursor_df is None:
+                label_below_grain.append(level)
+                continue
+            derived_df = None
+            if level in handled_levels:
+                try:
+                    derived_df = report_module.generate_report(
+                        level, label_cursor_df, data_week_str, project_metadata
+                    )
+                except (NotImplementedError, ValueError) as e:
+                    logger.info(
+                        "Project %s: module declined cascade level '%s' (%s) - falling back "
+                        "to the generic rollup", project_id, level, e,
+                    )
+                    derived_df = None
+            if derived_df is None or (hasattr(derived_df, "empty") and derived_df.empty):
+                derived_df = _rollup(label_cursor_df, label_cursor_level, level, project_metadata)
+            ladder[level] = derived_df
+            origins[level] = "preaggregated_rollup"
+            label_cursor_level, label_cursor_df = level, derived_df
+        if label_below_grain:
+            logger.warning(
+                "Project %s week %s: label-ladder level(s) %s are finer than every declared "
+                "label source_grain and cannot be derived by rolling up - staying absent for "
+                "this item", project_id, data_week_str, label_below_grain,
+            )
+    else:
+        for level in cfg.QL_LABEL_LEVELS:
+            twin = cfg.QL_LABEL_TWIN[level]
+            if twin in ladder:
+                ladder[level] = derive_label_level_from_twin(ladder[twin], level)
+                origins[level] = "preaggregated_rollup"
+        made = [lv for lv in cfg.QL_LABEL_LEVELS if lv in ladder]
+        if made:
+            logger.info(
+                "Project %s week %s: no label source_grain declared - label ladder %s written "
+                "as the degenerate label=NULL cut of the standard levels",
+                project_id, data_week_str, made,
+            )
+
+    # Degenerate "stream" (2026-09): every project carries a ql-stream table. A module
+    # that knows its rating queues declares "stream" itself (handled in the loop above);
+    # otherwise the table is the queue-less cut of the produced "objective" rows - one
+    # row per PO with rating_queue_id/rating_queue_name NULL and every measure copied
+    # verbatim. This is NOT a rollup (nothing is summed or recomputed): it is the exact
+    # output level_stream.sql produces for an eval project whose transformer emits no
+    # rating queue (its GROUP BY collapses the NULL queue into a single group per PO),
+    # reproduced here so the SQL and PREAGGREGATED paths give consumers the same table
+    # set. It needs "objective" - declared or rolled up - to exist for this item.
+    if "stream" not in ladder and "objective" in ladder:
+        ladder["stream"] = derive_stream_from_objective(ladder["objective"])
+        origins["stream"] = "preaggregated_rollup"
+        logger.info(
+            "Project %s week %s: 'stream' not declared - written as the queue-less "
+            "(rating_queue_name NULL) cut of 'objective' (%d row(s))",
+            project_id, data_week_str, len(ladder["stream"]),
         )
 
     # Declared-"project"-grain backfill: a reshape module that declares "project" as its
@@ -569,6 +745,45 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
 def _first_notna(series):
     notna = series.dropna()
     return notna.iloc[0] if len(notna) else pd.NA
+
+
+def derive_label_level_from_twin(twin_df, level):
+    """The degenerate label-ladder table for a PREAGGREGATED project whose source has no
+    label dimension: one row per row of the standard twin level (cfg.QL_LABEL_TWIN), with
+    `label` NULL, jobs_total/jobs_correct nulled (label-ladder rule), the target panel
+    dropped and every other column - the metric panel included - copied VERBATIM. The
+    panel is deliberately not recomputed: with a single NULL label per group the label
+    row IS the twin row, and recomputing it under the label-only rule would turn a
+    job-grain-only source's (Teapot, Stonecoal) score into NULL for no gain. Projected
+    onto LEVEL_COLUMN_ORDER[level]; columns write_ql_table injects are stripped, since
+    the caller re-injects them. Pure function; also used by utils/ql_backfill_label_ladder.py."""
+    if level not in cfg.QL_LABEL_LEVELS:
+        raise ValueError(f"derive_label_level_from_twin: '{level}' is not a label-ladder level")
+    out = twin_df.copy()
+    out = out.drop(columns=[c for c in ("project_name", "segment_name", "data_origin") if c in out.columns])
+    out["label"] = pd.NA
+    for col in LABEL_LADDER_NULL_COLUMNS:
+        out[col] = np.nan
+    return out.reindex(columns=list(LEVEL_COLUMN_ORDER[level])).reset_index(drop=True)
+
+
+def derive_stream_from_objective(objective_df):
+    """The degenerate, queue-less ql-stream table for an "objective" table whose source
+    has no rating-queue signal: one row per objective row, `rating_queue_id` /
+    `rating_queue_name` NULL, every other column copied as-is, projected onto
+    level_stream.sql's exact column set and order (drops "objective"-only columns such
+    as `rating_queues_distinct`; any stream column the objective frame lacks lands as an
+    explicit NA). No measure is recomputed - with a single NULL queue per PO the (queue,
+    PO) group IS the PO group, so this equals what level_stream.sql returns for an eval
+    project with no queue data. Pure function; also used by utils/ql_backfill_stream.py
+    to fill historical weeks from their already-written ql-objective parquet. Columns
+    write_ql_table injects (project_name, segment_name, data_origin) are stripped if
+    present, since the caller re-injects them."""
+    out = objective_df.copy()
+    out = out.drop(columns=[c for c in ("project_name", "segment_name", "data_origin") if c in out.columns])
+    out["rating_queue_id"] = pd.NA
+    out["rating_queue_name"] = pd.NA
+    return out.reindex(columns=list(LEVEL_COLUMN_ORDER["stream"])).reset_index(drop=True)
 
 
 def _safe_ratio(num, den):
@@ -705,21 +920,28 @@ def _rollup(df, from_level, to_level, project_metadata):
     # --- distinct counters: exact where the identity column survives at from_level,
     #     summed-as-overestimate otherwise (contributor grain has no contributors_active
     #     column at all - it IS one row per contributor) ---
-    if to_level in ("objective", "workflow", "project"):
+    if to_level in ("objective", "workflow", "project", "objective_label", "workflow_label", "project_label"):
         if "rater_id" in df.columns:
             out["contributors_active"] = grouped["rater_id"].nunique()
         elif "contributors_active" in df.columns:
             out["contributors_active"] = grouped["contributors_active"].agg(lambda s: s.sum(min_count=1))
 
-    if to_level in ("workflow", "project") and "project_objective_id" in df.columns:
+    if to_level in ("workflow", "project", "workflow_label", "project_label") and "project_objective_id" in df.columns:
         out["objectives_distinct"] = grouped["project_objective_id"].nunique()
     elif "objectives_distinct" in df.columns:
         out["objectives_distinct"] = grouped["objectives_distinct"].agg(lambda s: s.sum(min_count=1))
 
-    if to_level == "project":
+    if to_level in ("project", "project_label"):
         # Guaranteed single-segment by the sibling guard the caller runs before writing
         # this level - literal 1, matching level_project.sql's COUNT(DISTINCT segment).
         out["segments_distinct"] = 1
+
+    if to_level in cfg.QL_LABEL_LEVELS:
+        # Label ladder rule: never a job counter (see LABEL_LADDER_NULL_COLUMNS). Nulled
+        # BEFORE the panel recompute so score_job has no input and accuracy falls to the
+        # label rule for every base, exactly like level_*_label.sql.
+        for col in LABEL_LADDER_NULL_COLUMNS:
+            out[col] = np.nan
 
     for col in SUMMABLE_DISTINCT_COUNTERS:
         if col in df.columns:
@@ -812,9 +1034,12 @@ def _rollup(df, from_level, to_level, project_metadata):
 
 def rollup_with_job_fallback(df, from_level, to_level, project_metadata):
     """`_rollup()` plus a job-based score/accuracy fallback, for reshape modules whose
-    source is job-grain only (jobs_total/jobs_correct populated, every label counter -
-    labels_*/weight_*/tp/fp/tn/fn - deliberately NA because the source has no per-label
-    breakdown and no confusion matrix).
+    source is job-grain only (jobs_total/jobs_correct populated, the weight counters -
+    weight_total/weight_correct - and the confusion matrix tp/fp/tn/fn deliberately NA
+    because the source has no per-label weights and no confusion matrix; labels_total/
+    labels_correct MAY be present as reconstructed counts, e.g. the Churchill modules'
+    one-label-per-question derivation - they don't feed the multi rule, which divides
+    weight_*, so they don't change what this fallback does).
 
     Why it exists: `_recompute_metric_panel()` is a strict Python mirror of the
     level_*.sql metric rule and must stay that way (a change there must be mirrored in
@@ -842,7 +1067,7 @@ def rollup_with_job_fallback(df, from_level, to_level, project_metadata):
 
     Intended to be called from generate_report() under the CASCADE_LEVELS_HANDLED
     protocol (module docstring above): `df` is the finest already-produced ladder
-    DataFrame, NOT raw source data. Do NOT use it for sources that do carry real label
+    DataFrame, NOT raw source data. Do NOT use it for sources that do carry real weight
     counters - there the generic `_rollup()` already produces the correct panel, and
     the fallback would only mask a genuine upstream data problem.
     """

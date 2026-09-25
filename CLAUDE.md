@@ -144,14 +144,50 @@ POs rollup (unlike `ql-workflow`) since PO is already the key — same shape as 
 target panel, just additionally scoped to one queue. It lives in `cfg.QL_SQL_ONLY_LEVELS`, deliberately
 excluded from `cfg.QL_LEVELS` (the chain `preaggregated_engine.build_ladder()` walks and generically
 rolls up) — not because PREAGGREGATED projects can never have queue data, but because the generic
-rollup can never derive "stream" for **any** engine (PO↔queue is many-to-many, not a coarsening). On
-the eval/SQL path it is always computed via `pipeline_lib/sql/levels/`; a PREAGGREGATED module MAY
-still **declare** "stream" directly through its own `source_grains` if its raw source happens to carry
-that grain — `build_ladder()` accepts a declared `QL_SQL_ONLY_LEVELS` member as-is
-(`data_origin="preaggregated"`), it just never derives or rolls up from one generically, and it never
-uses one as a rollup source for the standard chain either. `cfg.ALL_QL_LEVELS` =
+rollup can never derive a real per-queue split for **any** engine (PO↔queue is many-to-many, not a
+coarsening). On the eval/SQL path it is always computed via `pipeline_lib/sql/levels/`, and when the
+transformer emits no rating queue at all the rows simply carry `rating_queue_name` NULL (the GROUP BY
+collapses the NULL queue into one group per PO, so the table equals `ql-objective` plus two NULL queue
+columns — this is the case for about a third of live eval projects). **Every project has a `ql-stream`
+(2026-09)**: a PREAGGREGATED module MAY **declare** "stream" directly through its own `source_grains`
+if its raw source carries that grain — `build_ladder()` accepts a declared `QL_SQL_ONLY_LEVELS` member
+as-is (`data_origin="preaggregated"`), never derives or rolls up from one generically, and never uses
+one as a rollup source for the standard chain; when "stream" is NOT declared, `build_ladder()` writes
+the same degenerate queue-less cut the SQL path would (`derive_stream_from_objective()`: one row per
+produced `objective` row, `rating_queue_id`/`rating_queue_name` NULL, every measure copied verbatim —
+no summing, no recompute — `data_origin="preaggregated_rollup"`). `utils/ql_backfill_stream.py`
+creates the missing historical `ql-stream` files from the already-written `ql-objective` parquet the
+same way (dry-run by default, `--apply` to write). `cfg.ALL_QL_LEVELS` =
 `QL_LEVELS + QL_SQL_ONLY_LEVELS` is the validation domain for `source_grains` and what the SQL runner
 (`runner.IMPLEMENTED_LEVELS`, `ql_sync.PER_ITEM_LEVELS`) uses.
+
+**The label ladder** (2026-09, `cfg.QL_LABEL_LEVELS` = `contributor_label`/`objective_label`/
+`workflow_label`/`project_label`, file tags `ql-contributor-label`/`ql-objective-label`/
+`ql-workflow-label`/`ql-project-label`) is a second coarsening chain parallel to levels 3–6 with
+`label` added to every key — one row per (rater, label), (PO, label), (segment, label), (mercury
+project, label) — for projects that need per-label scores per rater/market (the Churchill
+double-review feeds, where every "question" is a label). `ql-label` (level 1, job×rater×label) is the
+shared base of both chains and is not repeated. Three rules, fixed by design and mirrored in
+`level_*_label.sql` and `preaggregated_engine`: **`jobs_total`/`jobs_correct` are always NULL** in
+these tables (a job spans several labels — summing a per-label job counter double counts; the columns
+are kept as typed NULLs so the column set stays parallel to the twin), so **`score` is label-based
+for every base** (the halo/audit `COALESCE(score_job, score_label)` collapses to `score_label`,
+`accuracy == score_label`); **no target panel** (targets are per-objective, never per-label); and the
+two chains never feed each other (standard levels are not collapsed from label ones, nor vice versa).
+SQL path: always computed from the fact, `ql-project-label` from the same cross-segment union as
+`ql-project` (`cfg.QL_PROJECT_GRAIN_LEVELS` = both mercury-grain levels; `write_ql_table` treats them
+alike — mercury owner folder, no `segment_name`). PREAGGREGATED path: `build_ladder()` walks the label
+chain with the same rules as the standard one (declared grain wins, `CASCADE_LEVELS_HANDLED` offer,
+generic `_rollup()` — label→objective→workflow→project IS a real coarsening, unlike stream); a module
+that declares **no** label grain gets the degenerate `label` NULL copy of each standard level it
+produced (`derive_label_level_from_twin()`, `cfg.QL_LABEL_TWIN`, panel copied verbatim, origin
+`preaggregated_rollup`) so every project carries the same table set; a module that declares **any**
+label grain gets no degenerate rows (finer undeclared label levels stay absent). The three Churchill
+modules declare `contributor_label` (daily rater×question rates) and `project_label` (weekly
+per-question totals) — same files as `contributor`/`project`, so the DSL `source_grains` lists them
+with the same `file_pattern` — with `weight_* == labels_*` (weight 1 per question) so the base-multi
+rule works natively on this chain, no job fallback. Backfill: `utils/ql_backfill_label_ladder.py`
+(SQL for eval owners, degenerate for PREAGGREGATED ones; dry-run default).
 
 (A sibling table, `ql-queue` — keyed `(rating_queue_name, market)`, PO deliberately excluded and
 consolidated by market instead — existed from 2026-08 until it was removed once `ql-stream` was judged
@@ -193,8 +229,11 @@ The eval table is "level 0" of the ladder — the highest-granularity table, kep
 (`EVAL_PARQUET_DIR_PATH == QL_PARQUET_DIR_PATH`; the `*_ql-eval.parquet` / `*_ql-*.parquet` name patterns never
 collide in the globs). `<owner_id>` = `pipeline_project_id` for levels 0–5, `mercury_project_id` for
 `ql-project`. `ql-stream` writes into this same layout (`<owner>_<week>_ql-stream.parquet`/`.csv`,
-`<owner_id>` = `pipeline_project_id`); no current PREAGGREGATED project produces it, but a future one
-legitimately could via a direct `source_grains` declaration (see above).
+`<owner_id>` = `pipeline_project_id`) for every project: PREAGGREGATED ones get the queue-less cut of
+their `ql-objective` unless the module declares "stream" itself via `source_grains` (see above). The
+label ladder follows the same layout with tags `ql-contributor-label`/`ql-objective-label`/
+`ql-workflow-label` (`<owner_id>` = `pipeline_project_id`) and `ql-project-label` (`<owner_id>` =
+`mercury_project_id`, next to `ql-project`).
 
 **SQL templates** (`pipeline_lib/sql/levels/`): 4 per-base fact derivations (`fact_halo/multi/audit/
 ordm.sql` — consensus, dedup and scoring live HERE, once) + `fact_job.sql` (job grain; `jobs_total`
@@ -235,7 +274,7 @@ Routing in `dispatcher.py` via the DSL's `module` key:
   `module_config.source_grains[<level>].file_pattern` (fallback: the legacy key `aggregation_levels`,
   same shape — still what Teapot's masterfile row actually declares) and hands the data to the
   project's reshape module (in `project_transformers/`, contract `generate_report(level, combined_df,
-  weekdatestr, project_metadata)`). Every declared level MUST be one of `cfg.QL_LEVELS` — an unknown
+  weekdatestr, project_metadata)`). Every declared level MUST be one of `cfg.ALL_QL_LEVELS` (standard chain, `stream`, label ladder) — an unknown
   key is now a loud, item-failing `ValueError` (the old legacy-CSV fallback for non-QL keys is gone).
   The engine then cascades the declared level(s) up the rest of the ladder itself
   (`preaggregated_engine.build_ladder()`): a level coarser than what's declared is derived — first
@@ -244,7 +283,9 @@ Routing in `dispatcher.py` via the DSL's `module` key:
   the four `level_*.sql` templates — see the cross-reference comments in those files). **Job-grain-only
   `multi` trap**: `_recompute_metric_panel()` mirrors the SQL rule exactly, and for base multi/ordm that
   rule is label-based (`weight_correct/weight_total`) with NO job fallback — a source that only carries
-  job counters (all `labels_*`/`weight_*` NA) rolls up to `score`/`accuracy` NULL. The opt-in answer is
+  job counters (`weight_*` NA — `labels_total`/`labels_correct` may well be populated, as the Churchill
+  modules reconstruct them one-label-per-question since 2026-09, but the multi rule divides `weight_*`,
+  not `labels_*`) rolls up to `score`/`accuracy` NULL. The opt-in answer is
   `preaggregated_engine.rollup_with_job_fallback()` (generic `_rollup` + fill NULL `score`/`accuracy`
   with `jobs_correct/jobs_total`), called from `generate_report()` under `CASCADE_LEVELS_HANDLED` — the
   three Churchill modules do exactly this for `objective`/`workflow`; do NOT "fix" this by patching

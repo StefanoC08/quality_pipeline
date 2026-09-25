@@ -82,7 +82,26 @@ riquadro contraddice le sezioni successive, vale il riquadro.
     PREAGGREGATED non possa in linea di principio avere il dato per-queue: un modulo PREAGGREGATED può
     comunque **dichiarare** `"stream"` direttamente nel proprio `source_grains` se la sua fonte lo
     contiene già; `build_ladder()` accetta un livello `QL_SQL_ONLY_LEVELS` dichiarato così com'è, senza
-    mai derivarlo/rollarlo in automatico.
+    mai rollarlo in automatico. Se non è dichiarato (2026-09), `ql-stream` viene comunque scritto come
+    taglio "senza coda" di `objective` (`rating_queue_name` NULL, una riga per PO, misure copiate
+    tali e quali — `derive_stream_from_objective()`): è la stessa tabella che `level_stream.sql`
+    produce per un progetto eval il cui transformer non emette alcuna coda, così ogni progetto ha
+    `ql-stream`. `utils/ql_backfill_stream.py` crea i file storici mancanti dal `ql-objective` già scritto.
+
+12. **Scala label parallela (2026-09)**: `ql-contributor-label`, `ql-objective-label`,
+    `ql-workflow-label`, `ql-project-label` (`cfg.QL_LABEL_LEVELS`) — i gemelli dei livelli 3–6 con
+    `label` in più nella chiave, nati per i progetti Churchill (ogni "domanda" della double review è
+    una label) che devono esporre score per label per rater/market. `ql-label` (livello 1) è la base
+    comune delle due scale. Regole fissate: `jobs_total`/`jobs_correct` sempre NULL (un job copre più
+    label, sommarli per label conterebbe doppio), quindi `score` label-based per ogni base e
+    `accuracy == score_label`; nessun target panel (il target è per objective, non per label); le due
+    scale non si alimentano a vicenda. Path SQL: `level_<gemello>_label.sql`, `ql-project-label`
+    dalla stessa union cross-segmento di `ql-project` (`cfg.QL_PROJECT_GRAIN_LEVELS`). Path
+    PREAGGREGATED: `build_ladder()` percorre la catena label con le stesse regole della standard
+    (label→objective→workflow→project è un vero coarsening, a differenza di stream); un modulo che
+    non dichiara nessun grain label ottiene copie degeneri (`label` NULL) dei livelli standard
+    (`derive_label_level_from_twin()`, `cfg.QL_LABEL_TWIN`), chi ne dichiara almeno uno ottiene la
+    catena reale. Backfill storico: `utils/ql_backfill_label_ladder.py`.
 
     (Una tabella sorella, `ql-queue` — chiave `(rating_queue_name, market)`, PO deliberatamente escluso
     e consolidato per market — è esistita dal 2026-08 fino alla sua rimozione, una volta giudicato che

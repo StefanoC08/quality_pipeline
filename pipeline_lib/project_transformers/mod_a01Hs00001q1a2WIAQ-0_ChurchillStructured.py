@@ -23,18 +23,21 @@ still the engine's own rollup, but through
 "multi" and the generic rollup's metric rule for that base (accuracy =
 weight_correct/weight_total, NO job-based fallback - the exact level_*.sql rule) would
 leave score/accuracy NULL at every derived level: this source carries job counts only,
-never label/weight counters. `smr-workflow` / `smr-rater-label` / `uqv2-quality-rater`
+never weight counters (labels_total/labels_correct ARE reconstructed, see below, but
+the multi rule divides weight_*, which stay NA). `smr-workflow` / `smr-rater-label` / `uqv2-quality-rater`
 (the pre-QL legacy levels) are gone with no replacement; `smr-rater-label` in
 particular is retired without a successor level.
 
 Limits inherent to this source (documented inline where each field is computed):
   - No job-id column: a real distinct-job count is not available, so `jobs_distinct`
     stays NA rather than being approximated by a review-instance count.
-  - No confusion matrix and no per-label breakdown: tp/fp/tn/fn and labels_* stay NA;
-    the only derivable figure is a job-grain "accuracy" == score, computed as the
-    jobs-weighted mean of the question agreement rates (precision/recall/f1/
-    exact_agreement/relative_agreement need a confusion matrix or label-level data this
-    source does not have, so they stay NA too).
+  - No confusion matrix: tp/fp/tn/fn, labels_exact/labels_relative and weight_* stay NA;
+    the only derivable figures are a job-grain "accuracy" == score, computed as the
+    jobs-weighted mean of the question agreement rates, and - reconstructed the same
+    way (2026-09) - `labels_total`/`labels_correct`, treating each question on a
+    double-reviewed job as one label (see `_label_counters`). precision/recall/f1/
+    exact_agreement/relative_agreement need a confusion matrix or exact/relative label
+    counters this source does not have, so they stay NA.
   - No queue signal in the data: `project_objective_id`/`project_objective_name` are
     resolved per rater via `objective_cache`'s waterfall with `rating_queue_name=None`
     (so the resolution rule is the project's `single_objective` shortcut or the rater's
@@ -117,6 +120,32 @@ def _mean_of_questions(row_like):
     return float(values.mean()) if values.notna().any() else float("nan")
 
 
+def _label_counters(row_like, jobs_total):
+    """(labels_total, labels_correct) reconstructed the same way `jobs_correct` is (2026-09).
+
+    Every question answered on a double-reviewed job is one "label": each
+    `question_<name>_agreement` rate is a per-label accuracy over the SAME denominator
+    (double_reviews), so labels_total = double_reviews x number of questions that carry
+    an agreement rate, and labels_correct = sum over those questions of
+    (agreement x double_reviews), rounded. These are derived counts, not raw ones - the
+    source has no per-question counters - and with every question present
+    labels_correct / labels_total == score exactly (the unweighted question mean).
+    `weight_total`/`weight_correct` deliberately stay NA: populating them would make the
+    engine's base-"multi" rule (weight_correct/weight_total) kick in and silently replace
+    the documented job-based score at the rolled-up levels; labels_* only feed
+    exact/relative agreement (NA here, no labels_exact/labels_relative) and the
+    additive counters consumers can sum."""
+    values = pd.to_numeric(
+        pd.Series({c: row_like[c] for c in QUESTION_AGREEMENT_COLUMNS}), errors="coerce"
+    ).dropna()
+    jobs_total = pd.to_numeric(jobs_total, errors="coerce")
+    if values.empty or pd.isna(jobs_total):
+        return np.nan, np.nan
+    labels_total = round(len(values) * float(jobs_total))
+    labels_correct = round(float(values.sum()) * float(jobs_total))
+    return labels_total, labels_correct
+
+
 def _aggregate_rater_stats(daily_df):
     """daily rater_stats has no weekly counterpart, so per reviewer: sum the daily
     review counts and take a jobs-weighted average of each day's agreement rate per
@@ -182,6 +211,7 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
         jobs_correct = (
             round(score * jobs_total) if pd.notna(score) and pd.notna(jobs_total) else np.nan
         )
+        labels_total, labels_correct = _label_counters(r, jobs_total)
 
         # No market/queue signal in this source - rating_queue_name=None routes the
         # waterfall straight to the project's single_objective shortcut or the rater's
@@ -207,8 +237,11 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
             "auditors_distinct": pd.NA,
             "audit_queues_distinct": pd.NA,
             "rating_queues_distinct": pd.NA,
-            "labels_total": pd.NA,
-            "labels_correct": pd.NA,
+            # Reconstructed from the question agreement rates (one label per question
+            # per double-reviewed job) - see _label_counters(). weight_* stay NA on
+            # purpose (same docstring).
+            "labels_total": labels_total,
+            "labels_correct": labels_correct,
             "tp": pd.NA, "fp": pd.NA, "tn": pd.NA, "fn": pd.NA,
             "labels_exact": pd.NA,
             "labels_relative": pd.NA,
@@ -254,6 +287,7 @@ def _generate_project(combined_df, weekdatestr, project_metadata):
     jobs_correct = (
         round(score * jobs_total) if pd.notna(score) and pd.notna(jobs_total) else np.nan
     )
+    labels_total, labels_correct = _label_counters(row, jobs_total)
 
     result = {
         "mercury_project_id": project_metadata["mercury_project_id"],
@@ -267,8 +301,9 @@ def _generate_project(combined_df, weekdatestr, project_metadata):
         "audit_queues_distinct": pd.NA,
         "rating_queues_distinct": pd.NA,
         "objectives_distinct": pd.NA,
-        "labels_total": pd.NA,
-        "labels_correct": pd.NA,
+        # Reconstructed from the question agreement rates - see _label_counters().
+        "labels_total": labels_total,
+        "labels_correct": labels_correct,
         "tp": pd.NA, "fp": pd.NA, "tn": pd.NA, "fn": pd.NA,
         "labels_exact": pd.NA,
         "labels_relative": pd.NA,
@@ -298,11 +333,150 @@ def _generate_project(combined_df, weekdatestr, project_metadata):
     return pd.DataFrame([result]).reindex(columns=PROJECT_COLUMNS)
 
 
+# ---------------------------------------------------------------------------------------
+# Label ladder (cfg.QL_LABEL_LEVELS, 2026-09): each "question" IS a label. The daily
+# rater_stats carry one agreement rate per (rater, question) and the weekly overall_stats
+# one per question - so this module declares "contributor_label" and "project_label" as
+# source grains (same files as "contributor"/"project"; the DSL's source_grains must
+# list them with the same file_pattern), and the engine rolls "objective_label" /
+# "workflow_label" up generically. Label-ladder rules: jobs_* always NA, no target panel,
+# score label-based. Here weight_* == labels_* (every question weighs 1), so the engine's
+# base-"multi" rule (weight_correct/weight_total) works natively at the rolled-up
+# levels - no job fallback needed on this chain.
+# ---------------------------------------------------------------------------------------
+
+def _label_name(question_column):
+    """'question_price_info_agreement' -> 'price_info'."""
+    name = question_column
+    if name.startswith("question_"):
+        name = name[len("question_"):]
+    if name.endswith("_agreement"):
+        name = name[: -len("_agreement")]
+    return name
+
+
+def _label_rows(row_like, jobs_total):
+    """One dict per question with an agreement rate on `row_like`: the reconstructed
+    per-label counters (labels_total = double_reviews, labels_correct = round(agreement x
+    double_reviews), weight_* identical) plus score == accuracy == the agreement rate
+    itself (the source truth; the counters are its integer reconstruction)."""
+    jobs_total = pd.to_numeric(jobs_total, errors="coerce")
+    rows = []
+    for col in QUESTION_AGREEMENT_COLUMNS:
+        rate = pd.to_numeric(row_like.get(col), errors="coerce")
+        if pd.isna(rate) or pd.isna(jobs_total):
+            continue
+        labels_total = round(float(jobs_total))
+        labels_correct = round(float(rate) * float(jobs_total))
+        rows.append({
+            "label": _label_name(col),
+            "labels_total": labels_total,
+            "labels_correct": labels_correct,
+            "weight_total": labels_total,
+            "weight_correct": labels_correct,
+            "score": float(rate),
+            "accuracy": float(rate),
+        })
+    return rows
+
+
+def _generate_contributor_label(combined_df, weekdatestr, project_metadata):
+    """ql-contributor-label: one row per (rater, question). Same source and the same
+    weekly aggregation as _generate_contributor (jobs-weighted mean of the daily rates);
+    objective/market resolved per rater exactly the same way."""
+    columns = list(preaggregated_engine.LEVEL_COLUMN_ORDER["contributor_label"])
+    project_id = project_metadata["project_id"]
+    identity = _identity_columns(weekdatestr, project_metadata)
+
+    rater_stats_agg = _aggregate_rater_stats(combined_df)
+    if rater_stats_agg.empty:
+        return pd.DataFrame(columns=columns)
+
+    resolver = objective_cache.get_resolver(project_id)
+    objective_to_market = objective_cache.lookup_market_objectives(project_id)
+
+    rows = []
+    for _, r in rater_stats_agg.iterrows():
+        rater_id = str(r["reviewer_id"])
+        obj_id, obj_name, _rule = resolver.resolve(rater_id, rating_queue_name=None)
+        for lr in _label_rows(r, r["double_reviews"]):
+            row = dict(identity)
+            row.update({
+                "rater_id": rater_id,
+                "project_objective_id": obj_id,
+                "project_objective_name": obj_name,
+                "market": objective_to_market.get(obj_id, pd.NA),
+                "market_overridden": False,
+                "jobs_distinct": pd.NA,
+                "auditors_distinct": pd.NA,
+                "audit_queues_distinct": pd.NA,
+                "rating_queues_distinct": pd.NA,
+                "tp": pd.NA, "fp": pd.NA, "tn": pd.NA, "fn": pd.NA,
+                "labels_exact": pd.NA,
+                "labels_relative": pd.NA,
+                "jobs_total": pd.NA,
+                "jobs_correct": pd.NA,
+                "precision": pd.NA,
+                "recall": pd.NA,
+                "f1": pd.NA,
+                "exact_agreement": pd.NA,
+                "relative_agreement": pd.NA,
+            })
+            row.update(lr)
+            rows.append(row)
+
+    return pd.DataFrame(rows).reindex(columns=columns)
+
+
+def _generate_project_label(combined_df, weekdatestr, project_metadata):
+    """ql-project-label: one row per question from the WEEKLY overall_stats row (same
+    precedence rule as _generate_project: last row wins). Single-segment project, so
+    segments_distinct is the literal 1 - the same guard that lets ql-project be written
+    here applies to ql-project-label."""
+    columns = list(preaggregated_engine.LEVEL_COLUMN_ORDER["project_label"])
+    if combined_df.empty:
+        return pd.DataFrame(columns=columns)
+
+    row = combined_df.iloc[-1]
+    rows = []
+    for lr in _label_rows(row, row.get("double_reviews")):
+        result = {
+            "mercury_project_id": project_metadata["mercury_project_id"],
+            "reporting_week": weekdatestr,
+            "segments_distinct": 1,
+            "contributors_active": pd.NA,
+            "jobs_distinct": pd.NA,
+            "auditors_distinct": pd.NA,
+            "audit_queues_distinct": pd.NA,
+            "rating_queues_distinct": pd.NA,
+            "objectives_distinct": pd.NA,
+            "tp": pd.NA, "fp": pd.NA, "tn": pd.NA, "fn": pd.NA,
+            "labels_exact": pd.NA,
+            "labels_relative": pd.NA,
+            "jobs_total": pd.NA,
+            "jobs_correct": pd.NA,
+            "precision": pd.NA,
+            "recall": pd.NA,
+            "f1": pd.NA,
+            "exact_agreement": pd.NA,
+            "relative_agreement": pd.NA,
+            "pipeline_base": project_metadata.get("project_base"),
+            "pipeline_metric": project_metadata.get("project_metric"),
+        }
+        result.update(lr)
+        rows.append(result)
+    return pd.DataFrame(rows).reindex(columns=columns)
+
+
 def generate_report(level, combined_df, weekdatestr, project_metadata):
     if level == "contributor":
         return _generate_contributor(combined_df, weekdatestr, project_metadata)
     if level == "project":
         return _generate_project(combined_df, weekdatestr, project_metadata)
+    if level == "contributor_label":
+        return _generate_contributor_label(combined_df, weekdatestr, project_metadata)
+    if level == "project_label":
+        return _generate_project_label(combined_df, weekdatestr, project_metadata)
     if level in CASCADE_LEVELS_HANDLED:
         # Cascade call, not a declared source grain: combined_df is the finest
         # already-produced ladder DataFrame (build_ladder walks the levels in order,
@@ -315,7 +489,8 @@ def generate_report(level, combined_df, weekdatestr, project_metadata):
         )
     raise NotImplementedError(
         f"AGGREGATE level '{level}' is not produced by this module for "
-        f"{project_metadata.get('project_id')}; only 'contributor' and 'project' are "
-        "source grains here - 'objective'/'workflow' are engine-derived (see "
-        "CASCADE_LEVELS_HANDLED above)."
+        f"{project_metadata.get('project_id')}; only 'contributor'/'project' and their "
+        "label twins 'contributor_label'/'project_label' are source grains here - "
+        "'objective'/'workflow' are engine-derived (see CASCADE_LEVELS_HANDLED above), "
+        "'objective_label'/'workflow_label' by the engine's generic label-chain rollup."
     )

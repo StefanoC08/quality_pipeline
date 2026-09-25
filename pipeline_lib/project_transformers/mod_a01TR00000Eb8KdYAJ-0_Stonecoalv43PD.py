@@ -175,8 +175,12 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
             # there is no separate audit-queue column in this source.
             "audit_queues_distinct": pd.NA,
             "rating_queues_distinct": g[WORKFLOW_COLUMN].nunique(),
-            "labels_total": pd.NA,
-            "labels_correct": pd.NA,
+            # One classification per job == one label (2026-09): labels_total is the
+            # confusion total and labels_correct = TP + TN, so labels_correct/labels_total
+            # is the very same accuracy as jobs_correct/jobs_total (both counters pairs
+            # are the confusion matrix read two ways; no separate per-label data exists).
+            "labels_total": confusion_total,
+            "labels_correct": jobs_correct,
             "tp": tp, "fp": fp, "tn": tn, "fn": fn,
             "labels_exact": pd.NA,
             "labels_relative": pd.NA,

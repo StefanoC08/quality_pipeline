@@ -43,10 +43,11 @@ transformation_queue = TransformationQueueManager(cfg.QUEUE_TRANSFORMATION_FILE_
 # --- Setup Project List
 project_list_df = pu.load_project_info(cfg.PROJECT_INFO_FILE_PATH, active_only=False)
 
-# Levels written per item from its own parquet; 'project' is handled separately. Includes
-# cfg.QL_SQL_ONLY_LEVELS (e.g. "stream") - eval/SQL-path-only levels that are deliberately
-# absent from cfg.QL_LEVELS so PREAGGREGATED projects never cascade-derive them.
-PER_ITEM_LEVELS = tuple(level for level in cfg.ALL_QL_LEVELS if level != "project")
+# Levels written per item from its own parquet; the mercury-grain levels ("project" and
+# its label twin "project_label", cfg.QL_PROJECT_GRAIN_LEVELS) are handled separately
+# below from the union of every sibling segment. Includes cfg.QL_SQL_ONLY_LEVELS (e.g.
+# "stream") and the label ladder (cfg.QL_LABEL_LEVELS) - see config.py.
+PER_ITEM_LEVELS = tuple(level for level in cfg.ALL_QL_LEVELS if level not in cfg.QL_PROJECT_GRAIN_LEVELS)
 
 
 def mercury_id_of(project_id: str) -> str:
@@ -101,12 +102,25 @@ def _resolve_project_name(mercury_id: str, masterfile_row) -> object:
     return pd.NA
 
 
+def level_tag(level: str) -> str:
+    """File tag of a QL level: `ql-<level>` with underscores turned into hyphens, so the
+    label ladder's `contributor_label` lands as `ql-contributor-label` (hyphenated like
+    every other tag) rather than a mixed `ql-contributor_label`. The single source of
+    truth for the filename convention documented in CLAUDE.md's output layout."""
+    return "ql-" + level.replace("_", "-")
+
+
+def ql_table_basename(owner_id: str, week_str: str, level: str) -> str:
+    return f"{owner_id}_{week_str}_{level_tag(level)}"
+
+
 def write_ql_table(df: pd.DataFrame, owner_id: str, week_str: str, level: str, data_origin: str = "eval") -> None:
     """Dual write: Data_Tables/parquet/... and Data_Tables/csv/... with identical names.
 
-    Also injects project_name (and, for levels 1-5, segment_name) right after the id
-    column - resolved at QL time from the registry/Mode cache, never frozen into the
-    eval rows (see module docstring).
+    Also injects project_name (and, for every level except the mercury-grain ones in
+    cfg.QL_PROJECT_GRAIN_LEVELS - "project"/"project_label" - segment_name) right after
+    the id column - resolved at QL time from the registry/Mode cache, never frozen into
+    the eval rows (see module docstring).
 
     `data_origin` (levels 1-6 only) is appended as the LAST column, after
     pipeline_metric: "eval" for the SQL/DuckDB derivation path (the default - the sole
@@ -121,7 +135,7 @@ def write_ql_table(df: pd.DataFrame, owner_id: str, week_str: str, level: str, d
             "column - overwriting with '%s'", owner_id, week_str, level, data_origin,
         )
     df["data_origin"] = data_origin
-    if level == "project":
+    if level in cfg.QL_PROJECT_GRAIN_LEVELS:
         id_col = "mercury_project_id"
         row = _masterfile_row("mercury_project_id", owner_id)
         if row is None:
@@ -152,7 +166,7 @@ def write_ql_table(df: pd.DataFrame, owner_id: str, week_str: str, level: str, d
     for offset, (col, value) in enumerate(extra_cols.items()):
         df.insert(insert_at + offset, col, value)
 
-    filename = f"{owner_id}_{week_str}_ql-{level}"
+    filename = ql_table_basename(owner_id, week_str, level)
 
     parquet_dir = os.path.join(cfg.QL_PARQUET_DIR_PATH, owner_id, week_str)
     os.makedirs(parquet_dir, exist_ok=True)
@@ -194,17 +208,20 @@ def process_ql_item(project_id: str, reporting_week) -> str:
             project_id, excluded, base,
         )
 
+    # "project" and its label-ladder twin "project_label" share the same cross-segment
+    # union and the same mercury-id owner folder.
     project_results = runner.run_levels(
         project_id,
         week_str,
         base,
         fallback_target=fallback_target,
-        levels=("project",),
+        levels=cfg.QL_PROJECT_GRAIN_LEVELS,
         input_globs=[runner.eval_glob(pid, week_str) for pid in same_base],
     )
     if project_results is not None:
         owner = mercury_id_of(project_id)
-        write_ql_table(project_results["project"], owner, week_str, "project")
+        for level in cfg.QL_PROJECT_GRAIN_LEVELS:
+            write_ql_table(project_results[level], owner, week_str, level)
 
     return "true"
 

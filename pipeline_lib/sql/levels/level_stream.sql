@@ -42,10 +42,16 @@
 --
 -- Reads temp tables `fact` and `fact_job`. Placeholders: {base}, {fallback_target}
 --
--- Cross-reference: no PREAGGREGATED mirror by default (cfg.QL_SQL_ONLY_LEVELS): a
--- PREAGGREGATED module MAY declare "stream" directly via source_grains if its raw
--- source happens to carry that grain; build_ladder() never derives/rolls up a
--- QL_SQL_ONLY_LEVELS member generically, for any engine.
+-- Cross-reference (PREAGGREGATED path): a module MAY declare "stream" directly via
+-- source_grains if its raw source carries that grain (written as-is); otherwise
+-- preaggregated_engine.build_ladder() writes the degenerate queue-less cut of its
+-- "objective" table via derive_stream_from_objective() (rating_queue_id/name NULL, one
+-- row per PO, measures copied verbatim) - which is exactly what THIS template returns
+-- when the fact carries no rating_queue_name at all (the NULL queue collapses into one
+-- group per PO, see the NULL-safe join note above). The generic _rollup() never
+-- derives a real per-queue split for any engine (PO<->queue is many-to-many).
+-- LEVEL_COLUMN_ORDER["stream"] in preaggregated_engine.py mirrors the final SELECT
+-- below column-for-column - keep them in sync.
 WITH label_side AS (
     SELECT
         ANY_VALUE(mercury_project_id) AS mercury_project_id,

@@ -82,25 +82,62 @@ QL_LEVELS = ("label", "job", "contributor", "objective", "workflow", "project")
 # "stream" (ql-stream) is a rollup by (rating_queue_name, project_objective_id), parallel
 # to "contributor"/"objective" rather than another rung between them, because
 # PO<->rating_queue is many-to-many, not hierarchical (see level_stream.sql). This is why
-# it is excluded from QL_LEVELS: the generic rollup in
-# preaggregated_engine.build_ladder() can never derive it (in either direction) for ANY
-# project, SQL or PREAGGREGATED - the limitation is topological, not "PREAGGREGATED has
-# no queue data". A PREAGGREGATED module MAY still declare "stream" directly via
-# source_grains if its raw source happens to carry that grain - build_ladder() picks up
-# a declared QL_SQL_ONLY_LEVELS member as-is (data_origin="preaggregated") but never uses
-# it as a rollup source/target for the standard chain. On the eval/SQL path it is always
-# derived (pipeline_lib/sql/levels/, ql_sync.py).
+# it is excluded from QL_LEVELS: the generic _rollup() in preaggregated_engine can never
+# derive a real per-queue split (in either direction) for ANY project, SQL or
+# PREAGGREGATED - the limitation is topological, not "PREAGGREGATED has no queue data".
+# A PREAGGREGATED module MAY declare "stream" directly via source_grains if its raw
+# source carries that grain - build_ladder() picks up a declared QL_SQL_ONLY_LEVELS
+# member as-is (data_origin="preaggregated") but never uses it as a rollup source/target
+# for the standard chain. When NOT declared, build_ladder() still writes ql-stream as the
+# degenerate queue-less cut of "objective" (rating_queue_* NULL, one row per PO, measures
+# copied verbatim - preaggregated_engine.derive_stream_from_objective(), 2026-09): the
+# same table level_stream.sql yields for an eval project with no queue signal, so every
+# project has a ql-stream. On the eval/SQL path it is always derived
+# (pipeline_lib/sql/levels/, ql_sync.py).
 #
 # (2026-08: the sibling "queue" level - keyed (rating_queue_name, market), PO excluded -
 # was removed once ql-stream covered the queue-drilldown need end to end; see git history
 # for level_queue.sql if that market-consolidated rollup is ever needed again.)
 QL_SQL_ONLY_LEVELS = ("stream",)
 
-# Every level valid on the eval/SQL path (QL_LEVELS plus the SQL-only additions above).
-# Use this, not QL_LEVELS, wherever "is this a real level the SQL runner can produce"
-# is the question (runner.py's IMPLEMENTED_LEVELS / unknown-level check, ql_sync.py's
-# PER_ITEM_LEVELS). preaggregated_engine.py must keep using QL_LEVELS, never this.
-ALL_QL_LEVELS = QL_LEVELS + QL_SQL_ONLY_LEVELS
+# The LABEL LADDER (2026-09): a second coarsening chain parallel to
+# contributor/objective/workflow/project with `label` added to every key (file tags
+# ql-contributor-label, ql-objective-label, ql-workflow-label, ql-project-label), for
+# projects that need per-label scores per rater/market (e.g. the Churchill double-review
+# feeds, where each "question" is a label). "label" itself (ql-label, job x rater x
+# label) is the shared base of BOTH chains and is not repeated here. Rules, fixed by
+# design: jobs_total/jobs_correct are always NULL in these tables (a job spans several
+# labels - summing per-label job counters would double count), so score is label-based
+# for every base; no target panel (targets are per-objective, not per-label).
+# label -> objective -> workflow -> project IS a genuine coarsening, so - unlike "stream"
+# - preaggregated_engine.build_ladder() rolls this chain up generically from whatever
+# label grain a module declares via source_grains; a module declaring NO label grain gets
+# degenerate label=NULL copies of its standard levels (QL_LABEL_TWIN, one per level), so
+# every project carries the same table set. Order = cascade order, finest first.
+QL_LABEL_LEVELS = ("contributor_label", "objective_label", "workflow_label", "project_label")
+
+# Label level -> its standard-chain twin (same key minus `label`): the source of the
+# degenerate label=NULL rows above, and the level whose column set each label level
+# mirrors (minus the target panel, plus `label`).
+QL_LABEL_TWIN = {
+    "contributor_label": "contributor",
+    "objective_label": "objective",
+    "workflow_label": "workflow",
+    "project_label": "project",
+}
+
+# Every level valid on the eval/SQL path (QL_LEVELS plus the SQL-only additions above
+# plus the label ladder). Use this, not QL_LEVELS, wherever "is this a real level the
+# SQL runner can produce" is the question (runner.py's IMPLEMENTED_LEVELS /
+# unknown-level check, ql_sync.py's PER_ITEM_LEVELS, the source_grains domain).
+# preaggregated_engine.py walks QL_LEVELS and QL_LABEL_LEVELS as two separate chains.
+ALL_QL_LEVELS = QL_LEVELS + QL_SQL_ONLY_LEVELS + QL_LABEL_LEVELS
+
+# Levels keyed by mercury_project_id (cross-segment) rather than pipeline_project_id:
+# owner folder = mercury id, no segment_name column, recomputed from every sibling
+# segment by ql_sync.process_ql_item (and written by the PREAGGREGATED engine only for
+# single-segment projects).
+QL_PROJECT_GRAIN_LEVELS = ("project", "project_label")
 
 # Eval table: the highest-granularity table of the ladder ("level 0"). Its parquet lives in
 # the same canonical branch as the ql-* tables (Data_Tables\parquet - the *_ql-eval.parquet

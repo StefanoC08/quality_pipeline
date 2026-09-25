@@ -333,8 +333,11 @@ def _generate_contributor(weekdatestr, project_metadata):
                 "auditors_distinct": r["auditors_distinct"],
                 "audit_queues_distinct": pd.NA,
                 "rating_queues_distinct": pd.NA,
-                "labels_total": pd.NA,
-                "labels_correct": pd.NA,
+                # One audit == one job with a single pass/fail outcome == one label
+                # (2026-09): labels_* mirror jobs_* so labels_correct/labels_total is the
+                # same pass rate as score/accuracy. No finer per-label data exists here.
+                "labels_total": r["jobs_total"],
+                "labels_correct": r["jobs_correct"],
                 "tp": pd.NA, "fp": pd.NA, "tn": pd.NA, "fn": pd.NA,
                 "labels_exact": pd.NA,
                 "labels_relative": pd.NA,
@@ -427,8 +430,9 @@ def _generate_objective(weekdatestr, project_metadata):
             "auditors_distinct": pd.NA,
             "audit_queues_distinct": pd.NA,
             "rating_queues_distinct": pd.NA,
-            "labels_total": pd.NA,
-            "labels_correct": pd.NA,
+            # One audit == one label - see _generate_contributor (2026-09).
+            "labels_total": stats["total_audits"],
+            "labels_correct": stats["audits_passed"],
             "tp": pd.NA, "fp": pd.NA, "tn": pd.NA, "fn": pd.NA,
             "labels_exact": pd.NA,
             "labels_relative": pd.NA,
