@@ -226,6 +226,19 @@ def process_ql_item(project_id: str, reporting_week) -> str:
     return "true"
 
 
+def _mark_ql_sync(item_id, value, project_id, reporting_week):
+    """mark_ql_sync() with a queue-file write failure logged instead of escaping the
+    ql_sync() loop: the item then simply keeps ql_sync="" and is retried next run."""
+    try:
+        transformation_queue.mark_ql_sync(item_id, value)
+    except Exception:
+        logger.exception(
+            "Failed to record ql_sync='%s' for item %s (%s %s) in the transformation queue",
+            value, item_id, project_id, reporting_week,
+        )
+        print(f"[ERROR] Failed to update the transformation queue for QL ID {item_id}")
+
+
 def ql_sync():
     total_items = transformation_queue.count(status="ql_sync_ready")
 
@@ -244,15 +257,22 @@ def ql_sync():
         reporting_week = item["data_week"]
         print(f"[{i+1}/{total_items}] QL ID {item_id}: {project_id} | {item['project_name']} // {reporting_week}")
 
+        # Per-item fault isolation: any exception from the derivation marks THIS item
+        # `failed` (full traceback in the shared log) and the loop continues - it never
+        # escapes and kills the run, leaving the rest of the queue unsynced.
         try:
             marker = process_ql_item(project_id, reporting_week)
         except Exception as e:
-            logger.error(f"QL sync failed for item {item_id} ({project_id} {reporting_week}): {e}", exc_info=True)
-            print(f"[ERROR] QL sync failed for item {item_id}: {e}")
-            transformation_queue.mark_ql_sync(item_id, "failed")
+            logger.exception(
+                "QL sync failed for item %s (project %s '%s', week %s) - marking it failed "
+                "and continuing with the next item",
+                item_id, project_id, item.get("project_name"), reporting_week,
+            )
+            print(f"[ERROR] QL sync failed for item {item_id}: {type(e).__name__}: {e}")
+            _mark_ql_sync(item_id, "failed", project_id, reporting_week)
             continue
 
-        transformation_queue.mark_ql_sync(item_id, marker)
+        _mark_ql_sync(item_id, marker, project_id, reporting_week)
         if marker == "true":
             success_count += 1
         else:

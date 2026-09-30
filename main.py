@@ -1,5 +1,12 @@
 import argparse
+import getpass
+import logging
+import os
+import platform
+import socket
+import subprocess
 import sys
+import time
 from pipeline_lib.logging_config import setup_logging
 import pipeline_lib.config as cfg
 import pipeline_lib.pipeline_utils as pu
@@ -54,6 +61,66 @@ def refresh_project_registry():
 
 # --- Setup loggers
 setup_logging()
+logger = logging.getLogger(__name__)
+
+# --- Crash visibility. The pipeline runs unattended under a scheduler whose stdout /
+# stderr nobody sees: the rotating pipeline.log is the only shared observability. Every
+# exception that escapes must therefore land there, not just on stderr.
+_default_excepthook = sys.excepthook
+
+
+def _log_uncaught_exception(exc_type, exc_value, exc_tb):
+    """sys.excepthook: log whatever escapes even outside main() (import-time errors after
+    logging setup, ...) to the shared log before the default hook prints it to stderr.
+    Skips exceptions main() already logged (flagged with `_pipeline_logged`) so a crash
+    isn't written twice, and Ctrl-C."""
+    already_logged = getattr(exc_value, "_pipeline_logged", False)
+    if not (issubclass(exc_type, KeyboardInterrupt) or already_logged):
+        logging.getLogger().critical(
+            "Uncaught exception - pipeline process terminating",
+            exc_info=(exc_type, exc_value, exc_tb),
+        )
+    _default_excepthook(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _log_uncaught_exception
+
+_REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+
+
+def _git(*git_args):
+    """Run a git command in the repo root; any failure (no git, not a repo, timeout, ...)
+    returns None and never raises - the banner must not be able to break a run."""
+    try:
+        proc = subprocess.run(
+            ["git", *git_args], cwd=_REPO_ROOT, capture_output=True, text=True, timeout=5,
+        )
+    except Exception:
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
+
+
+def _run_banner(args):
+    """Log ONE INFO line identifying this run: host, OS user, Python, repo commit and
+    whether the working tree is dirty, CLI flags. It goes to the log FILE on purpose: the
+    console prints are invisible on the scheduled runner, and the incident that motivated
+    this was a runner silently sitting on a stale commit for days."""
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = "unknown"
+    commit = _git("rev-parse", "--short", "HEAD") or "unknown"
+    status = _git("status", "--porcelain")
+    tree = "unknown" if status is None else ("dirty" if status else "clean")
+    flags = " ".join(sys.argv[1:]) or "(none)"
+    line = (
+        f"Run started | host={socket.gethostname()} user={user} "
+        f"python={platform.python_version()} pid={os.getpid()} "
+        f"commit={commit} tree={tree} mode={flags} cwd={os.getcwd()}"
+    )
+    logger.info(line)
+    print(f"[INFO] {line}")
+
 
 # --- Main function
 def main():
@@ -107,69 +174,111 @@ def main():
         parser.print_help()
         sys.exit(0)
 
+    print("QUALITY PIPELINE - Iteration Started")
+    logger.info("QUALITY PIPELINE - Iteration Started")
+    _run_banner(args)
+    started = time.monotonic()
+    mode = " ".join(sys.argv[1:])
+    stage = "startup"
+
     # Deferred stage imports: only reached once we know a real stage flag was passed, so
     # a bare `python main.py` / `--help` never loads the masterfile. rawdata_fetch,
     # transform_rawdata and ql_sync must be bound as module globals (not locals) because
     # refresh_project_registry() (module-level function below) reaches them by name.
     global rawdata_fetch, transform_rawdata, ql_sync_module
-    import pipeline_lib.rawdata_fetch as rawdata_fetch
-    import pipeline_lib.transform_rawdata as transform_rawdata
-    import pipeline_lib.ql_sync as ql_sync_module
-    from pipeline_lib.rawdata_fetch import generate_rawdata_snapshot, compare_rawdata_snapshots
-    from pipeline_lib.transform_rawdata import transform_enqueued_items
-    from pipeline_lib.ql_sync import ql_sync
 
-    print("QUALITY PIPELINE - Iteration Started")
+    # Everything from here on runs under one try/except: an uncaught exception is logged
+    # with its full traceback into the shared log (naming the stage) and then RE-RAISED,
+    # so the exit code stays non-zero and the scheduler still sees the failure. Nothing
+    # is swallowed here - this only makes the crash visible where someone can read it.
+    try:
+        stage = "import stage modules"
+        import pipeline_lib.rawdata_fetch as rawdata_fetch
+        import pipeline_lib.transform_rawdata as transform_rawdata
+        import pipeline_lib.ql_sync as ql_sync_module
+        from pipeline_lib.rawdata_fetch import generate_rawdata_snapshot, compare_rawdata_snapshots
+        from pipeline_lib.transform_rawdata import transform_enqueued_items
+        from pipeline_lib.ql_sync import ql_sync
 
-    if args.auto:
-        # Step 0: refresh project statuses from Mercury (via Mode). Deprecated projects
-        # get an end date and drop out of the registry, so they stop being synced and no
-        # further weekly raw folders are created. Non-fatal: with Mode or Excel COM
-        # unavailable the iteration continues on the current masterfile.
-        try:
-            sync_result = sync_project_statuses()
-            if sync_result.get("deprecated"):
-                refresh_project_registry()
-        except Exception as e:
-            print(f"[WARN] Project status sync failed - continuing with the current masterfile: {e}")
+        if args.auto:
+            # Step 0: refresh project statuses from Mercury (via Mode). Deprecated projects
+            # get an end date and drop out of the registry, so they stop being synced and no
+            # further weekly raw folders are created. Non-fatal: with Mode or Excel COM
+            # unavailable the iteration continues on the current masterfile.
+            stage = "project status sync"
+            try:
+                sync_result = sync_project_statuses()
+                if sync_result.get("deprecated"):
+                    refresh_project_registry()
+            except Exception as e:
+                print(f"[WARN] Project status sync failed - continuing with the current masterfile: {e}")
+                logger.exception("Project status sync failed - continuing with the current masterfile")
 
-        # Lookup caches: refreshed only on request (--refresh-cache) or standalone
-        # (--cache-sync). A normal iteration runs on the cached data - objective/market
-        # mappings are frozen into the parquet at transform time from whatever the cache
-        # holds now. Either way, ensure_local_cache() rebuilds the local sqlite mirror
-        # of the objective cache from the durable SharePoint CSVs first: the pipeline's
-        # runtime can be an ephemeral container, so the local mirror may not have
-        # survived since the last iteration even though nothing needs refreshing from Mode.
-        if args.refresh_cache:
+            # Lookup caches: refreshed only on request (--refresh-cache) or standalone
+            # (--cache-sync). A normal iteration runs on the cached data - objective/market
+            # mappings are frozen into the parquet at transform time from whatever the cache
+            # holds now. Either way, ensure_local_cache() rebuilds the local sqlite mirror
+            # of the objective cache from the durable SharePoint CSVs first: the pipeline's
+            # runtime can be an ephemeral container, so the local mirror may not have
+            # survived since the last iteration even though nothing needs refreshing from Mode.
+            stage = "cache sync" if args.refresh_cache else "ensure local cache"
+            if args.refresh_cache:
+                cache_sync()
+            else:
+                ensure_local_cache()
+                print_cache_age()
+
+            stage = "snapshot"
+            generate_rawdata_snapshot()
+            stage = "enqueue"
+            compare_rawdata_snapshots()
+            stage = "transform"
+            transform_success_count = transform_enqueued_items()
+            stage = "ql"
+            ql_success_count = ql_sync()
+            # A successful AGGREGATE transform writes its report CSVs without touching the QL
+            # stage, so transform successes alone also trigger the refresh.
+            stage = "pbi"
+            powerbi_refresh() if ql_success_count > 0 or transform_success_count > 0 else print("Power BI refresh skipped due to no QL updates.")
+            stage = "cleanup"
+            cleanup_snapshot_queue()
+        elif args.snapshot:
+            stage = "snapshot"
+            generate_rawdata_snapshot()
+        elif args.enqueue:
+            stage = "enqueue"
+            compare_rawdata_snapshots()
+        elif args.cache_sync:
+            stage = "cache sync"
             cache_sync()
-        else:
-            ensure_local_cache()
-            print_cache_age()
+        elif args.transform:
+            stage = "transform"
+            transform_enqueued_items()
+        elif args.ql:
+            stage = "ql"
+            ql_sync()
+        elif args.pbi:
+            stage = "pbi"
+            powerbi_refresh()
+        elif args.project_sync:
+            stage = "project status sync"
+            sync_project_statuses()
+    except Exception as e:
+        elapsed = time.monotonic() - started
+        logger.exception(
+            "Pipeline run crashed in stage '%s' (mode: %s) after %.1fs - %s: %s",
+            stage, mode, elapsed, type(e).__name__, e,
+        )
+        print(f"[ERROR] Pipeline run crashed in stage '{stage}': {type(e).__name__}: {e}")
+        try:
+            e._pipeline_logged = True   # tell the excepthook not to log the same traceback twice
+        except Exception:
+            pass
+        raise
 
-        generate_rawdata_snapshot()
-        compare_rawdata_snapshots()
-        transform_success_count = transform_enqueued_items()
-        ql_success_count = ql_sync()
-        # A successful AGGREGATE transform writes its report CSVs without touching the QL
-        # stage, so transform successes alone also trigger the refresh.
-        powerbi_refresh() if ql_success_count > 0 or transform_success_count > 0 else print("Power BI refresh skipped due to no QL updates.")
-        cleanup_snapshot_queue()
-    elif args.snapshot:
-        generate_rawdata_snapshot()
-    elif args.enqueue:
-        compare_rawdata_snapshots()
-    elif args.cache_sync:
-        cache_sync()
-    elif args.transform:
-        transform_enqueued_items()
-    elif args.ql:
-        ql_sync()
-    elif args.pbi:
-        powerbi_refresh()
-    elif args.project_sync:
-        sync_project_statuses()
-
+    elapsed = time.monotonic() - started
     print("QUALITY PIPELINE - Iteration Ended")
+    logger.info("QUALITY PIPELINE - Iteration Ended (%.1fs, mode: %s)", elapsed, mode)
 
 if __name__ == "__main__":
     main()

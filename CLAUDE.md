@@ -415,6 +415,18 @@ can process the same file twice. Don't run concurrent transforms against the sam
 **`FileLock` doesn't clean up on crash**: next run busy-waits the full 30s timeout; delete the stale
 `.lock` manually.
 
+**Unhandled exceptions never block the queue or hide in stderr (2026-09)**: `transform_enqueued_items()`
+and `ql_sync()` isolate every queue item — an exception escaping `process_item()`/`process_ql_item()`
+(or the queue-file write in `complete_transform`/`mark_ql_sync`) is logged with `logger.exception`
+(item id, project, week, filename) and the item is marked `failed` with
+`transform_error = unhandled_exception` (+ `exception_type`/`exception_message` in `transform_info`),
+while the loop continues; recover by re-enqueueing the item / `reset_ql_sync(item_ids=...)`. `main()`
+logs a run banner at every start (host, OS user, Python, git commit + `clean`/`dirty` tree, CLI flags —
+check it first when a runner looks stale), logs `Pipeline run crashed in stage '<stage>'` with the full
+traceback before re-raising (exit code stays non-zero for the scheduler), and installs `sys.excepthook`
+so even errors outside `main()` land in `Pipeline_State/logs/pipeline.log`. Console `print`s are
+invisible on the scheduled runner: anything an operator must see goes through `logger`.
+
 **`id_format_check()` rejects Excel-auto-formatted IDs**: any job/rater/auditor ID containing `e`/`E`
 (scientific notation) is discarded. Check raw exports if rows silently drop. All transformer modules
 run it through the shared `transformer_utils.apply_id_checks()`, which splits the drop into two

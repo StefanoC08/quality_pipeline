@@ -560,6 +560,17 @@ PIPELINE_ROOT_PATH/Pipeline_State/logs/pipeline.log
 
 - Rotating file handler: 10 MB max size, 5 backups.
 - Each module uses `logging.getLogger(__name__)`.
+- Every run starts with one banner line (`Run started | host=... user=... python=... commit=<git sha>
+  tree=clean|dirty mode=<CLI flags> ...`) and ends with `Iteration Ended (<elapsed>s)`. The scheduled
+  runner's stdout/stderr is not visible to anyone, so the log file is the only shared observability:
+  check the banner's `commit` first when a runner behaves like it is on stale code.
+- Crashes are always logged: `main()` writes `Pipeline run crashed in stage '<stage>'` with the full
+  traceback before re-raising (non-zero exit code preserved), and a `sys.excepthook` logs anything that
+  escapes outside `main()`.
+- Per-item fault isolation: an exception inside the transform of one queue item marks that item
+  `transform_status = failed` with `transform_error = unhandled_exception` (plus `exception_type` /
+  `exception_message` in `transform_info`) and the loop continues; the same holds for the QL stage
+  (`ql_sync = failed`). One bad item never blocks the rest of the queue or the downstream stages.
 
 Per-file ingestion reports (plain text) are written next to each raw file:
 

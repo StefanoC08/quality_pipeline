@@ -623,15 +623,18 @@ def process_item(item):
     raw_filename = item["filename"]
 
     project_metadata = pu.get_project_metadata(project_id, project_list_df)
-    project_name = project_metadata["project_name"]
 
     process_item_dict = {}
-    # Check if metadata is provided
+    # Check if metadata is provided. get_project_metadata() returns None when the project
+    # is missing from the masterfile (e.g. deprecated while its items were still enqueued),
+    # so this guard has to run BEFORE any subscript on the result - it used to come after
+    # `project_metadata["project_name"]` and was therefore unreachable (TypeError first).
     if not project_metadata or not isinstance(project_metadata, dict):
         logger.error(f"Invalid metadata provided for file: {raw_filename}")
         print(f"[ERROR] Invalid metadata provided for file: {raw_filename}")
         process_item_dict["transform_info"] = {"transform_error": "no_metadata_provided"}
         return False, process_item_dict
+    project_name = project_metadata["project_name"]
 
     # PREAGGREGATED projects have no granular data and never produce eval parquet -
     # they're handled entirely by preaggregated_engine, which re-globs the weekly raw
@@ -725,6 +728,8 @@ def transform_enqueued_items():
     # decoupled from the pipeline run (main.py --cache-sync / --auto --refresh-cache).
 
     success_count = 0
+    failed_count = 0
+    queue_write_failures = 0
 
     for i in range(total_enqueued):
         enqueued_item = transformation_queue.pop()
@@ -737,13 +742,37 @@ def transform_enqueued_items():
         print(f"[{i+1}/{total_enqueued}] Processing ItemID {enqueued_item_id} | {enqueued_item['project_id']} | {enqueued_item['project_name']} | WE {enqueued_item['data_week']}")
 
         # START PROCESSING ENQUEUED ITEM
-        result, process_dict = process_item(enqueued_item)
+        # Per-item fault isolation: an exception escaping process_item() must never leave
+        # this loop - it would kill the run, leave every remaining item `enqueued` forever
+        # and skip the QL / Power BI stages, with the traceback only on the runner's
+        # stderr (which nobody sees). Log it with the full traceback into the shared log
+        # and turn it into an ordinary failed result, so the item is marked `failed`
+        # below (transform_error = unhandled_exception) and the loop moves on.
+        try:
+            result, process_dict = process_item(enqueued_item)
+        except Exception as e:
+            logger.exception(
+                "Unhandled exception processing item %s (project %s '%s', week %s, file %s) "
+                "- marking it failed and continuing with the next item",
+                enqueued_item_id, enqueued_item.get("project_id"), enqueued_item.get("project_name"),
+                enqueued_item.get("data_week"), enqueued_item.get("filename"),
+            )
+            print(f"[ERROR] Unhandled exception processing ItemID {enqueued_item_id}: {type(e).__name__}: {e}")
+            result = False
+            process_dict = {
+                "transform_info": {
+                    "transform_error": "unhandled_exception",
+                    "exception_type": type(e).__name__,
+                    "exception_message": str(e)[:500],
+                }
+            }
 
         output_filenames    = process_dict.get("output_filenames", "")
         content_weeks       = process_dict.get("content_weeks", "")
         ql_sync             = process_dict.get("ql_sync", None)
 
-        transform_info      = process_dict.get("transform_info", {})
+        # `or {}`: process_item() may hand back transform_info=None on some failure paths.
+        transform_info      = process_dict.get("transform_info") or {}
         transform_error     = transform_info.get("transform_error", {})
 
 
@@ -754,8 +783,9 @@ def transform_enqueued_items():
             logger.info(f"Processed and saved: {output_filenames} - Content Weeks: {content_weeks}")
         else:
             transform_result = "failed"
+            failed_count += 1
             print(f"Transformation failed: {transform_error}")
-            logger.error(f"Failed to process: {enqueued_item['filename']}")
+            logger.error(f"Failed to process: {enqueued_item['filename']} ({transform_error})")
 
         # Enqueue
         # transform_info's own "etl" sub-dict still carries objective_resolution_detail
@@ -777,11 +807,26 @@ def transform_enqueued_items():
         }
         if ql_sync:
             updates["ql_sync"] = ql_sync
-        transformation_queue.complete_transform(enqueued_item_id, transform_result, updates)
+        try:
+            transformation_queue.complete_transform(enqueued_item_id, transform_result, updates)
+        except Exception:
+            # A queue-file write failure must not take the run down silently either. The
+            # item keeps its `enqueued` status and is simply retried on the next run.
+            queue_write_failures += 1
+            logger.exception(
+                "Failed to record transform result '%s' for item %s in the transformation queue",
+                transform_result, enqueued_item_id,
+            )
+            print(f"[ERROR] Failed to update the transformation queue for ItemID {enqueued_item_id}")
 
         # END PROCESSING ENQUEUED ITEM
 
-    #print(f"[INFO] Transformation complete")
-    logger.info(f"Transformation complete")
+    summary = (
+        f"Transformation complete: {success_count + failed_count}/{total_enqueued} items processed "
+        f"- {success_count} transformed, {failed_count} failed"
+        + (f", {queue_write_failures} queue update(s) failed" if queue_write_failures else "")
+    )
+    print(f"[INFO] {summary}")
+    logger.info(summary)
 
     return success_count
