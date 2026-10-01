@@ -8,6 +8,11 @@
 -- mean the same): the cache normalises everything to 0-1 (_normalise_target divides
 -- values > 1 by 100).
 --
+-- Deliberately NO po_status filter (2026-10): the row is already per objective, so a
+-- status ranking has nothing to rank here, and an eval row frozen on a now-Closed
+-- objective must still find that objective's target. Status preference lives in the
+-- resolver (objective_cache.PO_STATUS_RANK), not in which targets exist.
+--
 -- Must return (exact lowercase aliases):
 --   mercury_project_id, project_objective_id, target
 SELECT

@@ -10,13 +10,20 @@
 -- Source: Mercury project workstreams delivered on SRT - client_workstream_identifier
 -- is the SRT rating queue name.
 --
+-- po_status is carried (not filtered on): a queue name shared by several objectives
+-- is narrowed by the resolver to the Open/Paused ones as a last tie-break
+-- (objective_cache.PO_STATUS_RANK). Silver project_objective_sl has the same po_status
+-- column as the gold dim.
+--
 -- Must return (exact lowercase aliases):
---   mercury_project_id, rating_queue_name, project_objective_id, project_objective_name
+--   mercury_project_id, rating_queue_name, project_objective_id, project_objective_name,
+--   po_status
 SELECT DISTINCT
     po.project_sf_id                 AS mercury_project_id,
     pws.client_workstream_identifier AS rating_queue_name,
     pws.project_objective_sf_id      AS project_objective_id,
-    po.po_long_name                  AS project_objective_name
+    po.po_long_name                  AS project_objective_name,
+    po.po_status                     AS po_status
 
 FROM core_prd.mercury_salesforce_silver.project_workstream_sl pws
 JOIN core_prd.mercury_salesforce_silver.project_objective_sl po

@@ -11,20 +11,23 @@
 -- two objectives of the same project CAN legitimately share a market (e.g. a rubric
 -- split leaves an old generic objective and a new granular one for the same
 -- language/country both active at once). Callers that already know the objective_id
--- resolve its market directly (no ambiguity); `last_modified_date_utc` is carried
--- through only for the rare reverse direction (market -> objective, for aggregated
--- sources with no other identity signal - see
--- objective_cache.lookup_objective_for_market), which has no way to disambiguate a
--- shared market except "most recently modified wins".
+-- resolve its market directly (no ambiguity); `po_status` and `last_modified_date_utc`
+-- are carried through only for the rare reverse direction (market -> objective, for
+-- aggregated sources with no other identity signal - see
+-- objective_cache.lookup_objective_for_market), which disambiguates a shared market by
+-- status rank first (Open > Paused > Hidden > Draft > Closed,
+-- objective_cache.PO_STATUS_RANK) and "most recently modified wins" within a tier.
+-- No status filter: a Closed objective still has to resolve its own market.
 --
 -- Must return (exact lowercase aliases):
 --   mercury_project_id, market, project_objective_id, project_objective_name,
---   last_modified_date_utc
+--   po_status, last_modified_date_utc
 WITH mapped AS (
     SELECT
         po.project_sf_id AS mercury_project_id,
         po.sf_id         AS project_objective_id,
         po.po_long_name  AS project_objective_name,
+        po.po_status     AS po_status,
         po.last_modified_date_utc,
         CASE po.language
             WHEN 'English' THEN 'EN'
@@ -167,6 +170,7 @@ SELECT
     concat(lang2, '-', country2) AS market,
     project_objective_id,
     project_objective_name,
+    po_status,
     last_modified_date_utc
 FROM mapped
 WHERE lang2 IS NOT NULL AND country2 IS NOT NULL

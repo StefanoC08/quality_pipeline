@@ -349,11 +349,22 @@ derives the mercury id (`_mercury_of`). 6 of the 7 Mode queries are real and val
 `quality_flow.best_cp_sl`, quality targets from `dtl_project_objective_target`, plus queue→objective
 and objective→market); the 7th (`project_registry.sql`, project→display name/codename) is real SQL but
 its `project_name` column alias is unvalidated (see above). Contributor resolution is the **`ObjectiveResolver`
-black box** — input `(project, rater_id, queue_name)`, waterfall `queue → single_objective →
-contributor → unmapped_*` — fast (per-project dicts loaded once + memoisation, ~700k res/sec, zero SQL
-per row) and transparent (each resolution names its rule; `objective_rule_<rule>` counters land in the
-ingestion report). Resolver instances are cached per (project, db-mtime), so a cache refresh
-invalidates them automatically. **The Mode queries live in `pipeline_lib/sql/mode/`** (one `.sql` per
+black box** — input `(project, rater_id, queue_name)`, contributor-first waterfall `contributor →
+contributor_queue → queue → single_objective → unmapped_*` — fast (per-project dicts loaded once +
+memoisation, ~700k res/sec, zero SQL per row) and transparent (each resolution names its rule;
+`objective_rule_<rule>` counters land in the ingestion report). Resolver instances are cached per
+(project, db-mtime), so a cache refresh invalidates them automatically. **`po_status` is a tie-break,
+never a filter (2026-10)**: the four objective-listing queries carry Mercury's `po_status`, and
+`PO_STATUS_RANK` (Open > Paused > Hidden > Draft > Closed, unknown last) narrows an otherwise
+ambiguous candidate set as the LAST step of each branch (`contributor_status`,
+`contributor_queue_status`, `queue_status`), plus `single_live_objective` (exactly one
+Open/Paused/Hidden objective when the registry has several — the whole live class, not the best tier).
+The market→objective lookup orders by the same rank before recency (`status_rank`). A hard
+Open/Paused filter was rejected with data: on the account "Open" has 16 objectives, "Hidden" is how
+many Falcon projects run, and 10 of 28 live projects have only Hidden/Closed objectives. No cache
+table drops objectives by status — `objective_target.sql` in particular stays status-agnostic, since a
+frozen Closed objective must still find its target. Old CSVs/mirrors without the column keep working
+status-blind (`_table_has_column` probe). **The Mode queries live in `pipeline_lib/sql/mode/`** (one `.sql` per
 cache table, alias contract documented in its README); a query still containing the `<<FILL IN>>`
 marker is skipped with a warning and its table built empty (rows then resolve UNMAPPED) — no code
 change is needed when dropping in new SQL. DataFrame helpers

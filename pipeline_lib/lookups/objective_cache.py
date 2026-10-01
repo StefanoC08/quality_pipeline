@@ -18,11 +18,16 @@ Seven mappings, all sourced from Mode Analytics:
 Contributor resolution is NOT a single lookup but a waterfall, encapsulated by
 ObjectiveResolver (the black box): input (project_id, rater_id, rating_queue_name),
 output (objective_id, objective_name, rule) where `rule` names the step that decided:
-contributor -> contributor_queue -> queue -> single_objective -> unmapped_*. The
-contributor's own (project-scoped) assignment is ground truth and is checked first;
-queue only disambiguates a contributor with more than one assignment in this project, or
-substitutes for an unknown/unassigned contributor - it never overrides an unambiguous
-contributor match. Fast (per-project dicts loaded once, memoised resolutions) and
+contributor -> contributor_queue -> queue -> single_objective -> unmapped_*, each of the
+ambiguous branches getting a final `*_status` tie-break (prefer the objective whose
+po_status ranks best: Open > Paused > Hidden > Draft > Closed - PO_STATUS_RANK) plus a
+`single_live_objective` shortcut (exactly one Open/Paused/Hidden objective in the
+registry). The contributor's own (project-scoped) assignment is ground truth and is
+checked first; queue only disambiguates a contributor with more than one assignment in
+this project, or substitutes for an unknown/unassigned contributor - it never overrides
+an unambiguous contributor match; status is only ever the LAST tie-break and never
+filters anything (no cache table drops objectives by status - see the 2026-10 note on
+PO_STATUS_RANK). Fast (per-project dicts loaded once, memoised resolutions) and
 transparent (rule counts flow into ingestion reports).
 
 Design notes (see docs/project-objective-plan.md):
@@ -120,7 +125,7 @@ class CacheSpec:
 SPEC_PROJECT_OBJECTIVE = CacheSpec(
     name="project -> objectives (registry)",
     table="project_objective",
-    columns=("mercury_project_id", "project_objective_id", "project_objective_name"),
+    columns=("mercury_project_id", "project_objective_id", "project_objective_name", "po_status"),
     key_columns=("mercury_project_id", "project_objective_id"),
     query_index=0,
     sql_file="project_objective.sql",
@@ -138,7 +143,7 @@ SPEC_SRT_CTA = CacheSpec(
 SPEC_CTA_OBJECTIVE = CacheSpec(
     name="cta -> objective assignments",
     table="cta_objective",
-    columns=("cta_id", "mercury_project_id", "project_objective_id", "project_objective_name"),
+    columns=("cta_id", "mercury_project_id", "project_objective_id", "project_objective_name", "po_status"),
     key_columns=("cta_id", "mercury_project_id", "project_objective_id"),
     query_index=2,
     sql_file="cta_objective.sql",
@@ -147,7 +152,10 @@ SPEC_CTA_OBJECTIVE = CacheSpec(
 SPEC_QUEUE = CacheSpec(
     name="rating queue -> objective",
     table="queue_objective",
-    columns=("mercury_project_id", "rating_queue_name", "project_objective_id", "project_objective_name"),
+    columns=(
+        "mercury_project_id", "rating_queue_name", "project_objective_id", "project_objective_name",
+        "po_status",
+    ),
     # NOT unique on (mercury_project_id, rating_queue_name): the same queue name can be
     # shared by more than one objective (see queue_objective.sql) - the resolver handles
     # ambiguity, same as cta_objective.
@@ -161,7 +169,7 @@ SPEC_MARKET = CacheSpec(
     table="market_objective",
     columns=(
         "mercury_project_id", "market", "project_objective_id", "project_objective_name",
-        "last_modified_date_utc",
+        "po_status", "last_modified_date_utc",
     ),
     key_columns=("mercury_project_id", "project_objective_id"),
     query_index=4,
@@ -191,6 +199,52 @@ SPECS = (
     SPEC_PROJECT_OBJECTIVE, SPEC_SRT_CTA, SPEC_CTA_OBJECTIVE, SPEC_QUEUE, SPEC_MARKET,
     SPEC_TARGET, SPEC_PROJECT_REGISTRY,
 )
+
+
+# ── Objective status preference ─────────────────────────────────────────────
+#
+# Mercury's dim_project_objective.po_status, ranked (lower = preferred). Used ONLY as
+# the last tie-break of the resolution waterfall and of the market -> objective
+# lookup, never as a filter: no cache table drops objectives by status. A hard
+# Open/Paused filter was considered and rejected (2026-10) because on the Appen
+# account "Open" is nearly empty (16 objectives in 4 projects), "Paused" is the
+# de-facto active status (326) and "Hidden" (324) is how many Falcon projects run -
+# 10 of the 28 live masterfile projects have ONLY Hidden/Closed objectives, so a filter
+# would have sent all their rows to UNMAPPED. Any status outside this map (or NULL,
+# e.g. a cache CSV written before po_status existed) ranks last and ties with its
+# peers, so a cache without statuses behaves exactly like before this tie-break.
+PO_STATUS_RANK: dict = {"Open": 0, "Paused": 1, "Hidden": 2, "Draft": 3, "Closed": 4}
+_PO_STATUS_UNKNOWN_RANK = len(PO_STATUS_RANK)
+
+# The statuses an objective can have while still receiving work: what the
+# `single_live_objective` shortcut counts. Deliberately the whole live class, not the
+# best tier alone - a project with one Paused and four Hidden objectives has five
+# candidates for an otherwise-unresolvable row, not one.
+PO_LIVE_STATUSES: frozenset = frozenset({"Open", "Paused", "Hidden"})
+
+
+def po_status_rank(status) -> int:
+    if status is None or (isinstance(status, float) and pd.isna(status)):
+        return _PO_STATUS_UNKNOWN_RANK
+    return PO_STATUS_RANK.get(str(status).strip().capitalize(), _PO_STATUS_UNKNOWN_RANK)
+
+
+def narrow_by_status(candidates: set, status_of: dict) -> set:
+    """The subset of (objective_id, objective_name) candidates whose po_status ranks
+    best (PO_STATUS_RANK). Unknown/NULL statuses rank last together, so a set with no
+    status information comes back unchanged - this only ever shrinks a set when the
+    statuses genuinely differ."""
+    if len(candidates) <= 1:
+        return candidates
+    ranked = {c: po_status_rank(status_of.get(c[0])) for c in candidates}
+    best = min(ranked.values())
+    return {c for c, r in ranked.items() if r == best}
+
+
+def _po_status_order_sql(column: str = "po_status") -> str:
+    """SQLite ORDER BY expression implementing PO_STATUS_RANK over `column`."""
+    whens = " ".join(f"WHEN '{k}' THEN {v}" for k, v in PO_STATUS_RANK.items())
+    return f"CASE {column} {whens} ELSE {_PO_STATUS_UNKNOWN_RANK} END"
 
 
 # ── Normalisation ───────────────────────────────────────────────────────────
@@ -612,6 +666,27 @@ def _query(sql: str, params: tuple) -> list[tuple]:
         conn.close()
 
 
+_TABLE_COLUMNS_MEMO: dict = {}
+
+
+def _table_has_column(table: str, column: str) -> bool:
+    """Whether the local sqlite mirror's `table` carries `column`. Guards the optional
+    `po_status` column (added 2026-10): a mirror rebuilt from older CSVs, or not yet
+    rebuilt after the upgrade, lacks it and must keep working (status-blind) rather than
+    fail every lookup with a sqlite error. Memoised per cache-file version."""
+    try:
+        stamp = os.path.getmtime(DB_PATH)
+    except OSError:
+        return False
+    key = (stamp, table)
+    cols = _TABLE_COLUMNS_MEMO.get(key)
+    if cols is None:
+        if len(_TABLE_COLUMNS_MEMO) > 64:
+            _TABLE_COLUMNS_MEMO.clear()
+        cols = _TABLE_COLUMNS_MEMO[key] = {r[1] for r in _query(f"PRAGMA table_info({table})", ())}
+    return column in cols
+
+
 # ── The resolution black box ────────────────────────────────────────────────
 
 class ObjectiveResolver:
@@ -642,6 +717,19 @@ class ObjectiveResolver:
                                narrow it - "unmapped_ambiguous_queue") / unknown rater / no
                                usable signal, or "no_cache"
 
+    Status tie-break (2026-10, PO_STATUS_RANK - Open > Paused > Hidden > Draft > Closed):
+    whenever one of the branches above is left with MORE than one candidate, the
+    candidates are narrowed to the best-ranked po_status before giving up; a single
+    survivor resolves under the same rule name suffixed "_status"
+    ("contributor_status" when only the assignments were narrowed,
+    "contributor_queue_status" when the contributor/queue overlap was,
+    "queue_status" for a shared queue name with no contributor signal). Likewise
+    "single_live_objective" is the single-objective shortcut counting only the
+    Open/Paused/Hidden objectives (PO_LIVE_STATUSES) when the registry holds more than
+    one. Status never overrides a resolution the other signals already made, and never
+    excludes an objective: a cache without po_status (older CSVs) ranks everything
+    equal and resolves exactly as before.
+
     Fast: the three per-project lookup tables are loaded from SQLite once, at
     construction, and every (rater, queue) resolution is memoised. Transparent: the
     returned rule names the step that decided, so callers can count them.
@@ -654,6 +742,10 @@ class ObjectiveResolver:
         self.objectives: list = []
         self.rater_assignments: dict = {}
         self.rater_cta_id: dict = {}
+        # {objective_id: po_status} for every objective this project's cache rows
+        # mention (registry first, then assignment/queue rows) - the status tie-break's
+        # raw material. Empty on a mirror without the po_status column.
+        self.objective_status: dict = {}
         self._memo: dict = {}
         # None = not recording (the default/fast path). While recording, resolve()
         # also mirrors every (rater, queue) -> outcome it decides (memo hits included)
@@ -701,6 +793,24 @@ class ObjectiveResolver:
         for srt, cta_id, obj_id, obj_name in rows:
             self.rater_assignments.setdefault(srt, set()).add((obj_id, obj_name))
             self.rater_cta_id[srt] = cta_id
+
+        self._load_objective_statuses()
+
+    def _load_objective_statuses(self) -> None:
+        for table in ("project_objective", "cta_objective", "queue_objective"):
+            if not _table_has_column(table, "po_status"):
+                continue
+            rows = _query(
+                f"SELECT project_objective_id, po_status FROM {table} "
+                "WHERE mercury_project_id = ? AND po_status IS NOT NULL",
+                (self.project,),
+            )
+            for obj_id, status in rows:
+                self.objective_status.setdefault(obj_id, status)
+
+    def objective_status_of(self, objective_id) -> str | None:
+        """The cached po_status of an objective of this project, or None if unknown."""
+        return self.objective_status.get(objective_id)
 
     def resolve(self, rater_id, rating_queue_name=None) -> tuple:
         """-> (objective_id, objective_name, rule). UNMAPPED ids on the unmapped rules."""
@@ -753,6 +863,7 @@ class ObjectiveResolver:
                 obj_id, obj_name = next(iter(assigned))
                 return (obj_id, obj_name, "contributor")
             if len(assigned) > 1:
+                pool, rule = assigned, "contributor_status"
                 if queue is not None and queue in self.queue_map:
                     # Both sides can be ambiguous now (a queue name can map to more
                     # than one objective too) - narrow to the intersection.
@@ -760,6 +871,14 @@ class ObjectiveResolver:
                     if len(overlap) == 1:
                         obj_id, obj_name = next(iter(overlap))
                         return (obj_id, obj_name, "contributor_queue")
+                    if len(overlap) > 1:
+                        pool, rule = overlap, "contributor_queue_status"
+                # Last tie-break: the best-ranked po_status among what is left (the
+                # overlap if the queue narrowed anything, else the raw assignments).
+                narrowed = narrow_by_status(pool, self.objective_status)
+                if len(narrowed) == 1:
+                    obj_id, obj_name = next(iter(narrowed))
+                    return (obj_id, obj_name, rule)
                 return (UNMAPPED, UNMAPPED, "unmapped_ambiguous")
 
         # 3-4. No usable contributor signal (unknown rater, or known but with no
@@ -770,11 +889,22 @@ class ObjectiveResolver:
             if len(candidates) == 1:
                 obj_id, obj_name = next(iter(candidates))
                 return (obj_id, obj_name, "queue")
+            narrowed = narrow_by_status(candidates, self.objective_status)
+            if len(narrowed) == 1:
+                obj_id, obj_name = next(iter(narrowed))
+                return (obj_id, obj_name, "queue_status")
             return (UNMAPPED, UNMAPPED, "unmapped_ambiguous_queue")
 
         if len(self.objectives) == 1:
             obj_id, obj_name = self.objectives[0]
             return (obj_id, obj_name, "single_objective")
+        live = [
+            o for o in self.objectives
+            if str(self.objective_status.get(o[0]) or "").strip().capitalize() in PO_LIVE_STATUSES
+        ]
+        if len(live) == 1:
+            obj_id, obj_name = live[0]
+            return (obj_id, obj_name, "single_live_objective")
 
         if rater is not None:
             return (UNMAPPED, UNMAPPED, "unmapped_unknown_rater")
@@ -805,7 +935,11 @@ def build_resolution_detail(resolver: "ObjectiveResolver", resolved: dict) -> li
             "resolved_objective_name": obj_name,
             "rule": rule,
             "po_candidates": [name for _, name in candidates],
-            "workstream_used_to_disambiguate": rule in ("contributor_queue", "queue"),
+            "po_candidate_statuses": [resolver.objective_status_of(oid) for oid, _ in candidates],
+            "workstream_used_to_disambiguate": rule in (
+                "contributor_queue", "contributor_queue_status", "queue", "queue_status",
+            ),
+            "status_used_to_disambiguate": rule.endswith("_status") or rule == "single_live_objective",
         })
     detail.sort(key=lambda d: (d["rater_id"] or "", d["rating_queue_name"] or ""))
     return detail
@@ -819,10 +953,10 @@ def build_market_resolution_detail(recording: dict) -> list:
     lookup_objective_for_market() path - see that function's docstring for why no
     rater/queue waterfall applies here). One entry per distinct market actually
     resolved. "rule" is "single_candidate" (exactly one objective ever claimed this
-    market - nothing to disambiguate), "most_recently_modified" (more than one did;
-    the tie-break in lookup_objective_for_market() actually fired - "ambiguous" is
-    true), or "unmapped" (no objective in the registry claims this market at all).
-    For reporting only - never fed back into the resolution itself.
+    market - nothing to disambiguate), "status_rank" or "most_recently_modified" (more
+    than one did; the corresponding tie-break in lookup_objective_for_market() actually
+    fired - "ambiguous" is true), or "unmapped" (no objective in the registry claims
+    this market at all). For reporting only - never fed back into the resolution itself.
     """
     detail = []
     for entry in recording.values():
@@ -833,7 +967,8 @@ def build_market_resolution_detail(recording: dict) -> list:
             "resolved_objective_name": entry["resolved_objective_name"],
             "rule": entry["rule"],
             "po_candidates": entry["po_candidates"],
-            "ambiguous": entry["rule"] == "most_recently_modified",
+            "po_candidate_statuses": entry.get("po_candidate_statuses", []),
+            "ambiguous": entry["rule"] in ("status_rank", "most_recently_modified"),
         })
     detail.sort(key=lambda d: d["market"] or "")
     return detail
@@ -875,22 +1010,33 @@ def lookup_market_objectives(pipeline_project_id: str) -> dict:
     return {r[0]: r[1] for r in rows}
 
 
+def _market_order_by() -> str:
+    """The market -> objective tie-break order: best po_status rank first
+    (PO_STATUS_RANK), most recently modified within a tier. Status-blind (recency only)
+    on a mirror whose market_objective table predates the po_status column."""
+    if _table_has_column("market_objective", "po_status"):
+        return f"ORDER BY {_po_status_order_sql()}, last_modified_date_utc DESC"
+    return "ORDER BY last_modified_date_utc DESC"
+
+
 def _market_objective_candidates(pipeline_project_id: str, market: str) -> list:
-    """[(objective_id, objective_name), ...] every objective of the project that
-    claims this market, most-recently-modified first - the raw material behind
-    lookup_objective_for_market()'s tie-break (and its traceability capture, see
-    start_market_recording()). [] when the project or market don't resolve."""
+    """[(objective_id, objective_name, po_status), ...] every objective of the project
+    that claims this market, in tie-break order (best status rank first, most recently
+    modified within a tier - see _market_order_by) - the raw material behind
+    lookup_objective_for_market()'s decision (and its traceability capture, see
+    start_market_recording()). [] when the project or market don't resolve. po_status
+    is None on a mirror without that column."""
     project = _mercury_of(pipeline_project_id)
     norm = _norm_market(market)
     if project is None or norm is None:
         return []
+    status_col = "po_status" if _table_has_column("market_objective", "po_status") else "NULL"
     rows = _query(
-        "SELECT project_objective_id, project_objective_name FROM market_objective "
-        "WHERE mercury_project_id = ? AND market = ? "
-        "ORDER BY last_modified_date_utc DESC",
+        f"SELECT project_objective_id, project_objective_name, {status_col} FROM market_objective "
+        f"WHERE mercury_project_id = ? AND market = ? {_market_order_by()}",
         (project, norm),
     )
-    return [(r[0], r[1]) for r in rows]
+    return [(r[0], r[1], r[2]) for r in rows]
 
 
 # None = not recording (the default/fast path); a dict while active - see
@@ -926,15 +1072,23 @@ def lookup_objective_for_market(pipeline_project_id: str, market: str) -> tuple:
     string and no rater/queue identity to resolve against (e.g. Teapot). When more than
     one objective of the project shares this market (a rubric split leaving an old and a
     new objective both active is the known case), there is no signal in this kind of
-    source to disambiguate - the most recently modified objective wins, same tie-break
-    as before this cache was made objective_id-keyed. Unresolved -> (None, None)."""
+    source to disambiguate, so two tie-breaks apply in order: the objective whose
+    po_status ranks best wins (PO_STATUS_RANK - rule "status_rank"; the typical split
+    leaves the old objective Closed and the new one Paused/Hidden), and within a tier
+    the most recently modified one (rule "most_recently_modified", the only tie-break
+    before 2026-10). Unresolved -> (None, None)."""
     candidates = _market_objective_candidates(pipeline_project_id, market)
     if not candidates:
         result = (None, None)
         rule = "unmapped"
     else:
-        result = candidates[0]
-        rule = "single_candidate" if len(candidates) == 1 else "most_recently_modified"
+        result = candidates[0][:2]
+        if len(candidates) == 1:
+            rule = "single_candidate"
+        elif po_status_rank(candidates[0][2]) < po_status_rank(candidates[1][2]):
+            rule = "status_rank"
+        else:
+            rule = "most_recently_modified"
 
     if _MARKET_RECORDING is not None:
         norm = _norm_market(market)
@@ -943,7 +1097,8 @@ def lookup_objective_for_market(pipeline_project_id: str, market: str) -> tuple:
             "resolved_objective_id": result[0],
             "resolved_objective_name": result[1],
             "rule": rule,
-            "po_candidates": [name for _, name in candidates],
+            "po_candidates": [name for _, name, _ in candidates],
+            "po_candidate_statuses": [status for _, _, status in candidates],
         }
 
     return result
@@ -951,15 +1106,15 @@ def lookup_objective_for_market(pipeline_project_id: str, market: str) -> tuple:
 
 def market_to_objective_map(pipeline_project_id: str) -> dict:
     """{market: objective_id} for the whole project in one query - the bulk form of
-    lookup_objective_for_market(), same "most recently modified wins" tie-break when
-    more than one objective shares a market. Used for cache A vs cache B
-    cross-consistency checks over a whole column at once."""
+    lookup_objective_for_market(), same tie-break (best po_status rank, then most
+    recently modified) when more than one objective shares a market. Used for cache A
+    vs cache B cross-consistency checks over a whole column at once."""
     project = _mercury_of(pipeline_project_id)
     if project is None:
         return {}
     rows = _query(
         "SELECT market, project_objective_id FROM market_objective "
-        "WHERE mercury_project_id = ? ORDER BY last_modified_date_utc DESC",
+        f"WHERE mercury_project_id = ? {_market_order_by()}",
         (project,),
     )
     result = {}
@@ -1008,16 +1163,17 @@ def contributor_map_df(pipeline_project_id) -> pd.DataFrame:
     """Columns: rater_id, project_objective_id, project_objective_name.
 
     The UNAMBIGUOUS slice of the black box: raters whose CTA assignments intersect the
-    project's objectives in exactly one objective. Raters that would need the queue
-    signal (or are ambiguous) are simply absent - this view is only the report-time
-    fallback for pre-freezing parquet."""
+    project's objectives in exactly one objective (after the po_status tie-break, same
+    as the resolver's "contributor"/"contributor_status" rules). Raters that would need
+    the queue signal (or stay ambiguous) are simply absent - this view is only the
+    report-time fallback for pre-freezing parquet."""
     columns = ["rater_id", "project_objective_id", "project_objective_name"]
     resolver = get_resolver(pipeline_project_id)
-    rows = [
-        (rater, *next(iter(assigned)))
-        for rater, assigned in resolver.rater_assignments.items()
-        if len(assigned) == 1
-    ]
+    rows = []
+    for rater, assigned in resolver.rater_assignments.items():
+        narrowed = narrow_by_status(assigned, resolver.objective_status)
+        if len(narrowed) == 1:
+            rows.append((rater, *next(iter(narrowed))))
     return pd.DataFrame(rows, columns=columns).astype("string")
 
 
