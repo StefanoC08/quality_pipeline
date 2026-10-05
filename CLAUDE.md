@@ -24,6 +24,8 @@ Full technical documentation — **read these before making non-trivial changes*
   (predates the QL refactor in places; this file and docs/project-objective-plan.md win on conflict)
 - [docs/project-objective-plan.md](docs/project-objective-plan.md) — design for the objective dimension
   and the QL ladder (see the amendment header for what changed vs the original 5-level design)
+- [docs/objective-resolution.md](docs/objective-resolution.md) — how an SRT id / rating queue resolves
+  to a project objective: Mercury sources, cache tables, the full rule cascade, worked examples
 - [docs/dsl-reference.md](docs/dsl-reference.md) — formal spec for the `_project_config` JSON DSL
 - [docs/dsl-authoring-guide.md](docs/dsl-authoring-guide.md) — step-by-step guide for a new project's DSL
 - [docs/refactor-plan.md](docs/refactor-plan.md) — long-term plan (containerised v2, Postgres state).
