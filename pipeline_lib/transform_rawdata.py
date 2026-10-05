@@ -8,6 +8,7 @@ import glob
 import pipeline_lib.pipeline_utils as pu
 import pipeline_lib.config as cfg
 import pipeline_lib.lookups.objective_cache as objective_cache
+import pipeline_lib.rater_exclusion as rater_exclusion
 from pipeline_lib.project_transformers.dispatcher import process_dataframe
 from pipeline_lib.queues import TransformationQueueManager
 from pipeline_lib.preaggregated_engine import process_preaggregated_item
@@ -54,6 +55,7 @@ DOMINANT_DROP_PCT = 50.0
 LOW_RETENTION_WARN_PCT = 50.0
 
 REPORT_WIDTH = 78
+
 # Never "=" (or +, -, @): Excel's CSV import reads a cell starting with any of those as a
 # formula regardless of quoting, and the report banner used to be the first thing in the
 # ingestion_report field - breaking the queue CSV in Excel on every row. "#" is inert.
@@ -225,6 +227,83 @@ def _build_diagnosis(ingestion_result, transform_error, rows_in, rows_out, drops
     return notes
 
 
+def _format_exclusion(exclusion):
+    """The RATER EXCLUSION FILE report section (see pipeline_lib/rater_exclusion.py)."""
+    text = ""
+    if exclusion.get("error"):
+        return f"Error          : {exclusion['error']}\n"
+    if not exclusion.get("files"):
+        text += "Exclusion file : none provided for this week - no rater excluded\n"
+    for info in exclusion.get("files", []):
+        text += f"File           : {info.get('file')}" + (f" ({info['sheet']})" if info.get("sheet") else "") + "\n"
+        text += f"  ID column    : {info.get('id_column')} - {info.get('id_column_reason')}\n"
+        if info.get("role_column"):
+            text += f"  Role column  : {info['role_column']} - {info.get('role_column_reason')}; excluding roles {info.get('excluded_roles')}\n"
+        else:
+            text += "  Role column  : none - every valid ID in the file is excluded\n"
+        text += f"  Rows read    : {info.get('rows_read', 0):,}"
+        if info.get("role_column"):
+            text += f" | not excluded by role: {info.get('rows_dropped_by_role', 0):,} | blank role: {info.get('rows_blank_role', 0):,}"
+        text += f" | blank ID: {info.get('rows_blank_id', 0):,}\n"
+        if info.get("invalid_ids_in_dropped_rows"):
+            text += f"  Invalid IDs in rows not excluded by role (ignored): {info['invalid_ids_in_dropped_rows']:,}\n"
+        text += f"  IDs          : {info.get('ids_distinct', 0):,} distinct\n"
+    if exclusion.get("files"):
+        text += f"Excluded IDs   : {exclusion.get('ids_distinct', 0):,} distinct (all files)\n"
+        text += (f"Rows excluded  : {exclusion.get('rows_excluded', 0):,} transformed rows "
+                 f"({exclusion.get('raters_excluded', 0):,} raters found in this file)\n")
+        found = exclusion.get("ids_excluded") or []
+        if found:
+            text += f"Excluded IDs found in the data ({exclusion.get('raters_excluded', len(found)):,}):\n"
+            for start in range(0, len(found), 4):
+                text += "  " + "  ".join(found[start:start + 4]) + "\n"
+            if exclusion.get("raters_excluded", 0) > len(found):
+                text += f"  ... and {exclusion['raters_excluded'] - len(found):,} more\n"
+        missing = exclusion.get("ids_not_found_count", len(exclusion.get("ids_not_found") or []))
+        if missing:
+            shown = exclusion.get("ids_not_found") or []
+            text += f"Not found      : {missing:,} ID(s) - {', '.join(shown)}" + (" ..." if missing > len(shown) else "") + "\n"
+    for warning in exclusion.get("warnings", []):
+        text += f"Warning        : {warning}\n"
+    return text
+
+
+def _exclusion_summary(exclusion):
+    """One-line answer to "was a rater exclusion list provided?" for the report header."""
+    if exclusion is None:
+        return "not checked (the item failed before the exclusion step)"
+    if exclusion.get("error"):
+        return "provided but INVALID - week not ingested"
+    files = [f.get("file") for f in exclusion.get("files", [])]
+    if not files:
+        return "none provided"
+    return (f"provided ({', '.join(files)}) - {exclusion.get('ids_distinct', 0):,} IDs, "
+            f"{exclusion.get('raters_excluded', 0):,} found and excluded")
+
+
+def _exclusion_notes(exclusion):
+    if not exclusion:
+        return []
+    notes = []
+    if exclusion.get("error"):
+        notes.append(
+            "(!!) The week's rater exclusion file can't be trusted, so the week was NOT\n"
+            "     ingested (ingesting it would put the excluded raters back into the\n"
+            "     metrics). Fix or replace the _exclusion file - the week is re-processed\n"
+            "     automatically once it changes."
+        )
+        return notes
+    for warning in exclusion.get("warnings", []):
+        notes.append(f"(!) Rater exclusion: {warning}")
+    missing = exclusion.get("ids_not_found_count", 0)
+    if missing:
+        notes.append(
+            f"(i) {missing:,} excluded ID(s) never appear in this file: a typo in the exclusion\n"
+            f"    file, or simply raters with no audited work in it."
+        )
+    return notes
+
+
 # --- Generate report/log info
 def generate_report(folder, rawfile, ingestion_result, project_id, data_week, project_metadata, log,
                     source_info=None, output_filenames=None, content_weeks=None):
@@ -281,6 +360,7 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
     text += "\n"
     text += f"Base           : {project_metadata.get('project_base', 'unknown')}\n"
     text += f"Methodology    : {project_metadata.get('project_methodology', 'unknown')}\n"
+    text += f"Exclusion file : {_exclusion_summary(log.get('rater_exclusion'))}\n"
 
     # --- Result ---
     text += _section("RESULT")
@@ -327,6 +407,11 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
         text += _section("OBJECTIVE RESOLUTION DETAIL")
         text += f"{len(resolution_detail)} entries - see {resolution_filename} in this folder\n"
 
+    exclusion = log.get("rater_exclusion")
+    if exclusion:
+        text += _section("RATER EXCLUSION FILE")
+        text += _format_exclusion(exclusion)
+
     for stage in ("pre_process", "post_process"):
         if log.get(stage):
             text += _section(stage.upper().replace("_", "-"))
@@ -343,6 +428,7 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
 
     # --- Diagnosis ---
     notes = _build_diagnosis(ingestion_result, transform_error, rows_in, rows_out, drops, unaccounted)
+    notes += _exclusion_notes(exclusion)
     if notes:
         text += _section("DIAGNOSIS")
         text += "\n".join(notes) + "\n"
@@ -468,6 +554,35 @@ def apply_objective_mapping(eval_df, project_id, project_config):
     return stats
 
 
+def _record_exclusion(transformed_dict, exclusions, exclusion_stats):
+    """Fold a rater-exclusion pass into the transformer's stats so the ingestion report
+    shows it: `skipped_excluded_rater` joins the attrition funnel (matched by prefix),
+    the module's own output counter is lowered by the same amount so the funnel still
+    balances, and the file details go to their own report section."""
+    transformed_dict = dict(transformed_dict or {})
+    etl = transformed_dict.get("etl")
+    if not isinstance(etl, dict):
+        etl = {}
+    etl = dict(etl)
+    dropped = exclusion_stats["rows_excluded"]
+    if exclusions.ids:
+        etl["skipped_excluded_rater"] = dropped
+        for key in ("rows_after_transformation", "rows_final"):
+            count = _as_count(etl.get(key))
+            if count is not None:
+                etl[key] = max(count - dropped, 0)
+    transformed_dict["etl"] = etl
+    transformed_dict["rater_exclusion"] = exclusions.report() | {
+        "rows_excluded": dropped,
+        "raters_excluded": exclusion_stats["raters_excluded"],
+        # Capped: transform_info lands in the queue CSV.
+        "ids_excluded": exclusion_stats["ids_excluded"][:rater_exclusion.IDS_SHOWN],
+        "ids_not_found_count": len(exclusion_stats["ids_not_found"]),
+        "ids_not_found": exclusion_stats["ids_not_found"][:rater_exclusion.IDS_SHOWN],
+    }
+    return transformed_dict
+
+
 # --- Process file by selecting the proper transformer and saves it to an output path as transformed
 def process_file(raw_file_path, project_metadata, data_week):
     logger.debug(f"Processing file path: {raw_file_path}")
@@ -518,6 +633,18 @@ def process_file(raw_file_path, project_metadata, data_week):
 
         project_config['module_config']['reporting_week'] = pd.to_datetime(data_week, errors="coerce").strftime("%Y-%m-%d") # Add reporting week for dataset with no job date
 
+        # Weekly rater exclusion file (FOB-551) - loaded before the transform so a broken
+        # file fails fast; applied to the transformer output below.
+        try:
+            exclusions = rater_exclusion.load_week_exclusions(os.path.dirname(raw_file_path), project_config)
+        except rater_exclusion.ExclusionFileError as e:
+            logger.error(f"Invalid rater exclusion file for {raw_file_path}: {e.message}")
+            process_file_dict["transform_info"] = {
+                "transform_error": e.code,
+                "rater_exclusion": {"error": e.message},
+            }
+            return False, process_file_dict
+
         # Check for roster file
         if project_config['module_config'].get('workflow_map', False):
             roster_file_name = project_config['module_config']['workflow_map']
@@ -541,6 +668,15 @@ def process_file(raw_file_path, project_metadata, data_week):
 
         ### PROCESS DATAFRAME ###
         df_transformed, transformed_dict = process_dataframe(df, project_metadata)
+
+        # Always recorded, so the report states whether an exclusion file was provided.
+        df_transformed, exclusion_stats = rater_exclusion.apply_exclusions(df_transformed, exclusions)
+        transformed_dict = _record_exclusion(transformed_dict, exclusions, exclusion_stats)
+        if exclusions.ids and df_transformed is not None and df_transformed.empty and exclusion_stats["rows_excluded"]:
+            logger.warning(f"Every row of {raw_file_path} belongs to an excluded rater")
+            process_file_dict["transform_info"] = {"transform_error": "all_rows_excluded"} | transformed_dict
+            return False, process_file_dict
+
         process_file_dict["transform_info"] = {"project_id": project_metadata["project_id"], "project_name": project_metadata["project_name"]} | transformed_dict
 
         if df_transformed is None or df_transformed.empty:

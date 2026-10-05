@@ -1,9 +1,11 @@
 import os
+import hashlib
 import pandas as pd
 import re
 import json
 
 import pipeline_lib.pipeline_utils as pu
+import pipeline_lib.rater_exclusion as rater_exclusion
 from pipeline_lib.queues import SnapshotManager, TransformationQueueManager
 import pipeline_lib.config as cfg
 
@@ -53,6 +55,16 @@ def scan_rawdata_week_folder(project_metadata, data_week, raw_data_root, last_sn
     # Fast Hash of directory
     directory_hash = pu.hash_directory_fast(folder_path, project_metadata['project_is_active']) # want to ensure hash changes if project switches inactive -> active
 
+    # Rater exclusion file (FOB-551): never raw data, but part of every raw file's
+    # identity (see rater_exclusion.folder_fingerprint). The salt forces one rescan of
+    # folders that already held an exclusion file before the feature existed - their
+    # plain folder hash would otherwise match the last snapshot forever.
+    exclusion_fingerprint = rater_exclusion.folder_fingerprint(folder_path)
+    if exclusion_fingerprint:
+        directory_hash = hashlib.md5(
+            f"{directory_hash}:{rater_exclusion.SNAPSHOT_SALT}".encode("utf-8")
+        ).hexdigest()
+
     if not last_snapshot.empty and last_snapshot.get("folder_hash") == directory_hash:
         #print("Weelky folder hash match. No changes made.")
         logger.debug(f"Weekly Folder matches previous status. No changes made. {project_id} ({project_name}) {folder_name}")
@@ -78,6 +90,7 @@ def scan_rawdata_week_folder(project_metadata, data_week, raw_data_root, last_sn
             f for f in os.listdir(folder_path)
             if f.lower().endswith(allowed_exts)
             and 'notused' not in f.lower()
+            and not rater_exclusion.is_exclusion_file(f)
             and os.path.getsize(os.path.join(folder_path, f)) > 0
             and pu.has_at_least_one_data_row(os.path.join(folder_path, f))
         ]
@@ -135,6 +148,7 @@ def scan_rawdata_week_folder(project_metadata, data_week, raw_data_root, last_sn
             file_existing_list.append({
                 "filename": f,
                 "hash": file_hash,
+                "exclusion_hash": exclusion_fingerprint,
                 "naming_filter" : "match" if regex_matched else "no_match",
                 "dataset_format": dataset_format
             })

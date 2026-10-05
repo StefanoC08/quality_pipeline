@@ -755,10 +755,17 @@ def compare_files_list(prev, curr):
     prev_files = parse_file_list(prev)
     curr_files = parse_file_list(curr)
     
+    # A file's identity is its content hash plus the week's rater exclusion fingerprint
+    # (rater_exclusion.folder_fingerprint): editing the exclusion file re-enqueues every
+    # raw file of the week. Snapshots predating the key read it as "" - the same value a
+    # folder without an exclusion file carries - so they never cause a spurious re-enqueue.
+    def _identity(f):
+        return (f["hash"], f.get("exclusion_hash", "") or "")
+
     new_files = []
-    prev_hashes = set(f["hash"] for f in prev_files)
+    prev_hashes = set(_identity(f) for f in prev_files)
     for f in curr_files:
-        if f["hash"] not in prev_hashes:
+        if _identity(f) not in prev_hashes:
             logger.debug(f"Hash is different for file: {f} hash:{f['hash']} - not in prev hashes:{prev_hashes}")
             #print(f"Hash is different for file: {f} hash:{f['hash']} - not in prev hashes:{prev_hashes}")
             #print(f"[DEBUG] {prev_files} VS {curr_files}")

@@ -108,6 +108,53 @@ RAWDATA_ROOT_PATH/                                          (e.g. c:\quality_raw
 - Week folders are named `WE YYYY.MM.DD` where the date is the **Friday** (week-ending date).
 - The pipeline creates missing week folders automatically during the snapshot stage.
 - Files containing `notused` in their name are always skipped.
+- An optional **rater exclusion file** (`_exclusion.csv` / `_exclusion.xlsx`, see
+  [Rater exclusion file](#rater-exclusion-file)) may sit next to the raw data; it is never treated as
+  raw data.
+
+### Rater exclusion file
+
+Per-week list of raters whose rows are left out of that week's quality metrics (FOB-551 — typically
+raters still in training working in the production queues). Implementation:
+`pipeline_lib/rater_exclusion.py`; operator guide: [rater-exclusion-guide.md](rater-exclusion-guide.md).
+
+- **Name** (case-insensitive): `^_?exclusion[^.]*\.(csv|xlsx)$`. Matched before `files_filter`, so it
+  is never enqueued as raw data (PREAGGREGATED globs skip it too). Several files in one week folder are
+  combined (union of IDs) with a warning.
+- **Scope**: the week folder it sits in — every raw file of that week.
+- **Reading**: CSV as text (delimiter sniffed, UTF-8 then Latin-1); XLSX always the **first sheet**
+  (not `load_df_from_filepath()`'s `spotcheck_data` preference), cell types kept. Header row optional.
+- **IDs**: whitespace/NBSP, leading `'`/`#`, quotes and `{}` stripped, trailing `.0` dropped. Valid =
+  numeric with > 10 digits, or UUID (lowercased, matched case-insensitively). A numeric Excel cell with
+  more than 15 digits ending in `0` is rejected (Excel precision loss).
+- **Role column** (optional, found by header name — `role`/`status`/`stage`/`tag`/`type` with at
+  least one known role value — or by content, >= 50% known role values): only the IDs of the
+  **Training** rows (`training`/`trainee`/`in training`, overridable with the DSL `exclusion_roles`)
+  are extracted. Every other row is discarded — its ID is **never** used as an allow-list, so an ID
+  with both a Training and a Production row is excluded. Without a role column every valid ID in the
+  file is excluded. The role column is detected first so the ID-column coverage is computed on the
+  Training rows only (broken IDs on Production rows don't matter).
+- **ID column**: candidates are the columns with >= 80% valid IDs; several candidates are resolved by
+  header name (`srt` > `workerid`/`raterid`/`contributorid`/`userid` > `id`); still ambiguous, or none
+  → item fails.
+- **Errors fail the item** (`transform_error` = `exclusion_file_empty` / `_unreadable` /
+  `_no_id_column` / `_ambiguous_id_column` / `_invalid_id`): an invalid ID on a row to exclude, or an
+  unreadable/empty file. Ignoring a broken file would silently put the excluded raters back in.
+  A raw file whose rows all belong to excluded raters fails with `all_rows_excluded`.
+- **Where it applies**: `transform_rawdata.process_file()`, right after the dispatcher, on the
+  transformer output's `rater_id` — every module, no per-module code. Dropped rows are counted as
+  `skipped_excluded_rater` (the module's `rows_after_transformation`/`rows_final` is lowered by the
+  same amount so the funnel balances; the count is in transformed rows, e.g. one per label for HALO).
+  PREAGGREGATED: `preaggregated_engine` drops the excluded raters from every *declared* level carrying
+  `rater_id` before `build_ladder()`, so cascaded levels are rolled up from filtered rows; a declared
+  level without `rater_id` is kept as-is with a warning (it still counts them).
+- **Report**: every ingestion report states whether an exclusion list was provided (`Exclusion file :`
+  line in CONFIGURATION — `none provided` / `provided (<files>) - N IDs, M found and excluded` /
+  `provided but INVALID`), and a `RATER EXCLUSION FILE` section gives the file, sheet, ID/role column
+  and why, rows read/kept, rows excluded, the **list of excluded SRT IDs actually found in the data**,
+  and the IDs never seen in the file (lists capped at `rater_exclusion.IDS_SHOWN`, counts always
+  complete — `transform_info` also lands in the queue CSV), plus diagnosis notes.
+- **Change detection**: see Stage 1 — editing the file re-processes the week automatically.
 
 ### Pipeline Working Directory (`PIPELINE_ROOT_PATH`)
 
@@ -191,6 +238,14 @@ For every project in `project_master_list.xlsx`, and for every week-ending date 
 4. If changed, scans the folder: filters files by the project's `files_filter` regex, validates their dataset type against the declared `dataset_type`, and records each file's hash.
 5. Appends one row per project/week to `snapshot_rawdata_folders.csv` with a new auto-incremented `snapshot_id`.
 
+Rater exclusion files are skipped by the scan (never raw data) but fingerprinted
+(`rater_exclusion.folder_fingerprint()`, content hash of every `_exclusion*` file, `""` when none) into
+each valid file's `exclusion_hash`. `compare_files_list()` keys a file on `(hash, exclusion_hash)`, so
+adding, editing or removing the exclusion file re-enqueues every raw file of that week; snapshots
+predating the key read it as `""`, so folders without an exclusion file never re-enqueue spuriously.
+When a folder holds an exclusion file, its folder hash is salted with `rater_exclusion.SNAPSHOT_SALT`,
+which forces a one-off rescan of folders that already held one before the feature existed.
+
 **Key output:** A new snapshot batch in `snapshot_rawdata_folders.csv`.
 
 The `SnapshotManager` uses file locking (`.lock` files, 30 s timeout) to prevent concurrent writes.
@@ -221,7 +276,10 @@ For every `enqueued` item in `transformation_queue.csv`:
 
 1. Loads project metadata (including the DSL `project_config` JSON) from `project_master_list.xlsx`.
 2. Loads the raw file with `load_df_from_filepath()` — tries strict CSV parsing first, falls back to permissive parser, then Excel.
-3. Loads optional enrichment files if declared in `module_config`:
+3. Loads the week's optional rater exclusion file (see [Rater exclusion file](#rater-exclusion-file));
+   a broken one fails the item here, before the transform. It is applied to the transformer output
+   right after step 5.
+   Loads optional enrichment files if declared in `module_config`:
    - `workflow_map` → a roster CSV mapping rater IDs to market codes.
    - `email_srt_map` → a CSV mapping email addresses to SRT contributor IDs.
 4. Runs pre-processing (column renaming, string replacements, regex replacements) defined in `module_config`.

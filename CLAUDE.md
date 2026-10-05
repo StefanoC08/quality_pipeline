@@ -438,6 +438,17 @@ traceback before re-raising (exit code stays non-zero for the scheduler), and in
 so even errors outside `main()` land in `Pipeline_State/logs/pipeline.log`. Console `print`s are
 invisible on the scheduled runner: anything an operator must see goes through `logger`.
 
+**Weekly rater exclusion file (FOB-551, `pipeline_lib/rater_exclusion.py`)**: an optional
+`_exclusion.csv`/`.xlsx` (`^_?exclusion[^.]*\.(csv|xlsx)$`, any project) in a raw week folder lists
+rater IDs (SRT numeric or UUID) to drop from that week. Never raw data (skipped before `files_filter`
+and in PREAGGREGATED globs); fingerprinted into each raw file's snapshot `exclusion_hash`, so editing it
+re-enqueues the whole week. Applied in `process_file()` right after the dispatcher on `rater_id`
+(counter `skipped_excluded_rater`), and in `preaggregated_engine` on declared levels with `rater_id`
+before `build_ladder()`. With a role column only the **Training** rows' IDs are extracted — other
+rows are discarded, never an allow-list. A broken file (invalid ID on a Training row, ambiguous ID
+column, unreadable) fails the item: a silently ignored exclusion would put trainees back in. Full
+contract: docs/pipeline.md "Rater exclusion file".
+
 **`id_format_check()` rejects Excel-auto-formatted IDs**: any job/rater/auditor ID containing `e`/`E`
 (scientific notation) is discarded. Check raw exports if rows silently drop. All transformer modules
 run it through the shared `transformer_utils.apply_id_checks()`, which splits the drop into two

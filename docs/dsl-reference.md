@@ -30,6 +30,8 @@ The DSL intentionally has no separate schema file; it lives inline in the projec
 | `dataset_type` | Yes | Expected dataset format — validated against the file's actual column headers |
 | `module` | Yes | Transformer module to invoke |
 | `module_config` | Yes | Module-specific transformation instructions |
+| `exclusion_roles` | No | Role values of the weekly rater exclusion file that mean "exclude" (list of strings, case-insensitive). Default `["training", "trainee", "in training"]`. Only used when the file has a role column. See [pipeline.md — Rater exclusion file](pipeline.md#rater-exclusion-file) |
+| `requires_exclusion_file` | No | `true` adds a warning to the ingestion report when a week folder has no rater exclusion file. Default `false` |
 
 ---
 
@@ -967,5 +969,9 @@ Returns `pd.NA` on failure → row is dropped.
 - **Missing `job_date_column`.** If omitted in GENERIC `info_columns`, all rows in the file will be assigned the reporting week date as their job date. This means all data will appear in a single `content_week`.
 
 - **Roster file location.** `workflow_map` and `email_srt_map` filenames are resolved relative to the raw data week folder, not the project folder. Place the file in every week folder that needs it, or use a symlink/copy strategy.
+
+- **Rater exclusion file is not a DSL file.** `_exclusion.csv`/`_exclusion.xlsx` in the week folder is
+  picked up for every project regardless of `files_filter` and never treated as raw data. Don't name a
+  raw export `exclusion*`. Only the Training rows' IDs are used when the file has a role column.
 
 - **ID stripping.** HALO transformer strips leading `'` characters from ID columns (a common Excel artefact). GENERIC does not. If your GENERIC project has quoted IDs, add a `replace_strings` pre-processing step.

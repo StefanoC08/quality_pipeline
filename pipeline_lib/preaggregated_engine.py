@@ -111,6 +111,7 @@ import pandas as pd
 
 import pipeline_lib.config as cfg
 import pipeline_lib.pipeline_utils as pu
+import pipeline_lib.rater_exclusion as rater_exclusion
 from pipeline_lib.lookups import objective_cache
 
 RAWDATA_BASE_DIR = cfg.RAWDATA_ROOT_PATH
@@ -373,6 +374,54 @@ def _attach_resolution_detail(transform_info, resolver, resolution, market_resol
         transform_info.setdefault("etl", {})["objective_resolution_detail"] = detail
 
 
+def _apply_exclusions_to_declared(declared, exclusions, project_id, data_week_str):
+    """Drop the excluded raters (pipeline_lib/rater_exclusion.py) from every declared
+    level that carries a literal rater_id - before build_ladder(), so the cascaded
+    coarser levels are rolled up from the filtered rows. A declared level without
+    rater_id (e.g. a weekly objective/project overview) can't be filtered: it is kept
+    as-is, with a warning, since it still counts the excluded raters.
+
+    Returns (declared, report) where report has the same shape as the granular path's
+    transform_info["rater_exclusion"]."""
+    warnings = list(exclusions.warnings)
+    rows_excluded, raters_seen, filtered = 0, set(), {}
+    unfiltered_levels = []
+    for level, level_df in declared.items():
+        if not exclusions.ids:
+            filtered[level] = level_df
+            continue
+        if "rater_id" not in level_df.columns:
+            unfiltered_levels.append(level)
+            filtered[level] = level_df
+            continue
+        out, stats = rater_exclusion.apply_exclusions(level_df, exclusions)
+        rows_excluded += stats["rows_excluded"]
+        raters_seen |= exclusions.ids - set(stats["ids_not_found"])
+        if out.empty:
+            logger.info(f"Level '{level}' is empty once excluded raters are removed - project {project_id}, week {data_week_str}")
+            continue
+        filtered[level] = out
+
+    if exclusions.ids and unfiltered_levels:
+        warnings.append(
+            f"declared level(s) {unfiltered_levels} carry no rater_id and still include the "
+            f"excluded raters" + (" - every level is affected" if len(unfiltered_levels) == len(declared) else "")
+        )
+    for warning in warnings[len(exclusions.warnings):]:
+        logger.warning(f"Project {project_id} - week {data_week_str}: rater exclusion: {warning}")
+
+    not_found = sorted(exclusions.ids - raters_seen)
+    report = exclusions.report() | {
+        "warnings": warnings,
+        "rows_excluded": rows_excluded,
+        "raters_excluded": len(raters_seen),
+        "ids_excluded": sorted(raters_seen)[:rater_exclusion.IDS_SHOWN],
+        "ids_not_found_count": len(not_found),
+        "ids_not_found": not_found[:rater_exclusion.IDS_SHOWN],
+    }
+    return filtered, report
+
+
 def process_preaggregated_item(item, project_metadata):
     """Handles a transformation_queue item for a project whose DSL module is
     "PREAGGREGATED" (canonicalised from the legacy "AGGREGATE" value upstream).
@@ -452,6 +501,15 @@ def process_preaggregated_item(item, project_metadata):
     # touches the resolver at all) - so both are recorded; a module that uses neither,
     # one, or the other leaves the corresponding capture empty - see
     # _attach_resolution_detail.
+    # Weekly rater exclusion file (FOB-551): loaded before the module runs so a broken
+    # file fails the item before anything is written.
+    try:
+        exclusions = rater_exclusion.load_week_exclusions(week_folder, project_config)
+    except rater_exclusion.ExclusionFileError as e:
+        logger.error(f"Invalid rater exclusion file for project {project_id} - week {data_week_str}: {e.message}")
+        process_item_dict["transform_info"] = {"transform_error": e.code, "rater_exclusion": {"error": e.message}}
+        return False, process_item_dict
+
     resolver = objective_cache.get_resolver(project_id)
     resolver.start_recording()
     objective_cache.start_market_recording()
@@ -460,7 +518,10 @@ def process_preaggregated_item(item, project_metadata):
 
     def get_combined_df(file_pattern):
         if file_pattern not in combined_by_pattern:
-            matches = sorted(glob.glob(os.path.join(week_folder, file_pattern)))
+            matches = sorted(
+                m for m in glob.glob(os.path.join(week_folder, file_pattern))
+                if not rater_exclusion.is_exclusion_file(m)
+            )
             daily_dfs = []
             for match in matches:
                 try:
@@ -503,6 +564,9 @@ def process_preaggregated_item(item, project_metadata):
         process_item_dict["transform_info"] = {"transform_error": f"{e}"}
         return False, process_item_dict
 
+    # Always recorded, so the report states whether an exclusion file was provided.
+    declared, exclusion_report = _apply_exclusions_to_declared(declared, exclusions, project_id, data_week_str)
+
     if not declared:
         resolution = resolver.stop_recording()
         market_resolution = objective_cache.stop_market_recording()
@@ -512,6 +576,8 @@ def process_preaggregated_item(item, project_metadata):
             "project_name": project_metadata.get("project_name"),
         }
         _attach_resolution_detail(process_item_dict["transform_info"], resolver, resolution, market_resolution)
+        if exclusion_report:
+            process_item_dict["transform_info"]["rater_exclusion"] = exclusion_report
         process_item_dict["content_weeks"] = [data_week_str]
         process_item_dict["output_filenames"] = []
         return True, process_item_dict
@@ -558,6 +624,8 @@ def process_preaggregated_item(item, project_metadata):
         "project_name": project_metadata.get("project_name"),
     }
     _attach_resolution_detail(process_item_dict["transform_info"], resolver, resolution, market_resolution)
+    if exclusion_report:
+        process_item_dict["transform_info"]["rater_exclusion"] = exclusion_report
     process_item_dict["content_weeks"] = [data_week_str]
     process_item_dict["output_filenames"] = output_filenames
 
