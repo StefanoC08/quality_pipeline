@@ -21,10 +21,21 @@
 --   * only live CPs (cp_status Active/Production) inherit - a Removed/Invite/Matched CP
 --     without a CTA is not evidence the rater produced data on it, and inheriting them
 --     would only add stale candidates;
+--   * ONLY a CTA that has no live CP of its own on the project inherits: the repair targets
+--     a CTA left pointing at a dead assignment (Removed CP on a closed objective). A
+--     contributor genuinely Active on several objectives of the project, with the CTA on
+--     just one CP, must keep resolving through that CP: inheriting there adds a second
+--     live candidate with the same po_status, which the resolver cannot tie-break, and the
+--     rater goes UNMAPPED (observed on Centralized OOPS Ads, 2026-10: ~11k rows/week);
+--   * a CTA that inherits a live assignment DROPS its own (dead) direct assignments on that
+--     project: keeping both leaves {old objective, new objective} with the same po_status
+--     (a Removed CP is often on a still-Hidden objective, not a Closed one), which the
+--     resolver cannot tie-break, so the rater would go UNMAPPED instead of resolving to the
+--     objective they are on now (Ogden, 2026-10: the old objective stayed Hidden);
 --   * a contributor with no CP carrying a CTA on the project stays unresolvable this way
 --     (nothing to inherit) and falls back to the queue signal, as before.
--- Inherited rows only ADD candidates; a CTA that now has several objectives goes through
--- the resolver's normal ambiguity handling (queue overlap, then po_status tie-break).
+-- A CTA that ends up with several objectives goes through the resolver's normal ambiguity
+-- handling (queue overlap, then po_status tie-break).
 --
 -- Must return (exact lowercase aliases):
 --   cta_id, mercury_project_id, project_objective_id, project_objective_name, po_status
@@ -46,26 +57,49 @@ contributor_cta AS (
       AND contributor_sf_id IS NOT NULL
 ),
 
-assignment AS (
-    -- the CP carries its own CTA
-    SELECT client_tool_account_used AS cta_id,
-           project_sf_id,
-           project_objective_sf_id
+-- CTAs that already have a live CP of their own on the project: they never inherit
+live_cta AS (
+    SELECT DISTINCT client_tool_account_used AS cta_id, project_sf_id
     FROM cp
     WHERE client_tool_account_used IS NOT NULL
+      AND cp_status IN ('Active', 'Production')
+),
 
-    UNION
-
-    -- live CP without a CTA: inherit the contributor's CTA(s) on the same project
-    SELECT cc.cta_id,
+-- live CP without a CTA: inherit the contributor's CTA(s) on the same project
+inherited AS (
+    SELECT DISTINCT
+           cc.cta_id,
            cp.project_sf_id,
            cp.project_objective_sf_id
     FROM cp
     JOIN contributor_cta cc
       ON cc.contributor_sf_id = cp.contributor_sf_id
      AND cc.project_sf_id     = cp.project_sf_id
+    LEFT JOIN live_cta lc
+      ON lc.cta_id         = cc.cta_id
+     AND lc.project_sf_id  = cc.project_sf_id
     WHERE cp.client_tool_account_used IS NULL
       AND cp.cp_status IN ('Active', 'Production')
+      AND lc.cta_id IS NULL
+),
+
+assignment AS (
+    -- the CP carries its own CTA - unless that CTA inherited a live assignment on the
+    -- project (its own CPs there are then all dead, by construction of live_cta)
+    SELECT cp.client_tool_account_used AS cta_id,
+           cp.project_sf_id,
+           cp.project_objective_sf_id
+    FROM cp
+    WHERE cp.client_tool_account_used IS NOT NULL
+      AND NOT EXISTS (
+            SELECT 1 FROM inherited i
+            WHERE i.cta_id = cp.client_tool_account_used
+              AND i.project_sf_id = cp.project_sf_id)
+
+    UNION
+
+    SELECT cta_id, project_sf_id, project_objective_sf_id
+    FROM inherited
 )
 
 SELECT DISTINCT
