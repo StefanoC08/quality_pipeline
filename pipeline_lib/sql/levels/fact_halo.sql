@@ -23,19 +23,8 @@ WITH filtered AS (
 ),
 dedup AS (
     SELECT *,
-           -- Deterministic pick among duplicates (2026-10): the most recent audit wins
-           -- (job_date, then auditor_id); the value columns only make the order total, so
-           -- two conflicting audits with the same date and auditor resolve the same way on
-           -- every run (stricter outcome first: is_label_correct false before true).
-           -- Without an ORDER BY DuckDB kept an arbitrary row and the counters drifted by
-           -- +/-1 between runs on identical raw data (Ogden EN-US, WE 2026-10-02).
            ROW_NUMBER() OVER (
                PARTITION BY pipeline_project_id, job_id, rater_id, label
-               ORDER BY job_date DESC NULLS LAST, auditor_id DESC NULLS LAST,
-                        is_label_correct ASC NULLS LAST, confusion_type ASC NULLS LAST,
-                        job_override_score ASC NULLS LAST, rubric_credit ASC NULLS LAST,
-                        weight ASC NULLS LAST, rater_response ASC NULLS LAST,
-                        auditor_response ASC NULLS LAST
            ) AS row_num
     FROM filtered
 ),
