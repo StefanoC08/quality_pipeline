@@ -40,6 +40,10 @@ output `(project_objective_id, project_objective_name, rule)`. Contributor-first
 (the contributor's own assignment is ground truth; queue only disambiguates or substitutes;
 `po_status` is only ever the last tie-break and never excludes anything):
 
+0. **contributor_market_queue** — checked first: the rater has assignments but NONE is among
+   the queue's objectives (stale CTA, e.g. moved to a new PO of the same market); the queue's
+   objectives are narrowed to the market(s) of the assignments. One survivor resolves (after
+   the `po_status` tie-break: **contributor_market_queue_status**); none → fall through;
 1. **contributor** — SRT→CTA→assignments, project-scoped, leaves exactly one objective;
 2. **contributor_queue** — more than one assignment; the intersection with the queue's
    objectives leaves exactly one. Still ambiguous → narrow what is left (the overlap, else

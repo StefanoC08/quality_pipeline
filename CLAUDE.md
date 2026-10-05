@@ -353,7 +353,15 @@ black box** — input `(project, rater_id, queue_name)`, contributor-first water
 contributor_queue → queue → single_objective → unmapped_*` — fast (per-project dicts loaded once +
 memoisation, ~700k res/sec, zero SQL per row) and transparent (each resolution names its rule;
 `objective_rule_<rule>` counters land in the ingestion report). Resolver instances are cached per
-(project, db-mtime), so a cache refresh invalidates them automatically. **`po_status` is a tie-break,
+(project, db-mtime), so a cache refresh invalidates them automatically. **Contributor/queue conflict
+(2026-10)**: when none of the rater's CTA assignments is among the objectives of the queue the row
+was rated in, the assignment is stale for that work (Stonecoal: CTA still on the Closed Spanish-Colombia
+PO, queue serving the live one); the queue's candidates are narrowed to the market(s) of the rater's
+assignments (`contributor_market_queue[_status]`), else the contributor branch runs unchanged. It
+never fires when the queue confirms an assignment or the row has no queue. Inferring the objective
+from Mercury's live CP instead (CTA inheritance in `cta_objective.sql`) was tried and reverted: the
+live CP does not say where the rater actually works (Ogden Main/Experimental leak, WE 2026-10-02).
+**`po_status` is a tie-break,
 never a filter (2026-10)**: the four objective-listing queries carry Mercury's `po_status`, and
 `PO_STATUS_RANK` (Open > Paused > Hidden > Draft > Closed, unknown last) narrows an otherwise
 ambiguous candidate set as the LAST step of each branch (`contributor_status`,

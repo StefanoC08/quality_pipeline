@@ -717,6 +717,18 @@ class ObjectiveResolver:
                                narrow it - "unmapped_ambiguous_queue") / unknown rater / no
                                usable signal, or "no_cache"
 
+    Contributor/queue CONFLICT (2026-10): when the rater's assignments and the queue the
+    row was rated in share NO objective, the assignment is stale for this work - typically
+    a contributor moved to a new objective of the same market whose new CP carries no CTA,
+    so the CTA still points at the old (often Closed) objective (Stonecoal: CTA on the
+    Closed Spanish-Colombia PO, queue serving the live Spanish-Colombia PO). The market
+    bridges the two: the queue's candidates are narrowed to the market(s) of the rater's
+    assignments ("contributor_market_queue", or "..._status" after the status tie-break).
+    If no queue candidate shares a market, the contributor branch runs as before. Never
+    fires when the queue confirms one of the assignments or when there is no queue.
+    (Mercury's live CP was rejected as the signal: it does not say where the rater
+    actually works - see the reverted cta_objective inheritance, Ogden 2026-10.)
+
     Status tie-break (2026-10, PO_STATUS_RANK - Open > Paused > Hidden > Draft > Closed):
     whenever one of the branches above is left with MORE than one candidate, the
     candidates are narrowed to the best-ranked po_status before giving up; a single
@@ -746,6 +758,8 @@ class ObjectiveResolver:
         # mention (registry first, then assignment/queue rows) - the status tie-break's
         # raw material. Empty on a mirror without the po_status column.
         self.objective_status: dict = {}
+        # {objective_id: market} - the bridge for a contributor/queue conflict.
+        self.objective_market: dict = {}
         self._memo: dict = {}
         # None = not recording (the default/fast path). While recording, resolve()
         # also mirrors every (rater, queue) -> outcome it decides (memo hits included)
@@ -795,6 +809,14 @@ class ObjectiveResolver:
             self.rater_cta_id[srt] = cta_id
 
         self._load_objective_statuses()
+
+        rows = _query(
+            "SELECT project_objective_id, market FROM market_objective "
+            "WHERE mercury_project_id = ? AND market IS NOT NULL",
+            (self.project,),
+        )
+        for obj_id, market in rows:
+            self.objective_market.setdefault(obj_id, str(market).strip().upper())
 
     def _load_objective_statuses(self) -> None:
         for table in ("project_objective", "cta_objective", "queue_objective"):
@@ -859,6 +881,19 @@ class ObjectiveResolver:
         # candidate here is ground truth - no other signal is consulted.
         if rater is not None:
             assigned = self.rater_assignments.get(rater, set())
+            if assigned and queue is not None and queue in self.queue_map:
+                queued = self.queue_map[queue]
+                if not (assigned & queued):
+                    # Conflict: the assignment does not cover the queue the rater
+                    # worked in - bridge through the market (see class docstring).
+                    markets = {self.objective_market.get(oid) for oid, _ in assigned} - {None}
+                    bridged = {c for c in queued if self.objective_market.get(c[0]) in markets}
+                    rule = "contributor_market_queue"
+                    if len(bridged) > 1:
+                        bridged, rule = narrow_by_status(bridged, self.objective_status), rule + "_status"
+                    if len(bridged) == 1:
+                        obj_id, obj_name = next(iter(bridged))
+                        return (obj_id, obj_name, rule)
             if len(assigned) == 1:
                 obj_id, obj_name = next(iter(assigned))
                 return (obj_id, obj_name, "contributor")
@@ -938,6 +973,7 @@ def build_resolution_detail(resolver: "ObjectiveResolver", resolved: dict) -> li
             "po_candidate_statuses": [resolver.objective_status_of(oid) for oid, _ in candidates],
             "workstream_used_to_disambiguate": rule in (
                 "contributor_queue", "contributor_queue_status", "queue", "queue_status",
+                "contributor_market_queue", "contributor_market_queue_status",
             ),
             "status_used_to_disambiguate": rule.endswith("_status") or rule == "single_live_objective",
         })
