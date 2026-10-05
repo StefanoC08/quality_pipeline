@@ -16,7 +16,7 @@ and the next `--objective-sync` picks it up, no code change needed.
 |---|---|---|---|
 | 0 | `project_objective.sql` | `project_objective` | objective registry: which objectives belong to each project (+ `po_status`) |
 | 1 | `srt_cta.sql` | `srt_cta` | SRT_ID (rater_id in quality data) → CTA_ID (unique contributor) |
-| 2 | `cta_objective.sql` | `cta_objective` | CTA assignments → project_objective (a contributor can have many; + `po_status`) |
+| 2 | `cta_objective.sql` | `cta_objective` | CTA assignments → project_objective (a contributor can have many; + `po_status`; a live CP with no CTA inherits the contributor's CTA(s) on the same project — see the file header) |
 | 3 | `queue_objective.sql` | `queue_objective` | rating_queue_name → project_objective (scoped to the project; + `po_status`) |
 | 4 | `market_objective.sql` | `market_objective` | project_objective → market (one row per objective; two objectives of the same project can legitimately share a market; + `po_status`) |
 | 5 | `objective_target.sql` | `objective_target` | project_objective → weekly target goal (0-1 scale; values > 1 treated as percentages). No status filter: a frozen Closed objective still needs its target |

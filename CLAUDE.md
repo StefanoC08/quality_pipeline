@@ -346,8 +346,15 @@ and unresolved → first-class `UNMAPPED` bucket. **Cache tables are keyed by `m
 (the warehouse doesn't know the pipeline's segments); every entry point accepts the pipeline id and
 derives the mercury id (`_mercury_of`). 6 of the 7 Mode queries are real and validated (registry from
 `dim_project_objective`, srt→cta from `quality_flow.dim_client_tool_account_sl`, assignments from
-`quality_flow.best_cp_sl`, quality targets from `dtl_project_objective_target`, plus queue→objective
-and objective→market); the 7th (`project_registry.sql`, project→display name/codename) is real SQL but
+`contributor_project_sl`, quality targets from `dtl_project_objective_target`, plus queue→objective
+and objective→market). **CP without a CTA (2026-10)**: Mercury does not always populate
+`client_tool_account_used` on a contributor-project — typically the CP created when a contributor is
+moved to a new objective of the same project (Stonecoal: rater on a closed PO although the live CP was
+on the new one). `cta_objective.sql` therefore lets a **live (Active/Production) CP without a CTA
+inherit the CTA(s) of the same contributor's other CPs on the SAME project**; inherited rows only add
+candidates (queue overlap / `po_status` tie-break then decide). Cross-project inheritance was measured
+and rejected (~4x table size); contributors with no CTA-carrying CP on the project stay unresolvable
+this way and fall back to the queue. The 7th (`project_registry.sql`, project→display name/codename) is real SQL but
 its `project_name` column alias is unvalidated (see above). Contributor resolution is the **`ObjectiveResolver`
 black box** — input `(project, rater_id, queue_name)`, contributor-first waterfall `contributor →
 contributor_queue → queue → single_objective → unmapped_*` — fast (per-project dicts loaded once +
