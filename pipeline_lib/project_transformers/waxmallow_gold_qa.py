@@ -51,7 +51,8 @@
 #
 # Mapping onto the eval table (base "audit", no job override, so score == pooled pass rate, the
 # PM's own formula, at every level):
-#   job_id  = video filename       (NOT run through id_format_check: filenames contain 'e')
+#   job_id  = video filename       (NOT run through id_format_check: filenames contain 'e';
+#                                   a repeated rating of the same video gets "#k")
 #   label   = platform (SRT/ADAP)  -> standard ladder = overall, label ladder = per platform
 #   rater   = SRT ID, auditor = GOLD_<phase>, rater/auditor_response = contributor/gold MOS
 #   job_date = rating_date (CSV), else the reporting week
@@ -161,10 +162,23 @@ def _read_csv(path, default_phase):
     })
 
 
+def _number_repeats(df):
+    """A rater can rate the same gold video more than once (seen on SRT: the same pair served
+    twice the same day) and the PM counts every rating. The k-th repeat of a (phase, video,
+    rater, platform) gets job_id "<video>#k" (k >= 2) so it survives the eval dedup and the
+    weekly diff. Numbering follows file order, which the cumulative export keeps stable."""
+    occurrence = df.groupby(["phase", "job_id", "rater_id", "parent_label"], dropna=False).cumcount()
+    repeat = occurrence > 0
+    df.loc[repeat, "job_id"] = df.loc[repeat, "job_id"] + "#" + (occurrence[repeat] + 1).astype(str)
+    return df
+
+
 def read_source(path, sheet_name, default_phase):
     if _source_kind(path) == "csv":
-        return _read_csv(path, default_phase)
-    return _read_workbook(path, sheet_name)
+        df = _read_csv(path, default_phase)
+    else:
+        df = _read_workbook(path, sheet_name)
+    return _number_repeats(df)
 
 
 def earlier_files(raw_file_path):
