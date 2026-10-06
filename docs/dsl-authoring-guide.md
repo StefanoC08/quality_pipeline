@@ -228,6 +228,9 @@ Triggered by the dispatcher's `workflow_map_list` (auto-populated from
 
 Maps the raw `Email` column to a numeric `srtid`. Unmatched rows are dropped.
 Used by projects whose raw data identifies raters by email instead of ID.
+The source column defaults to `Email`; override it with
+`"email_srt_map_column": "<raw email column>"`. The transformer must read
+the resulting `srtid` column as its rater ID.
 
 ---
 

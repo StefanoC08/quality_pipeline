@@ -215,6 +215,8 @@ Declares an **email-to-SRT-ID CSV file** expected in the same week folder. The p
 
 The file must contain one column of email addresses and one column of SRT IDs (10+ digits). Column names are detected heuristically.
 
+The raw email column defaults to `Email`; set `email_srt_map_column` to use another one (e.g. `"latest.workerEmail"` for ADAP job reports). Emails are matched case-insensitively and trimmed on both sides. A declared column missing from the raw data fails the item; a declared map file missing from the week folder logs a warning and leaves `srtid` unset.
+
 ---
 
 ### `info_columns`

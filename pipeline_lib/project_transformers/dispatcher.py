@@ -64,22 +64,35 @@ def process_dataframe(df, project_metadata):
 
 
     # -- get srtid from email_srt_map file
-    email_srt_map_list = module_config.get("email_srt_map", {})
+    # The dict is loaded by transform_rawdata from the `email_srt_map` file into
+    # `email_srt_map_list` ({lowercased email: srt id string}); `email_srt_map` itself is
+    # only the filename. The source column defaults to "Email" (`email_srt_map_column`
+    # overrides it) and is normalised the same way as the map keys.
+    email_srt_map_list = module_config.get("email_srt_map_list", {})
+    if module_config.get("email_srt_map") and not email_srt_map_list:
+        logger.warning(f"email_srt_map '{module_config.get('email_srt_map')}' declared but no mapping loaded "
+                       f"(file missing from the week folder or unreadable) for project {project_id}")
     if email_srt_map_list:
-        df['srtid'] = df['Email'].map(email_srt_map_list)
-        df['srtid'] = df['srtid'].astype(str)
-        df['srtid'] = df['srtid'].fillna('UNMAPPED')
+        email_column = module_config.get("email_srt_map_column", "Email")
+        if email_column not in df.columns:
+            raise ValueError(f"email_srt_map: email column '{email_column}' not found in raw data")
+
+        emails = df[email_column].astype("string").str.strip().str.lower()
+        df['srtid'] = emails.map(email_srt_map_list).astype("string")
+        unmapped = df['srtid'].isna()
 
         remapping_info = {
             "operation": "remap_srtid_from_email_file",
+            "email_column": email_column,
             "dataframe_row_count": int(len(df)),
             "total_raters_in_map_list": int(len(email_srt_map_list)),
-            "no_match_row_count": int((df['srtid'] == 'UNMAPPED').sum())
+            "no_match_row_count": int(unmapped.sum()),
+            "no_match_distinct_emails": int(emails[unmapped].nunique()),
         }
         processed_dict["pre_process"] = remapping_info
 
         # drop unmapped rows
-        df = df[df['srtid'] != 'UNMAPPED'].copy()
+        df = df[~unmapped].copy()
 
     
 
