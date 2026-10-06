@@ -632,6 +632,9 @@ def process_file(raw_file_path, project_metadata, data_week):
         
 
         project_config['module_config']['reporting_week'] = pd.to_datetime(data_week, errors="coerce").strftime("%Y-%m-%d") # Add reporting week for dataset with no job date
+        # The dispatcher hands the transformer only the first sheet of the file; a module that
+        # needs another sheet, or sibling files in earlier week folders, reads them from here.
+        project_config['module_config']['raw_file_path'] = raw_file_path
 
         # Weekly rater exclusion file (FOB-551) - loaded before the transform so a broken
         # file fails fast; applied to the transformer output below.

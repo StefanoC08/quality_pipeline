@@ -118,6 +118,8 @@ For `"ADHOC"`, the pipeline imports `pipeline_lib.project_transformers.mod_<proj
 
 The body of `module_config` depends on the selected `module`. All modules share a common set of **pre-processing directives** that run before the module-specific logic. Module-specific keys are described in the sections that follow.
 
+The transform stage also injects two keys at run time (never set them in the masterfile): `reporting_week` (the week folder's Friday, `YYYY-MM-DD`) and `raw_file_path` (the full path of the raw file being transformed — the dispatcher's dataframe is only the first sheet of a workbook, so a module that needs another sheet or sibling files in earlier week folders re-reads from here).
+
 ---
 
 ### Pre-processing Directives (all modules)
