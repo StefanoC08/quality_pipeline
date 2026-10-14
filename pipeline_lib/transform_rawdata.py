@@ -304,6 +304,18 @@ def _exclusion_notes(exclusion):
     return notes
 
 
+def _win_long_path(path):
+    """Extended-length prefix for paths over the Windows MAX_PATH limit (260). Raw files
+    with long export names (Halo hash-named CSVs) push the `<name>_po-resolution_<ts>.jsonl`
+    sidecar past it, and open() then fails with FileNotFoundError."""
+    if os.name != "nt":
+        return path
+    abs_path = os.path.abspath(path)
+    if len(abs_path) < 248 or abs_path.startswith("\\\\?\\"):
+        return path
+    return "\\\\?\\" + abs_path
+
+
 # --- Generate report/log info
 def generate_report(folder, rawfile, ingestion_result, project_id, data_week, project_metadata, log,
                     source_info=None, output_filenames=None, content_weeks=None):
@@ -442,7 +454,7 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
         except Exception as e:
             logger.warning(f"Could not remove old report {old_report}: {e}")
 
-    report_file_path = os.path.join(folder, f"{rawfilename}_report_{timestamp_file}.txt")
+    report_file_path = _win_long_path(os.path.join(folder, f"{rawfilename}_report_{timestamp_file}.txt"))
 
     with open(report_file_path, "w") as report_file:
         report_file.write(str(text))
@@ -457,7 +469,7 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
             except Exception as e:
                 logger.warning(f"Could not remove old PO-resolution file {old_resolution_file}: {e}")
 
-        resolution_file_path = os.path.join(folder, resolution_filename)
+        resolution_file_path = _win_long_path(os.path.join(folder, resolution_filename))
         with open(resolution_file_path, "w", encoding="utf-8") as resolution_file:
             for entry in resolution_detail:
                 resolution_file.write(json.dumps(entry, default=str) + "\n")
