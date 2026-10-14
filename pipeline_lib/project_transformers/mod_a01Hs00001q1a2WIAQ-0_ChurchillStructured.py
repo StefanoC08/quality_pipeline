@@ -10,10 +10,24 @@ bottom of each function):
   - "contributor": structured_description_appen_rater_stats_prod_daily_*.csv - one row
     per (day, reviewer_id), with total_jobs_reviewed/double_reviews and 3
     "question_<name>_agreement" columns (a 0-1 double-review agreement rate per question).
-  - "project": structured_description_appen_overall_stats_prod_weekly_*.csv (WEEKLY, not
-    daily - the weekly file is already the correctly reviews-weighted total for the
-    closed week) - one row of project-wide totals with the same 3 question_*_agreement
-    columns plus total_reviews/double_reviews.
+  - "project": annotation_structured_description_rater_stats_last_7_days_*.csv with
+    `file_select: "latest"` (2026-10, FOB-572) - the AUDIT-based rolling export, one file
+    per day; the engine hands this module only the lexicographically last one of the week
+    (the week-ending/Friday-dated file, whose 7-day window IS the reporting week). Unlike
+    the other two Churchill feeds (consensus/double-review is their client-approved
+    methodology, so their overall_stats_prod_weekly file is correct), Structured
+    Description's client methodology is the audit score: the reported Effectiveness
+    Score comes from this file's "all" row - per-annotator rows plus a final
+    Annotator ID = "all" row the client already weighted the way they want. Per the
+    requesting team, the "all" row is reported VERBATIM (its Fraction columns are NOT
+    recomputable from its Count columns - e.g. "Fraction: all correct" 0.8288 vs
+    Count all correct / Count with audit = 0.685 on the 2026-10-09 file - the weighting
+    lives only in the fractions), and the individual annotator rows are deliberately NOT
+    aggregated nor used for the contributor grain, which stays on the double-review
+    daily files above. The previous "project" source
+    (structured_description_appen_overall_stats_prod_weekly_*.csv, double-review
+    consensus - see git history) was replaced because its scores can never match the
+    required audit-based Effectiveness Score.
 
 The "objective"/"workflow" QL levels are never declared source grains here - they are
 derived in cascade from the "contributor" grain. This module opts into the engine's
@@ -28,7 +42,8 @@ the multi rule divides weight_*, which stay NA). `smr-workflow` / `smr-rater-lab
 (the pre-QL legacy levels) are gone with no replacement; `smr-rater-label` in
 particular is retired without a successor level.
 
-Limits inherent to this source (documented inline where each field is computed):
+Limits inherent to the DOUBLE-REVIEW source (the contributor grain; the project grain's
+figures now come verbatim from the audit file's "all" row - see _generate_project):
   - No job-id column: a real distinct-job count is not available, so `jobs_distinct`
     stays NA rather than being approximated by a review-instance count.
   - No confusion matrix: tp/fp/tn/fn, labels_exact/labels_relative and weight_* stay NA;
@@ -60,12 +75,48 @@ import pipeline_lib.preaggregated_engine as preaggregated_engine
 # already-produced ladder DataFrame for these levels, not raw source data.
 CASCADE_LEVELS_HANDLED = frozenset({"objective", "workflow"})
 
-# Shared between overall_stats (project grain) and rater_stats (contributor grain).
+# Double-review agreement columns of the DAILY rater_stats source (contributor grain
+# only, since the project grain moved to the audit file - FOB-572).
 QUESTION_AGREEMENT_COLUMNS = [
     "question_right_product_page_agreement",
     "question_title_agreement",
     "question_description_agreement",
 ]
+
+# Audit-based last_7_days source (project/project_label grains, FOB-572). One row per
+# annotator plus the final Annotator ID = "all" row, which is the ONLY row this module
+# reads: the client pre-weighted its Fraction columns (they are not recomputable from
+# the Count columns), so fractions are reported verbatim and the counts are carried as
+# the label correct/total counters the WBR team asked for. The
+# "... description correct (deprecated)" column pair is deliberately excluded.
+AUDIT_ANNOTATOR_ID_COLUMN = "Annotator ID"
+AUDIT_ALL_ROW_ID = "all"
+AUDIT_JOBS_COLUMN = "Count: with audit"
+AUDIT_ALL_CORRECT_COUNT_COLUMN = "Count: all correct"
+AUDIT_ALL_CORRECT_FRACTION_COLUMN = "Fraction: all correct"
+# label name -> (correct-count column, client-weighted fraction column)
+AUDIT_QUESTION_COLUMNS = {
+    "url_classification": ("Count: URL classification correct", "Fraction: URL classification correct"),
+    "title": ("Count: title correct", "Fraction: title correct"),
+    "main_description": ("Count: main-description correct", "Fraction: main-description correct"),
+    "additional_description": ("Count: additional-description correct", "Fraction: additional-description correct"),
+}
+
+
+def _audit_all_row(combined_df):
+    """The "all" row of the (single, file_select="latest") audit file - last one wins on
+    the rare chance of a duplicate. Its absence fails the item LOUDLY (ValueError caught
+    by the engine, item marked failed): returning an empty frame instead would let
+    build_ladder() silently roll ql-project up from the double-review workflow level,
+    reporting exactly the consensus number this grain exists to replace."""
+    ids = combined_df[AUDIT_ANNOTATOR_ID_COLUMN].astype(str).str.strip().str.lower()
+    all_rows = combined_df[ids == AUDIT_ALL_ROW_ID]
+    if all_rows.empty:
+        raise ValueError(
+            f"No '{AUDIT_ALL_ROW_ID}' row in the audit last_7_days file - the project-level "
+            "Effectiveness Score cannot be derived (FOB-572)"
+        )
+    return all_rows.iloc[-1]
 
 # Exact output column order for each QL level - must match
 # pipeline_lib/sql/levels/level_contributor.sql and level_project.sql column-for-column
@@ -269,39 +320,56 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
 
 
 def _generate_project(combined_df, weekdatestr, project_metadata):
-    """combined_df is already scoped to this level's declared source grain (the WEEKLY
-    overall_stats file for the reporting week, chosen over the daily files because it is
-    already the correctly reviews-weighted project total) by the aggregate engine.
+    """combined_df is already scoped to this level's declared source grain by the
+    aggregate engine: the single week-ending-dated audit last_7_days file (FOB-572,
+    `file_select: "latest"` - its rolling 7-day window IS the reporting week). Only its
+    "all" row is used, verbatim (see the module docstring and _audit_all_row): score ==
+    accuracy is the client-weighted "Fraction: all correct", jobs_total/jobs_correct are
+    the REAL audit counts, and labels_total/labels_correct the per-question count sums.
+    Two inherent mismatches, both intentional: jobs_correct/jobs_total != score (the
+    client's weighting lives only in the fraction), and this level's audit-based figures
+    differ from the double-review contributor/objective/workflow levels above it.
     Cross-segment rollup is not needed here: this project has exactly one segment, so
-    the weekly file's own totals ARE the ql-project row - segments_distinct is fixed
+    the "all" row's own totals ARE the ql-project row - segments_distinct is fixed
     at 1 rather than derived by the QL engine from sibling-segment fact tables (there are
     none - this project has no eval parquet at all)."""
     if combined_df.empty:
         return pd.DataFrame(columns=PROJECT_COLUMNS)
 
-    # Normally exactly one row; iloc[-1] mirrors the legacy weekly-file precedence
-    # (last row wins on the rare chance of a duplicate/rerun weekly file).
-    row = combined_df.iloc[-1]
-    score = _mean_of_questions(row)
-    jobs_total = pd.to_numeric(row.get("double_reviews"), errors="coerce")
-    jobs_correct = (
-        round(score * jobs_total) if pd.notna(score) and pd.notna(jobs_total) else np.nan
-    )
-    labels_total, labels_correct = _label_counters(row, jobs_total)
+    row = _audit_all_row(combined_df)
+    score = pd.to_numeric(row.get(AUDIT_ALL_CORRECT_FRACTION_COLUMN), errors="coerce")
+    score = float(score) if pd.notna(score) else np.nan
+    jobs_total = pd.to_numeric(row.get(AUDIT_JOBS_COLUMN), errors="coerce")
+    jobs_correct = pd.to_numeric(row.get(AUDIT_ALL_CORRECT_COUNT_COLUMN), errors="coerce")
+
+    # The label correct/total counts the WBR team asked for: sum of the per-question
+    # correct counts over (questions x audited jobs). The per-question effective
+    # denominators can be slightly lower than "Count: with audit" (the fractions imply
+    # e.g. 2384 vs 2388 - not every audit covers every question), so these counters are
+    # a close additive approximation; the Fraction columns stay the authoritative scores.
+    question_counts = pd.to_numeric(
+        pd.Series({label: row.get(count_col) for label, (count_col, _) in AUDIT_QUESTION_COLUMNS.items()}),
+        errors="coerce",
+    ).dropna()
+    if question_counts.empty or pd.isna(jobs_total):
+        labels_total, labels_correct = np.nan, np.nan
+    else:
+        labels_total = round(len(question_counts) * float(jobs_total))
+        labels_correct = round(float(question_counts.sum()))
 
     result = {
         "mercury_project_id": project_metadata["mercury_project_id"],
         "reporting_week": weekdatestr,
         "segments_distinct": 1,
-        # Not present in this pre-aggregated weekly total; only the "contributor" grain
-        # exposes rater identities.
+        # The audit file does list individual annotators, but per the requesting team
+        # only its "all" row is consumed (the individual lines are explicitly not used),
+        # so rater-derived figures keep coming from the "contributor" grain alone.
         "contributors_active": pd.NA,
         "jobs_distinct": pd.NA,
         "auditors_distinct": pd.NA,
         "audit_queues_distinct": pd.NA,
         "rating_queues_distinct": pd.NA,
         "objectives_distinct": pd.NA,
-        # Reconstructed from the question agreement rates - see _label_counters().
         "labels_total": labels_total,
         "labels_correct": labels_correct,
         "tp": pd.NA, "fp": pd.NA, "tn": pd.NA, "fn": pd.NA,
@@ -318,11 +386,11 @@ def _generate_project(combined_df, weekdatestr, project_metadata):
         "f1": pd.NA,
         "exact_agreement": pd.NA,
         "relative_agreement": pd.NA,
-        # Not computable from this source: the weekly overall_stats file is a single
-        # project-wide total with no per-objective or per-rater breakdown at all.
+        # Not computable from this source: the "all" row is a single project-wide total
+        # with no per-objective breakdown.
         # preaggregated_engine.build_ladder() backfills these 4 columns from the
-        # cascaded "workflow" level (numerically equivalent for a single-segment
-        # project, which is the only case this module ever writes ql-project for).
+        # cascaded "workflow" level (which stays double-review-based - acceptable, since
+        # the target panel is about rater counts vs target, not the headline score).
         "project_objective_target": pd.NA,
         "raters_above_target": pd.NA,
         "raters_evaluated": pd.NA,
@@ -335,14 +403,20 @@ def _generate_project(combined_df, weekdatestr, project_metadata):
 
 # ---------------------------------------------------------------------------------------
 # Label ladder (cfg.QL_LABEL_LEVELS, 2026-09): each "question" IS a label. The daily
-# rater_stats carry one agreement rate per (rater, question) and the weekly overall_stats
-# one per question - so this module declares "contributor_label" and "project_label" as
-# source grains (same files as "contributor"/"project"; the DSL's source_grains must
-# list them with the same file_pattern), and the engine rolls "objective_label" /
-# "workflow_label" up generically. Label-ladder rules: jobs_* always NA, no target panel,
-# score label-based. Here weight_* == labels_* (every question weighs 1), so the engine's
-# base-"multi" rule (weight_correct/weight_total) works natively at the rolled-up
-# levels - no job fallback needed on this chain.
+# rater_stats carry one double-review agreement rate per (rater, question) -
+# "contributor_label" - and the audit last_7_days file's "all" row one audit fraction per
+# question (FOB-572) - "project_label" (same files as "contributor"/"project"; the DSL's
+# source_grains must list them with the same file_pattern, project_label with
+# file_select "latest" too). The engine rolls "objective_label"/"workflow_label" up
+# generically from contributor_label. Label-ladder rules: jobs_* always NA, no target
+# panel, score label-based. On the contributor chain weight_* == labels_* (every question
+# weighs 1), so the engine's base-"multi" rule (weight_correct/weight_total) works
+# natively at the rolled-up levels - no job fallback needed. NOTE: the two label sources
+# use different question sets AND different label names (double-review:
+# right_product_page/title/description vs audit: url_classification/title/
+# main_description/additional_description incl. the extra question) - ql-project-label is
+# audit-based by requirement and will not line up label-for-label with
+# ql-contributor-label/ql-objective-label/ql-workflow-label.
 # ---------------------------------------------------------------------------------------
 
 def _label_name(question_column):
@@ -429,17 +503,41 @@ def _generate_contributor_label(combined_df, weekdatestr, project_metadata):
 
 
 def _generate_project_label(combined_df, weekdatestr, project_metadata):
-    """ql-project-label: one row per question from the WEEKLY overall_stats row (same
-    precedence rule as _generate_project: last row wins). Single-segment project, so
+    """ql-project-label: one row per audit question from the "all" row of the
+    week-ending audit last_7_days file (FOB-572; same row _generate_project uses).
+    score == accuracy is the client-weighted per-question Fraction, VERBATIM;
+    labels_correct is the question's real correct count and labels_total the "Count:
+    with audit" denominator (close approximation - see _generate_project; the fraction
+    stays authoritative, so labels_correct/labels_total may differ slightly from score).
+    weight_* == labels_* as on the contributor label chain. Single-segment project, so
     segments_distinct is the literal 1 - the same guard that lets ql-project be written
     here applies to ql-project-label."""
     columns = list(preaggregated_engine.LEVEL_COLUMN_ORDER["project_label"])
     if combined_df.empty:
         return pd.DataFrame(columns=columns)
 
-    row = combined_df.iloc[-1]
+    row = _audit_all_row(combined_df)
+    jobs_total = pd.to_numeric(row.get(AUDIT_JOBS_COLUMN), errors="coerce")
+    label_rows = []
+    for label, (count_col, fraction_col) in AUDIT_QUESTION_COLUMNS.items():
+        fraction = pd.to_numeric(row.get(fraction_col), errors="coerce")
+        correct = pd.to_numeric(row.get(count_col), errors="coerce")
+        if pd.isna(fraction) and pd.isna(correct):
+            continue
+        labels_total = round(float(jobs_total)) if pd.notna(jobs_total) else np.nan
+        labels_correct = round(float(correct)) if pd.notna(correct) else np.nan
+        label_rows.append({
+            "label": label,
+            "labels_total": labels_total,
+            "labels_correct": labels_correct,
+            "weight_total": labels_total,
+            "weight_correct": labels_correct,
+            "score": float(fraction) if pd.notna(fraction) else np.nan,
+            "accuracy": float(fraction) if pd.notna(fraction) else np.nan,
+        })
+
     rows = []
-    for lr in _label_rows(row, row.get("double_reviews")):
+    for lr in label_rows:
         result = {
             "mercury_project_id": project_metadata["mercury_project_id"],
             "reporting_week": weekdatestr,

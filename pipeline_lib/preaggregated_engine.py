@@ -4,7 +4,12 @@ Routed from transform_rawdata.process_item() when the DSL `module` key is "PREAG
 (the legacy DSL value "AGGREGATE" is canonicalised to this before dispatch - see
 process_item()). These projects never produce eval parquet: for each source grain
 declared in module_config.source_grains (fallback: the legacy key aggregation_levels,
-same shape - a per-level {"file_pattern": ...} mapping), this module re-globs whatever
+same shape - a per-level {"file_pattern": ...} mapping, optional per-level
+`"file_select": "latest"` to hand the module ONLY the lexicographically last matching
+file instead of the concatenation of all of them - for rolling-window exports that land
+once per day where only the week-ending-dated one represents the reporting week, e.g.
+Churchill Structured's annotation_*_rater_stats_last_7_days_<ISO date>.csv; any other
+file_select value is a loud, item-failing ValueError), this module re-globs whatever
 source files currently exist in the project's weekly raw folder and hands the
 concatenation to the project's dedicated reshape module's
 
@@ -516,22 +521,28 @@ def process_preaggregated_item(item, project_metadata):
 
     combined_by_pattern = {}
 
-    def get_combined_df(file_pattern):
-        if file_pattern not in combined_by_pattern:
+    def get_combined_df(file_pattern, file_select=None):
+        cache_key = (file_pattern, file_select)
+        if cache_key not in combined_by_pattern:
             matches = sorted(
                 m for m in glob.glob(os.path.join(week_folder, file_pattern))
                 if not rater_exclusion.is_exclusion_file(m)
             )
+            if file_select == "latest" and matches:
+                # Dates in these filenames are ISO (YYYY-MM-DD), so the lexicographic
+                # sort above is chronological: keep only the newest file of the family
+                # for the week (e.g. the Friday-dated rolling last-7-days export).
+                matches = matches[-1:]
             daily_dfs = []
             for match in matches:
                 try:
                     daily_dfs.append(pu.load_df_from_filepath(match, sheet_name=sheet_name))
                 except Exception as e:
                     logger.warning(f"Could not load preaggregated source file {match}: {e}")
-            combined_by_pattern[file_pattern] = (
+            combined_by_pattern[cache_key] = (
                 pd.concat(daily_dfs, ignore_index=True) if daily_dfs else pd.DataFrame()
             )
-        return combined_by_pattern[file_pattern]
+        return combined_by_pattern[cache_key]
 
     declared = {}
     try:
@@ -541,7 +552,16 @@ def process_preaggregated_item(item, project_metadata):
                 logger.error(f"Missing file_pattern for level '{level}' in project {project_id}")
                 continue
 
-            combined_df = get_combined_df(file_pattern)
+            file_select = level_config.get("file_select")
+            if file_select not in (None, "latest"):
+                # Same loudness contract as an unknown source_grains level: a typo here
+                # silently concatenating 7 rolling-window files would corrupt the level.
+                raise ValueError(
+                    f"Unknown file_select '{file_select}' for level '{level}' in project "
+                    f"{project_id} - the only supported value is 'latest'"
+                )
+
+            combined_df = get_combined_df(file_pattern, file_select)
             if combined_df.empty:
                 logger.info(
                     f"No source files yet for level '{level}' (pattern {file_pattern}) - "
