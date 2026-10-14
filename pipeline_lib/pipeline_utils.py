@@ -648,7 +648,9 @@ def save_df_to_filepath(df, output_path):
         lineterminator="\n"
     )
 
-def has_at_least_one_data_row(file_path):
+def has_at_least_one_data_row(file_path, unreadable=None):
+    # `unreadable`: optional list; a file that raises on read (transient sync/lock errors,
+    # e.g. [Errno 22]) is appended to it so the caller can tell "unreadable" from "empty".
     try:
         if file_path.lower().endswith(".csv"):
             df_sample = pd.read_csv(file_path, nrows=2)
@@ -659,6 +661,8 @@ def has_at_least_one_data_row(file_path):
         return len(df_sample) >= 1
     except Exception as e:
         logging.warning(f"Error reading file {file_path}: {e}")
+        if unreadable is not None:
+            unreadable.append(os.path.basename(file_path))
         return False
 
 # PROJECT FOLDERS AND WEEK FOLDERS

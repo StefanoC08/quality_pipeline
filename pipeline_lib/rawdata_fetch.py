@@ -86,14 +86,25 @@ def scan_rawdata_week_folder(project_metadata, data_week, raw_data_root, last_sn
     try:
         # Consider only non-empty CSV/Excel files with at least one data row
         allowed_exts = ('.csv', '.xls', '.xlsx')
+        unreadable_files = []
         files_available = [
             f for f in os.listdir(folder_path)
             if f.lower().endswith(allowed_exts)
             and 'notused' not in f.lower()
             and not rater_exclusion.is_exclusion_file(f)
             and os.path.getsize(os.path.join(folder_path, f)) > 0
-            and pu.has_at_least_one_data_row(os.path.join(folder_path, f))
+            and pu.has_at_least_one_data_row(os.path.join(folder_path, f), unreadable_files)
         ]
+
+        # A read error is not an empty file: don't let the folder hash freeze this result,
+        # otherwise the "hash unchanged" shortcut replays it forever (the file never changes
+        # again once synced). A blank hash never matches, so the next run rescans.
+        if unreadable_files:
+            logger.warning(
+                f"Unreadable files in {project_id} ({project_name}) {folder_name}, "
+                f"will rescan next run: {unreadable_files}"
+            )
+            directory_hash = ""
 
         if not files_available:
             logger.debug(f"Empty folder: {folder_path}")
