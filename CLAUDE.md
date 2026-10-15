@@ -185,10 +185,14 @@ that declares **no** label grain gets the degenerate `label` NULL copy of each s
 produced (`derive_label_level_from_twin()`, `cfg.QL_LABEL_TWIN`, panel copied verbatim, origin
 `preaggregated_rollup`) so every project carries the same table set; a module that declares **any**
 label grain gets no degenerate rows (finer undeclared label levels stay absent). The three Churchill
-modules declare `contributor_label` (daily rater×question rates) and `project_label` (weekly
-per-question totals) — same files as `contributor`/`project`, so the DSL `source_grains` lists them
-with the same `file_pattern` — with `weight_* == labels_*` (weight 1 per question) so the base-multi
-rule works natively on this chain, no job fallback. **`ql-stream-label`** (`stream_label`, in
+modules declare `contributor_label` and `project_label` — same files as `contributor`/`project`, so
+the DSL `source_grains` lists them with the same `file_pattern` — with `weight_* == labels_*` so the
+label-chain rollup works natively, no job fallback. Structured Description (2026-10) reads ALL four
+grains from the single latest audit `*rater_stats_last_7_days_*` file (base `audit`): per-label
+counters use the IMPLIED denominator `round(Count/Fraction)` — the file's `Fraction:` columns are NOT
+`Count/with_audit`, each label has its own smaller evaluated denominator — and the label tables carry
+an extra PM-facing `label="all"` row (the job summary, excluded from the non-label grains'
+`labels_*`/score, where it feeds `jobs_*` instead). **`ql-stream-label`** (`stream_label`, in
 `cfg.QL_SQL_ONLY_LEVELS` next to `stream`, `level_stream_label.sql`) is stream's label twin — key
 (queue, PO, label), same label-ladder rules — and inherits stream's declare-only status (no
 coarsening chain reaches it); when a PREAGGREGATED module doesn't declare it, `build_ladder()` writes
@@ -297,8 +301,10 @@ Routing in `dispatcher.py` via the DSL's `module` key:
   modules reconstruct them one-label-per-question since 2026-09, but the multi rule divides `weight_*`,
   not `labels_*`) rolls up to `score`/`accuracy` NULL. The opt-in answer is
   `preaggregated_engine.rollup_with_job_fallback()` (generic `_rollup` + fill NULL `score`/`accuracy`
-  with `jobs_correct/jobs_total`), called from `generate_report()` under `CASCADE_LEVELS_HANDLED` — the
-  three Churchill modules do exactly this for `objective`/`workflow`; do NOT "fix" this by patching
+  with `jobs_correct/jobs_total`), called from `generate_report()` under `CASCADE_LEVELS_HANDLED` — two
+  Churchill modules (Correctness-Media, Price and Availability) do exactly this for `objective`/`workflow`;
+  the third (Structured Description) moved to base `audit` on a single audit-file source (2026-10) and
+  dropped the opt-in, its rollups work natively; do NOT "fix" this by patching
   `_recompute_metric_panel`/the SQL templates (shared semantics) or by faking label counters. A level *finer*
   than every declared grain can't be derived and stays absent, logged once. `ql-project` is skipped with
   a warning whenever sibling segments are present (the SQL path's `ql_sync.process_ql_item` owns that
