@@ -7,7 +7,14 @@
 -- TRY_CAST keeps non-numeric responses from erroring: they count as not-relative,
 -- matching the legacy templates.
 --
--- Rendered by runner.py with: {input_path}
+-- Agreement unit (DSL `agreement_unit`, {agreement_unit}): 'label' (default) leaves
+-- job_override_score NULL, so scores are label-based. 'job' emits job_override_score = 1/0 per
+-- (job, rater): 1 only when EVERY label of the job agrees with its consensus (within tolerance),
+-- 0 otherwise; NULL - the job is not scorable (fact_job gives it jobs_total = 0) - when any of
+-- the rater's labels has no consensus (agreement can then be neither confirmed nor denied).
+--
+-- Rendered by runner.py with: {input_path}, {consensus_rule} ('majority' | 'plurality' | 'plurality_median'),
+-- {agreement_unit} ('label' | 'job').
 WITH filtered AS (
     SELECT *
     FROM {input_path}
@@ -42,16 +49,68 @@ label_occurrences AS (
     FROM kept
     GROUP BY pipeline_project_id, job_id, label, rater_response
 ),
+label_medians AS (
+    -- median of ALL the responses of a (job, label); NULL when the label is not numeric
+    -- (e.g. Yes/No), which is what keeps the median tie-break away from non-ordinal labels.
+    SELECT pipeline_project_id, job_id, label,
+           MEDIAN(TRY_CAST(rater_response AS DOUBLE)) AS median_response
+    FROM kept
+    GROUP BY pipeline_project_id, job_id, label
+),
+label_ranked AS (
+    SELECT o.*,
+        m.median_response,
+        MAX(o.response_count) OVER w AS top_count,
+        COUNT(*) FILTER (WHERE o.response_count = MAX_TOP.top_count) OVER w AS tied_n,
+        ROW_NUMBER() OVER (
+            PARTITION BY o.pipeline_project_id, o.job_id, o.label
+            ORDER BY CASE WHEN o.response_count = MAX_TOP.top_count THEN 0 ELSE 1 END,
+                     ABS(TRY_CAST(o.rater_response AS DOUBLE) - m.median_response),
+                     TRY_CAST(o.rater_response AS DOUBLE)
+        ) AS pick_rank
+    FROM label_occurrences o
+    JOIN label_medians m USING (pipeline_project_id, job_id, label)
+    JOIN (
+        SELECT pipeline_project_id, job_id, label, MAX(response_count) AS top_count
+        FROM label_occurrences
+        GROUP BY pipeline_project_id, job_id, label
+    ) MAX_TOP USING (pipeline_project_id, job_id, label)
+    WINDOW w AS (PARTITION BY o.pipeline_project_id, o.job_id, o.label)
+),
 label_final_decision AS (
     SELECT *,
-        CASE WHEN response_count > (total_responses_count / 2) THEN 1 ELSE 0 END AS majority,
+        -- majority rule (default): strict > 50% of the responses.
+        -- plurality rule (DSL `consensus_rule: plurality`): the most frequent response,
+        -- provided it is UNIQUE - a tie for first place leaves the label without consensus.
+        -- plurality_median: as plurality, but a tie for first place is broken by picking the
+        -- tied response closest to the median of all the job's responses (lowest value on equal
+        -- distance); a label with no numeric median (Yes/No) keeps the tie unresolved.
         CASE
+            WHEN '{consensus_rule}' IN ('plurality', 'plurality_median')
+                THEN CASE WHEN response_count = top_count THEN 1 ELSE 0 END
+            ELSE CASE WHEN response_count > (total_responses_count / 2) THEN 1 ELSE 0 END
+        END AS majority,
+        CASE
+            WHEN '{consensus_rule}' = 'plurality' THEN
+                CASE
+                    WHEN total_responses_count >= 2
+                         AND response_count = top_count
+                         AND tied_n = 1 THEN 1
+                    ELSE 0
+                END
+            WHEN '{consensus_rule}' = 'plurality_median' THEN
+                CASE
+                    WHEN total_responses_count >= 2
+                         AND response_count = top_count
+                         AND (tied_n = 1 OR (median_response IS NOT NULL AND pick_rank = 1)) THEN 1
+                    ELSE 0
+                END
             WHEN total_responses_count > 2 THEN 1
             WHEN total_responses_count = 2
                  AND response_count > (total_responses_count / 2) THEN 1
             ELSE 0
         END AS is_there_consensus
-    FROM label_occurrences
+    FROM label_ranked
 ),
 label_correct AS (
     SELECT pipeline_project_id, job_id, label, rater_response AS consensus_response
@@ -77,6 +136,13 @@ flagged AS (
     FROM kept k
     LEFT JOIN label_correct c
       USING (pipeline_project_id, job_id, label)
+),
+job_outcome AS (
+    SELECT pipeline_project_id, job_id, rater_id,
+           CASE WHEN '{agreement_unit}' = 'job' AND MIN(determined) = 1.0
+                THEN MIN(is_within_one) ELSE NULL END AS job_agree
+    FROM flagged
+    GROUP BY pipeline_project_id, job_id, rater_id
 )
 SELECT
     f.mercury_project_id,
@@ -109,7 +175,7 @@ SELECT
     f.determined * COALESCE(f.weight, 1.0) AS weight_total,
     f.determined * f.is_within_one * COALESCE(f.weight, 1.0) AS weight_correct,
 
-    NULL::DOUBLE AS job_override_score,
+    jo.job_agree AS job_override_score,
 
     f.pipeline_base,
     f.pipeline_metric,
@@ -117,6 +183,8 @@ SELECT
 FROM flagged f
 JOIN auditors a
   USING (pipeline_project_id, job_id, rater_id, label)
+JOIN job_outcome jo
+  USING (pipeline_project_id, job_id, rater_id)
 LEFT JOIN obj_map om
   ON f.rater_id = om.rater_id
 LEFT JOIN market_map mm

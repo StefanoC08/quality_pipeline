@@ -92,7 +92,7 @@ metric_scored AS (
             WHEN 'relative' THEN CASE WHEN labels_total = 0 THEN NULL ELSE labels_relative / labels_total END
             WHEN 'relative agreement' THEN CASE WHEN labels_total = 0 THEN NULL ELSE labels_relative / labels_total END
             ELSE CASE
-                WHEN '{base}' IN ('halo', 'audit') THEN COALESCE(score_job, score_label)
+                WHEN {job_score_base} THEN COALESCE(score_job, score_label)
                 ELSE score_label
             END
         END AS score
@@ -128,7 +128,7 @@ SELECT
     -- accuracy: the named panel's base-dependent counterpart to `score` - exactly the
     -- old ELSE branch of the score CASE (score_job/score_label are still real columns of
     -- `scored`/`metric_scored` above, just no longer part of this final panel).
-    CASE WHEN '{base}' IN ('halo', 'audit') THEN COALESCE(score_job, score_label) ELSE score_label END AS accuracy,
+    CASE WHEN {job_score_base} THEN COALESCE(score_job, score_label) ELSE score_label END AS accuracy,
     CASE WHEN tp + fp = 0 THEN NULL ELSE tp / (tp + fp) END AS precision,
     CASE WHEN tp + fn = 0 THEN NULL ELSE tp / (tp + fn) END AS recall,
     CASE WHEN 2 * tp + fp + fn = 0 THEN NULL ELSE 2 * tp / (2 * tp + fp + fn) END AS f1,

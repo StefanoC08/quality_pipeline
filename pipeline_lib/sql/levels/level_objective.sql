@@ -101,7 +101,7 @@ rater_scores AS (
             WHEN 'relative' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_relative / l.labels_total END
             WHEN 'relative agreement' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_relative / l.labels_total END
             ELSE CASE
-                WHEN '{base}' IN ('halo', 'audit')
+                WHEN {job_score_base}
                 THEN COALESCE(
                     CASE WHEN j.jobs_total = 0 THEN NULL ELSE j.jobs_correct / j.jobs_total END,
                     CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
@@ -172,7 +172,7 @@ SELECT
         WHEN 'relative' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_relative / l.labels_total END
         WHEN 'relative agreement' THEN CASE WHEN l.labels_total = 0 THEN NULL ELSE l.labels_relative / l.labels_total END
         ELSE CASE
-            WHEN '{base}' IN ('halo', 'audit')
+            WHEN {job_score_base}
             THEN COALESCE(
                 CASE WHEN j.jobs_total = 0 THEN NULL ELSE j.jobs_correct / j.jobs_total END,
                 CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END
@@ -184,7 +184,7 @@ SELECT
     -- old ELSE branch above (score_job/score_label, no longer output as their own
     -- columns at this level).
     CASE
-        WHEN '{base}' IN ('halo', 'audit')
+        WHEN {job_score_base}
         THEN COALESCE(
             CASE WHEN j.jobs_total = 0 THEN NULL ELSE j.jobs_correct / j.jobs_total END,
             CASE WHEN l.weight_total = 0 THEN NULL ELSE l.weight_correct / l.weight_total END

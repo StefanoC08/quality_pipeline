@@ -32,6 +32,9 @@ The DSL intentionally has no separate schema file; it lives inline in the projec
 | `module_config` | Yes | Module-specific transformation instructions |
 | `exclusion_roles` | No | Role values of the weekly rater exclusion file that mean "exclude" (list of strings, case-insensitive). Default `["training", "trainee", "in training"]`. Only used when the file has a role column. See [pipeline.md — Rater exclusion file](pipeline.md#rater-exclusion-file) |
 | `requires_exclusion_file` | No | `true` adds a warning to the ingestion report when a week folder has no rater exclusion file. Default `false` |
+| `min_instances_per_job` | No | Integer ≥ 1. Drops every job rated by fewer than N **distinct raters** from the transformer output (e.g. `2` keeps only jobs with 2+ multireview instances). Default: no filter. See [`min_instances_per_job`](#min_instances_per_job) |
+| `consensus_rule` | No | `"majority"` (default), `"plurality"` or `"plurality_median"`. Consensus rule of the multi-review fact derivation, read at QL time by `ql_sync` (not frozen into eval). `majority` = strict >50% of the responses; `plurality` = the most frequent response, **only if unique** (a tie for first place leaves that label without consensus, `labels_total = 0`). `plurality_median` = plurality, but a tie for first place is broken by picking the tied response **closest to the median of all the job's responses** (lowest value on equal distance); it needs a numeric label (the ordinal codes) - a non-numeric label such as Yes/No keeps the tie unresolved (no consensus). Honoured by `fact_ordm.sql` only (bases `halo`/`audit`/`multi` ignore it). Any other value fails the QL item. Used by Melody (FOB-571) |
+| `agreement_unit` | No | `"label"` (default) or `"job"`. Base `ordm` only (any other base fails the QL item). `job`: a (job, rater) counts as **one** agreement only when **every** label of the job agrees with its consensus (within tolerance); one disagreeing label makes the whole job a disagreement. A job where any of the rater's labels has no consensus is **not scorable** (`jobs_total = 0`, still counted in `jobs_distinct`). `score`/`accuracy` become `jobs_correct/jobs_total` at levels 2–6 and `stream`; the label ladder (`ql-*-label`) is unaffected (always label-based). Implemented by `fact_ordm.sql` (`job_override_score`) + `fact_job.sql`. Not mirrored in the PREAGGREGATED engine. Used by Melody (FOB-571) |
 
 ---
 
@@ -74,6 +77,53 @@ The three parts are combined into a single regex: `^<begins_with>.*<contains[0]>
 → matches both `Weekly_Old.csv` and `Weekly_OLD.csv`
 
 If all three matching keys (`begins_with`/`contains`/`ends_with`) are omitted or empty, the filter matches every file in the folder (`.*`).
+
+---
+
+## `min_instances_per_job`
+
+Optional, top-level (next to `files_filter`, not inside `module_config`), integer ≥ 1. When set to N ≥ 2,
+every job whose transformer output carries fewer than N **distinct `rater_id`s** is dropped entirely —
+all of its rows, for all raters and labels. `1` is accepted as an explicit no-op; omit the key for the
+same effect.
+
+```json
+{
+  "files_filter": { ... },
+  "dataset_type": "UQD",
+  "module": "UQD",
+  "min_instances_per_job": 2,
+  "module_config": { ... }
+}
+```
+
+**Why it exists.** Multireview sources can export stray instances of old jobs long after their
+week-ending: the week's file then contains a job with a single rating instance whose sibling instance
+lives in a much older export. A lone instance can never form a consensus, so it already scores zero at
+QL time (`fact_multi.sql` requires ≥ 2 agreeing or ≥ 3 responses) — but it still inflates
+`jobs_distinct`, `raters_distinct` and the other volume counters, and shows raters with non-scorable
+work. This key removes those jobs at transform time, visibly, instead of requiring the data provider
+to hand-filter the raw export.
+
+**Semantics and behaviour:**
+
+- Instance = a distinct `rater_id` on the job, counted on the transformer's long output (one job×rater
+  pair counts once regardless of how many label rows it produced).
+- Module-agnostic: applied by `transform_rawdata.process_file()` **after** the dispatcher and **after**
+  the weekly rater exclusion — deliberately, so a job left below the threshold *because* its other
+  instance came from an excluded trainee is dropped too. It never applies to `PREAGGREGATED` projects
+  (they bypass `process_file` entirely).
+- Dropped rows are counted as `skipped_below_min_instances` in the ingestion report's attrition funnel,
+  with `jobs_below_min_instances` (distinct jobs) and the threshold echoed alongside; the counter is
+  recorded (possibly 0) whenever the filter is active, so the report states it ran.
+- An invalid value (non-integer, boolean, < 1) **fails the item** with
+  `transform_error = invalid_min_instances_per_job` — a requested filter that silently didn't run would
+  put the unwanted jobs back in. A transformer output missing `job_id`/`rater_id` fails with
+  `min_instances_columns_missing`; a file where *every* job is below the threshold fails with
+  `all_jobs_below_min_instances`.
+- Note the residual gap: a stale instance that lands in the **same** weekly export as a fresh one makes
+  the job pass the threshold and form a consensus. If that becomes a real problem, the right
+  discriminant is the job/rating date, not the instance count — this key does not cover it.
 
 ---
 

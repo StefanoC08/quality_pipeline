@@ -465,6 +465,16 @@ rows are discarded, never an allow-list. A broken file (invalid ID on a Training
 column, unreadable) fails the item: a silently ignored exclusion would put trainees back in. Full
 contract: docs/pipeline.md "Rater exclusion file".
 
+**Minimum instances per job (`min_instances_per_job`, top-level DSL key, 2026-10)**: optional integer
+≥ 1; when ≥ 2, `process_file()` drops every job with fewer than N distinct `rater_id`s from the
+transformer output (multireview sources that receive stray instances of old jobs past their WE — a
+lone instance already scores zero via the consensus rule, this cleans the volume counters too).
+Applied after the rater exclusion (a job demoted below N by an excluded trainee drops as well), never
+on PREAGGREGATED. Counters: `skipped_below_min_instances` (funnel) + `jobs_below_min_instances`.
+Invalid value / missing `job_id`-`rater_id` columns / all jobs below threshold fail the item loudly
+(`invalid_min_instances_per_job` / `min_instances_columns_missing` / `all_jobs_below_min_instances`).
+Full contract: docs/dsl-reference.md "min_instances_per_job".
+
 **`id_format_check()` rejects Excel-auto-formatted IDs**: any job/rater/auditor ID containing `e`/`E`
 (scientific notation) is discarded. Check raw exports if rows silently drop. All transformer modules
 run it through the shared `transformer_utils.apply_id_checks()`, which splits the drop into two

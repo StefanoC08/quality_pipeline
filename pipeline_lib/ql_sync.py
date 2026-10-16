@@ -186,9 +186,12 @@ def process_ql_item(project_id: str, reporting_week) -> str:
 
     base = pu.get_project_base(project_id, project_list_df)
     fallback_target = pu.get_project_target(project_id, project_list_df)
+    consensus_rule = pu.get_project_consensus_rule(project_id, project_list_df)
+    agreement_unit = pu.get_project_agreement_unit(project_id, project_list_df)
 
     results = runner.run_levels(
-        project_id, week_str, base, fallback_target=fallback_target, levels=PER_ITEM_LEVELS
+        project_id, week_str, base, fallback_target=fallback_target, levels=PER_ITEM_LEVELS,
+        consensus_rule=consensus_rule, agreement_unit=agreement_unit,
     )
     if results is None:
         return "no_parquet"
@@ -200,12 +203,17 @@ def process_ql_item(project_id: str, reporting_week) -> str:
     # derivation is per base, so a sibling on a different base cannot join this union -
     # logged and skipped (rare; revisit if a mixed-base project ever becomes real).
     siblings = sibling_project_ids(project_id)
-    same_base = [pid for pid in siblings if pu.get_project_base(pid, project_list_df) == base]
+    same_base = [
+        pid for pid in siblings
+        if pu.get_project_base(pid, project_list_df) == base
+        and pu.get_project_consensus_rule(pid, project_list_df) == consensus_rule
+        and pu.get_project_agreement_unit(pid, project_list_df) == agreement_unit
+    ]
     excluded = sorted(set(siblings) - set(same_base))
     if excluded:
         logger.warning(
-            "ql-project for %s: sibling segment(s) %s excluded (different base than '%s')",
-            project_id, excluded, base,
+            "ql-project for %s: sibling segment(s) %s excluded (different base, consensus_rule or agreement_unit than '%s'/'%s'/'%s')",
+            project_id, excluded, base, consensus_rule, agreement_unit,
         )
 
     # "project" and its label-ladder twin "project_label" share the same cross-segment
@@ -217,6 +225,7 @@ def process_ql_item(project_id: str, reporting_week) -> str:
         fallback_target=fallback_target,
         levels=cfg.QL_PROJECT_GRAIN_LEVELS,
         input_globs=[runner.eval_glob(pid, week_str) for pid in same_base],
+        consensus_rule=consensus_rule, agreement_unit=agreement_unit,
     )
     if project_results is not None:
         owner = mercury_id_of(project_id)

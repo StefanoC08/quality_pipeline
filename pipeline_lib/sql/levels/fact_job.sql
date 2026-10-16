@@ -6,7 +6,9 @@
 -- instead of an all-or-nothing gate. Audit rows with NO override are a third case -
 -- see the jobs_total/jobs_correct CASEs below for why they get their own branch.
 --
--- Reads the temp table `fact` created by runner.py. No placeholders.
+-- Reads the temp table `fact` created by runner.py. Placeholder: {agreement_unit} ('label' | 'job';
+-- 'job' only ever reaches this template for base ordm, see fact_ordm.sql): in job mode a job
+-- without an override score (a label with no consensus) is NOT scorable: jobs_total = 0.
 SELECT
     ANY_VALUE(mercury_project_id) AS mercury_project_id,
     ANY_VALUE(segment) AS segment,
@@ -30,6 +32,7 @@ SELECT
     CASE
         WHEN AVG(job_override_score) IS NOT NULL THEN 1.0
         WHEN ANY_VALUE(pipeline_base) = 'audit' THEN SUM(weight_total)
+        WHEN '{agreement_unit}' = 'job' THEN 0.0
         WHEN SUM(labels_total) > 0 THEN 1.0
         ELSE 0.0
     END AS jobs_total,
@@ -37,6 +40,7 @@ SELECT
         AVG(job_override_score),
         CASE
             WHEN SUM(labels_total) = 0 THEN 0.0
+            WHEN '{agreement_unit}' = 'job' THEN 0.0
             -- audit with no override has no genuine per-job signal at all: rather than
             -- a per-job ratio normalised to a 1.0 "job count" (like the ELSE branch
             -- below), this job's jobs_correct/jobs_total are set to its own

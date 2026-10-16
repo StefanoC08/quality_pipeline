@@ -595,6 +595,29 @@ def _record_exclusion(transformed_dict, exclusions, exclusion_stats):
     return transformed_dict
 
 
+def _record_min_instances(transformed_dict, min_instances, dropped_rows, jobs_dropped):
+    """Fold a min-instances-per-job pass into the transformer's stats, mirroring
+    _record_exclusion: `skipped_below_min_instances` joins the attrition funnel
+    (matched by prefix) and the module's own output counters are lowered by the
+    same amount so the funnel still balances. Always recorded when the filter is
+    active, so the report states it ran even when nothing was dropped."""
+    transformed_dict = dict(transformed_dict or {})
+    etl = transformed_dict.get("etl")
+    if not isinstance(etl, dict):
+        etl = {}
+    etl = dict(etl)
+    etl["min_instances_per_job"] = min_instances
+    etl["jobs_below_min_instances"] = jobs_dropped
+    etl["skipped_below_min_instances"] = dropped_rows
+    if dropped_rows:
+        for key in ("rows_after_transformation", "rows_final"):
+            count = _as_count(etl.get(key))
+            if count is not None:
+                etl[key] = max(count - dropped_rows, 0)
+    transformed_dict["etl"] = etl
+    return transformed_dict
+
+
 # --- Process file by selecting the proper transformer and saves it to an output path as transformed
 def process_file(raw_file_path, project_metadata, data_week):
     logger.debug(f"Processing file path: {raw_file_path}")
@@ -691,6 +714,53 @@ def process_file(raw_file_path, project_metadata, data_week):
             logger.warning(f"Every row of {raw_file_path} belongs to an excluded rater")
             process_file_dict["transform_info"] = {"transform_error": "all_rows_excluded"} | transformed_dict
             return False, process_file_dict
+
+        # Minimum instances per job (optional top-level DSL key `min_instances_per_job`,
+        # integer >= 1): drops every job rated by fewer than N distinct raters. Meant for
+        # multireview sources that receive stray instances of old jobs long after their
+        # week-ending — the lone instance can never form a consensus (it scores zero at QL
+        # time anyway) but would still inflate jobs_distinct and the volume counters.
+        # Applied AFTER the rater exclusion on purpose: a job left with one instance
+        # because its other rater was an excluded trainee is dropped too.
+        min_instances = project_config.get("min_instances_per_job")
+        if min_instances is not None:
+            if isinstance(min_instances, bool) or not isinstance(min_instances, int) or min_instances < 1:
+                # A filter the config asks for but can't run must fail the item: silently
+                # ignoring it would put the unwanted jobs back in (same stance as a broken
+                # rater exclusion file).
+                logger.error(
+                    f"Invalid min_instances_per_job {min_instances!r} for project {project_id} "
+                    f"(expected an integer >= 1)"
+                )
+                process_file_dict["transform_info"] = \
+                    {"transform_error": "invalid_min_instances_per_job"} | (transformed_dict or {})
+                return False, process_file_dict
+            if min_instances > 1 and df_transformed is not None and not df_transformed.empty:
+                missing_cols = [c for c in ("job_id", "rater_id") if c not in df_transformed.columns]
+                if missing_cols:
+                    logger.error(
+                        f"min_instances_per_job needs column(s) {missing_cols} absent from the "
+                        f"transformer output for {raw_file_path}"
+                    )
+                    process_file_dict["transform_info"] = \
+                        {"transform_error": "min_instances_columns_missing"} | (transformed_dict or {})
+                    return False, process_file_dict
+                instances_per_job = df_transformed.groupby("job_id")["rater_id"].nunique()
+                low_jobs = instances_per_job.index[instances_per_job < min_instances]
+                mask_low = df_transformed["job_id"].isin(low_jobs)
+                dropped_rows = int(mask_low.sum())
+                if dropped_rows:
+                    df_transformed = df_transformed.loc[~mask_low].copy()
+                transformed_dict = _record_min_instances(
+                    transformed_dict, min_instances, dropped_rows, int(len(low_jobs))
+                )
+                if df_transformed.empty and dropped_rows:
+                    logger.warning(
+                        f"Every job of {raw_file_path} has fewer than {min_instances} instances"
+                    )
+                    process_file_dict["transform_info"] = \
+                        {"transform_error": "all_jobs_below_min_instances"} | transformed_dict
+                    return False, process_file_dict
 
         process_file_dict["transform_info"] = {"project_id": project_metadata["project_id"], "project_name": project_metadata["project_name"]} | transformed_dict
 

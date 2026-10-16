@@ -119,7 +119,9 @@ def main():
                         if not os.path.exists(os.path.join(week_dir, f"{owner}_{week}_{_tag(lv)}.parquet"))]
                 if _has_eval(owner, week):
                     base = _base_of(owner, owner, week, "contributor")
-                    res = runner.run_levels(owner, week, base, levels=todo)
+                    res = runner.run_levels(owner, week, base, levels=todo,
+                                            consensus_rule=pu.get_project_consensus_rule(owner, project_list_df),
+                                            agreement_unit=pu.get_project_agreement_unit(owner, project_list_df))
                     for lv in todo:
                         write_ql_table(res[lv], owner, week, lv)
                     how = "sql"
@@ -148,8 +150,13 @@ def main():
                 if with_eval:
                     base = _base_of(with_eval[0], owner, week, "project")
                     same_base = [pid for pid in with_eval if (pu.get_project_base(pid, project_list_df) or base) == base]
+                    rule = pu.get_project_consensus_rule(with_eval[0], project_list_df)
+                    unit = pu.get_project_agreement_unit(with_eval[0], project_list_df)
+                    same_base = [pid for pid in same_base if pu.get_project_consensus_rule(pid, project_list_df) == rule
+                                 and pu.get_project_agreement_unit(pid, project_list_df) == unit]
                     res = runner.run_levels(with_eval[0], week, base, levels=("project_label",),
-                                            input_globs=[runner.eval_glob(pid, week) for pid in same_base])
+                                            input_globs=[runner.eval_glob(pid, week) for pid in same_base],
+                                            consensus_rule=rule, agreement_unit=unit)
                     write_ql_table(res["project_label"], owner, week, "project_label")
                     how = "sql"
                 else:

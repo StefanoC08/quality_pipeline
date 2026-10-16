@@ -278,7 +278,9 @@ For every `enqueued` item in `transformation_queue.csv`:
 2. Loads the raw file with `load_df_from_filepath()` — tries strict CSV parsing first, falls back to permissive parser, then Excel.
 3. Loads the week's optional rater exclusion file (see [Rater exclusion file](#rater-exclusion-file));
    a broken one fails the item here, before the transform. It is applied to the transformer output
-   right after step 5.
+   right after step 5, followed by the optional `min_instances_per_job` filter (top-level DSL key:
+   drops every job rated by fewer than N distinct raters, counted as `skipped_below_min_instances`
+   in the ingestion report; see [dsl-reference.md](dsl-reference.md#min_instances_per_job)).
    Loads optional enrichment files if declared in `module_config`:
    - `workflow_map` → a roster CSV mapping rater IDs to market codes.
    - `email_srt_map` → a CSV mapping email addresses to SRT contributor IDs.

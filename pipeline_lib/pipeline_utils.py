@@ -333,6 +333,39 @@ def get_project_base(project_id, project_list):
     return project_base
 
 
+CONSENSUS_RULES = ("majority", "plurality", "plurality_median")
+AGREEMENT_UNITS = ("label", "job")
+
+
+def _get_dsl_choice(project_id, project_list, key, allowed, default):
+    """Optional top-level DSL key restricted to `allowed`. An invalid value raises: a silently
+    ignored scoring option would change every score."""
+    match = project_list[project_list["project_id"] == project_id]
+    if match.empty:
+        return default
+    raw = match.iloc[0].get("project_config")
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)) or str(raw).strip() == "":
+        return default
+    try:
+        config = raw if isinstance(raw, dict) else json.loads(str(raw))
+    except json.JSONDecodeError:
+        return default
+    value = config.get(key, default) if isinstance(config, dict) else default
+    if value not in allowed:
+        raise ValueError(f"invalid {key} {value!r} for project {project_id} (expected one of {allowed})")
+    return value
+
+
+def get_project_consensus_rule(project_id, project_list):
+    """DSL `consensus_rule`: "majority" (default, strict >50%) or "plurality" (unique top response) or "plurality_median" (plurality, ties broken towards the median)."""
+    return _get_dsl_choice(project_id, project_list, "consensus_rule", CONSENSUS_RULES, "majority")
+
+
+def get_project_agreement_unit(project_id, project_list):
+    """DSL `agreement_unit`: "label" (default) or "job" (a job agrees only if all labels agree)."""
+    return _get_dsl_choice(project_id, project_list, "agreement_unit", AGREEMENT_UNITS, "label")
+
+
 def load_roster_list(filepath):
     if not os.path.exists(filepath):
         logging.warning(f"Roster file not found: {filepath}")

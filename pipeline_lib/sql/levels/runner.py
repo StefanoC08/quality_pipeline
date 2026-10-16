@@ -38,6 +38,15 @@ IMPLEMENTED_LEVELS = tuple(
 
 KNOWN_BASES = ("halo", "multi", "audit", "ordm")
 
+# Consensus rule of the multi-review fact derivation (DSL key `consensus_rule`). Only
+# fact_ordm.sql honours "plurality"; the other templates ignore the parameter.
+CONSENSUS_RULES = ("majority", "plurality", "plurality_median")
+
+# Unit of agreement (DSL key `agreement_unit`): "label" (default) = label-based scores; "job" =
+# a job agrees only when every label agrees (job_override_score from fact_ordm.sql, score becomes
+# jobs_correct/jobs_total). Only meaningful for base ordm.
+AGREEMENT_UNITS = ("label", "job")
+
 
 class TemplateRenderError(ValueError):
     """A template references a placeholder the runner did not provide."""
@@ -113,6 +122,8 @@ def run_levels(
     fallback_target=None,
     levels=None,
     input_globs=None,
+    consensus_rule="majority",
+    agreement_unit="label",
 ):
     """Compute the QL tables for one (project, week).
 
@@ -124,6 +135,12 @@ def run_levels(
     """
     if base not in KNOWN_BASES:
         raise ValueError(f"unknown base '{base}' (expected one of {KNOWN_BASES})")
+    if consensus_rule not in CONSENSUS_RULES:
+        raise ValueError(f"unknown consensus_rule '{consensus_rule}' (expected one of {CONSENSUS_RULES})")
+    if agreement_unit not in AGREEMENT_UNITS:
+        raise ValueError(f"unknown agreement_unit '{agreement_unit}' (expected one of {AGREEMENT_UNITS})")
+    if agreement_unit == "job" and base != "ordm":
+        raise ValueError(f"agreement_unit 'job' is only supported for base 'ordm' (got '{base}')")
 
     globs = list(input_globs) if input_globs else [eval_glob(project_id, reporting_week)]
     per_pattern_matches = [(pattern, glob.glob(pattern)) for pattern in globs]
@@ -153,6 +170,11 @@ def run_levels(
         "input_path": "eval_input",
         "base": base,
         "fallback_target": _sql_literal_number(fallback_target),
+        "consensus_rule": consensus_rule,
+        "agreement_unit": agreement_unit,
+        # SQL boolean shared by every level template: score/accuracy use the job-based rule
+        # (COALESCE(score_job, score_label)) instead of the label-based one.
+        "job_score_base": "TRUE" if (base in ("halo", "audit") or agreement_unit == "job") else "FALSE",
     }
 
     requested = tuple(levels) if levels else IMPLEMENTED_LEVELS

@@ -44,7 +44,7 @@ SELECT
         WHEN 'relative' THEN CASE WHEN labels_total = 0 THEN NULL ELSE labels_relative / labels_total END
         WHEN 'relative agreement' THEN CASE WHEN labels_total = 0 THEN NULL ELSE labels_relative / labels_total END
         ELSE CASE
-            WHEN '{base}' IN ('halo', 'audit')
+            WHEN {job_score_base}
             THEN COALESCE(
                 CASE WHEN jobs_total = 0 THEN NULL ELSE jobs_correct / jobs_total END,
                 CASE WHEN weight_total = 0 THEN NULL ELSE weight_correct / weight_total END
