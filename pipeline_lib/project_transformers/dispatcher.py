@@ -16,6 +16,15 @@ STANDARD_DISPATCHER = {
     "GENERIC": mod_generic.transform
 }
 
+
+def _get_adhoc_module(project_id):
+    """Import and return the dedicated module for an ADHOC project."""
+    if not project_id:
+        raise ValueError("Missing 'project_id' in metadata for ADHOC module.")
+
+    module_name = pu.resolve_project_module("pipeline_lib.project_transformers", project_id)
+    return importlib.import_module(module_name)
+
 def get_transformer_from_metadata(project_id, module_key):
     if not module_key:
         raise ValueError("Missing 'module' key in metadata.")
@@ -24,19 +33,31 @@ def get_transformer_from_metadata(project_id, module_key):
         return STANDARD_DISPATCHER[module_key]
 
     elif module_key == "ADHOC":
-        if not project_id:
-            raise ValueError("Missing 'project_id' in metadata for ADHOC module.")
-
         try:
             # mod_<project_id>.py or mod_<project_id>_<Codename>.py (codename alphanumeric)
-            module_name = pu.resolve_project_module("pipeline_lib.project_transformers", project_id)
-            adhoc_module = importlib.import_module(module_name)
+            adhoc_module = _get_adhoc_module(project_id)
             return getattr(adhoc_module, "transform")
         except (ImportError, AttributeError) as e:
             raise ImportError(f"Failed to load ad-hoc module for project '{project_id}': {e}")
 
     else:
         raise ValueError(f"Unsupported module type: '{module_key}'")
+
+
+def load_source_dataframe(file_path, project_metadata):
+    """Load a source file, allowing an ADHOC module to select its own Excel sheet."""
+    project_id = project_metadata.get("project_id")
+    module_key = project_metadata.get("project_config", {}).get("module")
+
+    if module_key == "ADHOC":
+        try:
+            loader = getattr(_get_adhoc_module(project_id), "load_source", None)
+        except ImportError as e:
+            raise ImportError(f"Failed to load ad-hoc module for project '{project_id}': {e}")
+        if loader is not None:
+            return loader(file_path)
+
+    return pu.load_df_from_filepath(file_path)
 
 
 

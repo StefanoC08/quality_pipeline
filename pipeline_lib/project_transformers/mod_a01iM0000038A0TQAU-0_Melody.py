@@ -17,8 +17,10 @@
 # week), so rows are deduplicated on response_id before anything else.
 
 import json
+import os
 
 import pandas as pd
+import pipeline_lib.pipeline_utils as pu
 from pipeline_lib.project_transformers import transformer_utils as tu
 
 import logging
@@ -46,6 +48,38 @@ LABELS = {
     "audio_quality":     lambda v: AUDIO_QUALITY_SCALE.get(v),
     "one_human_speaker": lambda v: SPEAKER_VALUES.get(v),
 }
+
+
+def load_source(file_path):
+    """Load Melody exports, selecting the production sheet when a workbook has many tabs."""
+    if os.path.splitext(file_path)[1].lower() not in (".xlsx", ".xls"):
+        return pu.load_df_from_filepath(file_path)
+
+    with pd.ExcelFile(file_path, engine="openpyxl") as workbook:
+        sheets = workbook.sheet_names
+        if len(sheets) == 1:
+            selected = sheets[0]
+        else:
+            prod_sheets = [name for name in sheets if "prod" in name.casefold()]
+            if not prod_sheets:
+                raise ValueError(
+                    "Melody workbook has multiple sheets but none contains 'prod' "
+                    f"(case-insensitive): {sheets}"
+                )
+            if len(prod_sheets) > 1:
+                raise ValueError(
+                    "Melody workbook has multiple sheets containing 'prod'; "
+                    f"selection is ambiguous: {prod_sheets}"
+                )
+            selected = prod_sheets[0]
+
+        logger.info(f"Loading Melody source sheet '{selected}'")
+        return pd.read_excel(
+            workbook,
+            sheet_name=selected,
+            dtype=str,
+            keep_default_na=False,
+        )
 
 
 def _parse_payload(raw):

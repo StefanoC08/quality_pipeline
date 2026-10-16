@@ -9,7 +9,7 @@ import pipeline_lib.pipeline_utils as pu
 import pipeline_lib.config as cfg
 import pipeline_lib.lookups.objective_cache as objective_cache
 import pipeline_lib.rater_exclusion as rater_exclusion
-from pipeline_lib.project_transformers.dispatcher import process_dataframe
+from pipeline_lib.project_transformers.dispatcher import load_source_dataframe, process_dataframe
 from pipeline_lib.queues import TransformationQueueManager
 from pipeline_lib.preaggregated_engine import process_preaggregated_item
 
@@ -630,7 +630,7 @@ def process_file(raw_file_path, project_metadata, data_week):
     process_file_dict = {}
     
     try:
-        df = pu.load_df_from_filepath(raw_file_path)
+        df = load_source_dataframe(raw_file_path, project_metadata)
 
         # Recorded up-front so the ingest report can show the shape as read even when the
         # run fails later - a column count that moved since last week is a schema-drift signal.
@@ -667,8 +667,9 @@ def process_file(raw_file_path, project_metadata, data_week):
         
 
         project_config['module_config']['reporting_week'] = pd.to_datetime(data_week, errors="coerce").strftime("%Y-%m-%d") # Add reporting week for dataset with no job date
-        # The dispatcher hands the transformer only the first sheet of the file; a module that
-        # needs another sheet, or sibling files in earlier week folders, reads them from here.
+        # Most transformers receive the generic Excel selection; ADHOC modules may expose a
+        # load_source hook when they need a project-specific sheet. The path is still provided
+        # for modules that need sibling files in earlier week folders.
         project_config['module_config']['raw_file_path'] = raw_file_path
 
         # Weekly rater exclusion file (FOB-551) - loaded before the transform so a broken
