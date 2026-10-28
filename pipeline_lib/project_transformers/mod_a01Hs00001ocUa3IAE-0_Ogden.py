@@ -59,6 +59,57 @@ def _to_int(val):
         return None
 
 
+def _validate_rating_queue_fields(df, stats):
+    """Normalise queue metadata and identify source rows that cannot be used.
+
+    ``audit_queue_name`` and the contributor's rating queue describe different
+    concepts and are not assumed to map one-to-one. A usable source row must provide
+    both rating-queue fields; incomplete pairs are reported and returned to the
+    caller for exclusion, never inferred from the audit queue.
+    """
+    queue_id = (
+        df["rating_queue_id"].astype("string").str.strip()
+        .str.replace(r"[^0-9]", "", regex=True)
+        .replace("", pd.NA)
+    )
+    queue_name = df["rating_queue_name"].astype("string").str.strip().replace("", pd.NA)
+
+    missing_id = queue_id.isna()
+    missing_name = queue_name.isna()
+    invalid = missing_id | missing_name
+
+    stats["rating_queue_rows_checked"] = int(len(df))
+    stats["rating_queue_missing_id_rows"] = int(missing_id.sum())
+    stats["rating_queue_missing_name_rows"] = int(missing_name.sum())
+    stats["skipped_invalid_rating_queue"] = int(invalid.sum())
+
+    if invalid.any():
+        detail_df = df.loc[
+            invalid, ["audit_queue_name", "rating_queue_id", "rating_queue_name"]
+        ].copy()
+        detail_df["reason"] = "missing_queue_id_and_name"
+        detail_df.loc[missing_id & ~missing_name, "reason"] = "missing_queue_id"
+        detail_df.loc[~missing_id & missing_name, "reason"] = "missing_queue_name"
+        details = (
+            detail_df.fillna("")
+            .value_counts(["reason", "audit_queue_name", "rating_queue_id", "rating_queue_name"])
+            .rename("rows")
+            .reset_index()
+            .to_dict("records")
+        )
+        stats["invalid_rating_queue_details"] = details
+        logger.warning(
+            "Ogden Main excluded %d row(s) with invalid rating queue metadata; "
+            "values were not inferred or overwritten: %s",
+            int(invalid.sum()),
+            details,
+        )
+
+    df["rating_queue_id"] = queue_id
+    df["rating_queue_name"] = queue_name
+    return invalid
+
+
 # --- Outcome functions: (contributor_val, auditor_val) -> (rater_response, auditor_response, is_correct) ---
 # Returned response strings are None (-> row dropped, "not evaluated") when either
 # side's raw value falls outside its documented domain (including blank/NaN).
@@ -123,6 +174,17 @@ def adhoc_transform(df, stats):
         return df
 
     df["auditor_id"] = PLACEHOLDER_AUDITOR_ID
+
+    # Queue metadata is an objective-resolution input, not an opaque passthrough
+    # field. Exclude incomplete source rows before expanding them into label rows so
+    # the report states exactly what was left out and why. Do not infer rating queue
+    # from audit queue: that relationship is not guaranteed.
+    invalid_rating_queue = _validate_rating_queue_fields(df, stats)
+    df = df.loc[~invalid_rating_queue].copy()
+    if df.empty:
+        logger.warning("No rows remain after validating rating queue metadata.")
+        stats["rows_final"] = 0
+        return df
 
     # Drop rows with invalid or missing dates
     df["job_date"] = df["job_date"].apply(tu.convert_tricky_date)

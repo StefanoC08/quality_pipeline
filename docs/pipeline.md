@@ -1,35 +1,35 @@
 # Quality Pipeline — Technical Documentation
 
-> **AGGIORNAMENTO 2026-08 (refactor QL)** — parti di questo documento sono superate. Le fonti che
-> vincono su questo file in caso di conflitto: `CLAUDE.md` e `docs/project-objective-plan.md`
-> (riquadro di aggiornamento in testa). In sintesi:
-> - Il layer report legacy è stato **rimosso**: niente più `olap_sync.py`, `sql/queryrun.py`, i ~30
->   template `smr-*`/`uqv2-*`/`dmp-*`, il parquet legacy in `Data_Transformed/` (congelato, non più
->   scritto), CQR e SPOTCHECK. Anche il bridge temporaneo che rigenerava `smr-*`/`uqv2-quality-rater`
->   per la vecchia dashboard PBI (`legacy_support.py`/`legacy_support_preagg.py`) è stato rimosso: la
->   vecchia dashboard, congelata sui CSV già scritti in `OLAP_Export/Export`, non riceve più nulla di
->   nuovo — anche i progetti PREAGGREGATED/legacy "AGGREGATE" ora scrivono esclusivamente nella scala
->   QL, vedi Stage 3 sotto).
-> - Il nuovo output è la **scala QL**: 6 tabelle settimanali (label, job, contributor,
->   objective=market, workflow=segment, project) derivate dalla tabella **eval** (ex "UQv2", ora
->   livello 0 della scala, solo parquet, file `*_ql-eval.parquet`) via `pipeline_lib/sql/levels/`,
->   scritte in doppio formato sotto `Data_Tables/{parquet,csv}/`.
-> - **Registro e root nuovi (2026-08-05)**: `PIPELINE_ROOT_PATH=c:\quality_pipeline` (junction
->   SharePoint) con `project_master_list.xlsx` alla radice (segment espliciti,
->   `pipeline_full_segment_id` = `<mercury>-<seg>`, niente `_project_target`);
->   `RAWDATA_ROOT_PATH=c:\quality_raw_data` (cartelle `<mercury>-<seg>_<nome_pulito>_<segment_name>`,
->   cioè prefisso = pipeline_project_id; formato id validato dal loader, righe malformate escluse).
->   Moduli dedicati: `mod_<pipeline_project_id>_<Codename>.py` (trattino ok, si carica via importlib).
->   Gli alberi vecchi (c:\dashboard, c:\rawdata, incl. `OLAP_Export/`, `Data_Process/`,
->   `Data_Transformed/`, `UniversalQualityV2/`) sono stati **completamente deprecati**: il toggle
->   `USE_PIPELINE_STATE` che permetteva di puntarci non esiste più, la pipeline conosce solo il
->   layout attuale.
-> - Stage: `--auto` = snapshot → enqueue → objective-sync → transform → **ql** → pbi. La coda usa la
->   colonna `ql_sync`.
-> - Aree sotto `PIPELINE_ROOT`: `Data_Tables/` e `Pipeline_State/{queues,cache,logs}` — layout unico,
->   nessuna alternativa legacy.
-> - Correzioni a questo documento: il log è in `Data_Process/pipeline.log` (non `Data_Process/logs/`),
->   il default del `segment` per progetti senza suffisso è `"0"` (non `"1"`).
+> **UPDATE 2026-08 (QL refactor)** — parts of this document are superseded. The sources that
+> win over this file in case of conflict: `CLAUDE.md` and `docs/project-objective-plan.md`
+> (update box at the top). In short:
+> - The legacy report layer has been **removed**: no more `olap_sync.py`, `sql/queryrun.py`, the ~30
+>   `smr-*`/`uqv2-*`/`dmp-*` templates, the legacy parquet in `Data_Transformed/` (frozen, no longer
+>   written), CQR and SPOTCHECK. The temporary bridge that regenerated `smr-*`/`uqv2-quality-rater`
+>   for the old PBI dashboard (`legacy_support.py`/`legacy_support_preagg.py`) has been removed as
+>   well: the old dashboard, frozen on the CSVs already written in `OLAP_Export/Export`, receives
+>   nothing new — PREAGGREGATED/legacy "AGGREGATE" projects too now write exclusively into the QL
+>   ladder, see Stage 3 below).
+> - The new output is the **QL ladder**: 6 weekly tables (label, job, contributor,
+>   objective=market, workflow=segment, project) derived from the **eval** table (formerly "UQv2", now
+>   level 0 of the ladder, parquet only, `*_ql-eval.parquet` files) via `pipeline_lib/sql/levels/`,
+>   written in dual format under `Data_Tables/{parquet,csv}/`.
+> - **New registry and roots (2026-08-05)**: `PIPELINE_ROOT_PATH=c:\quality_pipeline` (SharePoint
+>   junction) with `project_master_list.xlsx` at the root (explicit segments,
+>   `pipeline_full_segment_id` = `<mercury>-<seg>`, no `_project_target`);
+>   `RAWDATA_ROOT_PATH=c:\quality_raw_data` (folders `<mercury>-<seg>_<clean_name>_<segment_name>`,
+>   i.e. prefix = Pipeline Project ID; id format validated by the loader, malformed rows excluded).
+>   Dedicated modules: `mod_<pipeline_project_id>_<Codename>.py` (hyphen is fine, loaded via importlib).
+>   The old trees (c:\dashboard, c:\rawdata, incl. `OLAP_Export/`, `Data_Process/`,
+>   `Data_Transformed/`, `UniversalQualityV2/`) have been **fully deprecated**: the
+>   `USE_PIPELINE_STATE` toggle that allowed pointing at them no longer exists, the pipeline only
+>   knows the current layout.
+> - Stages: `--auto` = snapshot → enqueue → objective-sync → transform → **ql** → pbi. The queue uses the
+>   `ql_sync` column.
+> - Areas under `PIPELINE_ROOT`: `Data_Tables/` and `Pipeline_State/{queues,cache,logs}` — single layout,
+>   no legacy alternative.
+> - Corrections to this document: the log is in `Data_Process/pipeline.log` (not `Data_Process/logs/`),
+>   the default `segment` for projects without a suffix is `"0"` (not `"1"`).
 
 ## Overview
 
@@ -258,7 +258,7 @@ The `SnapshotManager` uses file locking (`.lock` files, 30 s timeout) to prevent
 
 Compares the two most recent snapshots (by `snapshot_id`) to identify files that are new or whose hash has changed:
 
-1. Right-joins the current snapshot onto the previous one by `(project_id, data_week)`.
+1. Right-joins the current snapshot onto the previous one by `(project_id, data_week)` (`project_id` = Pipeline Project ID).
 2. For each row where `folder_hash_prev != folder_hash_curr`, calls `compare_files_list()` to find files whose hash does not appear in the previous snapshot.
 3. Pushes each new file as an item into `transformation_queue.csv` with status `enqueued`.
 
@@ -414,10 +414,10 @@ Every column used by the pipeline is prefixed with `_`; the prefix is stripped a
 
 | Column | Type | Description |
 |---|---|---|
-| `_mercury_project_id` | string | Parent Mercury project ID |
+| `_mercury_project_id` | string | Mercury Project ID (no segment), e.g. `a01Hs00001ocUa3IAE` |
 | `_pipeline_segment` | string | Segment number (`"0"` default when a project has no explicit segments) |
 | `_pipeline_segment_name` | string | Human-readable segment name |
-| `_pipeline_full_segment_id` | string | `<mercury>-<segment>` — the pipeline's `project_id` everywhere |
+| `_pipeline_full_segment_id` | string | **Pipeline Project ID**: `<mercury>-<segment>`, e.g. `a01Hs00001ocUa3IAE-0` (called `project_id` in code, queues and filenames) |
 | `_project_name` | string | Human-readable project name |
 | `_project_codename` | string | Short internal identifier |
 | `_project_status` | string | `"Active"`, `"Hidden"`, or `"Deprecated"` |
@@ -486,7 +486,7 @@ Domain-specific transformers for the UQD, CVS, and GALA data sources respectivel
 
 ### Ad-hoc (`ADHOC`)
 
-Setting `"module": "ADHOC"` in the DSL instructs the dispatcher to dynamically import `pipeline_lib/project_transformers/mod_<project_id>.py`. This allows fully custom transformation logic for one-off projects without modifying shared code.
+Setting `"module": "ADHOC"` in the DSL instructs the dispatcher to dynamically import `pipeline_lib/project_transformers/mod_<pipeline_project_id>_<Codename>.py`. This allows fully custom transformation logic for one-off projects without modifying shared code.
 
 ---
 
@@ -501,9 +501,9 @@ see `EVAL_DTYPES` for those):
 
 | Column | Description |
 |---|---|
-| `mercury_project_id` | Parent project ID (stripped of segment suffix) |
-| `segment` | Segment number extracted from project ID (default `"0"`) |
-| `pipeline_project_id` | Full `<mercury>-<segment>` id, as used everywhere in the pipeline |
+| `mercury_project_id` | Mercury Project ID (the Pipeline Project ID without the segment suffix) |
+| `segment` | Segment number extracted from the Pipeline Project ID (default `"0"`) |
+| `pipeline_project_id` | Pipeline Project ID: the full `<mercury>-<segment>` id, as used everywhere in the pipeline |
 | `reporting_week` | Friday of the data delivery week |
 | `content_week` | Friday of the week the job was performed |
 | `rating_queue_id` / `rating_queue_name` | Queue the rater worked in (declared per-transformer; the objective resolver's signal) |
@@ -538,7 +538,7 @@ Each row represents the state of one project/week combination at one snapshot. N
 |---|---|
 | `timestamp` | UTC ISO timestamp of the snapshot |
 | `snapshot_id` | Auto-incremented integer batch ID |
-| `project_id` / `project_name` | Project identifiers |
+| `project_id` / `project_name` | Pipeline Project ID (`<mercury>-<segment>`) / project name |
 | `data_week` | Week-ending date |
 | `folder_hash` | MD5 of folder contents (filename + size) |
 | `has_any_data` | True if any CSV/Excel files exist |
@@ -555,7 +555,7 @@ Each row represents one raw file to be transformed.
 | `item_id` | Auto-incremented integer |
 | `timestamp` | UTC ISO enqueue time |
 | `snapshot_id` | Source snapshot batch |
-| `project_id` / `project_name` | Project identifiers |
+| `project_id` / `project_name` | Pipeline Project ID (`<mercury>-<segment>`) / project name |
 | `data_week` | Reporting week |
 | `filename` | Raw file basename |
 | `transform_status` | `enqueued` → `processing` → `transformed` or `failed` |
@@ -670,7 +670,7 @@ Features: project/base/week selector, SQL editor with `{input_path}` placeholder
 
 ### Adding an ad-hoc project transformer
 
-1. Create `pipeline_lib/project_transformers/mod_<project_id>.py`.
+1. Create `pipeline_lib/project_transformers/mod_<pipeline_project_id>_<Codename>.py`.
 2. Set `"module": "ADHOC"` in the project's DSL config.
 
 ### Adding a new OLAP report

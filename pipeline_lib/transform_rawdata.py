@@ -208,6 +208,13 @@ def _build_diagnosis(ingestion_result, transform_error, rows_in, rows_out, drops
             "    6.15886E+13, rounding, trailing quotes). Those rows cannot be recovered -\n"
             "    the export must be regenerated."
         )
+    if drops.get("skipped_invalid_rating_queue"):
+        notes.append(
+            f"(!) {drops['skipped_invalid_rating_queue']:,} source rows were excluded because "
+            f"their rating queue metadata was incomplete.\n"
+            f"    See TRANSFORMER STATS > invalid_rating_queue_details for the received values\n"
+            f"    and the specific reason. No rating queue was inferred from other fields."
+        )
     if drops.get("skipped_not_audited") and not not_audited_noted:
         notes.append(
             f"(i) {drops['skipped_not_audited']:,} rows are unaudited jobs (blank auditor id):\n"

@@ -2,7 +2,8 @@
 #
 # Raw export shape (2026-08): flat "queue export" CSV like the Main segment
 # (jobStatus/jobTitle plus contributor_data_*/auditor_data_* columns), but a
-# distinct schema: no queue_id/queue_name, contributor fields are
+# distinct schema: current exports include contributor_data_queue_name but no
+# contributor_data_queue_id (older exports may omit both); contributor fields are
 # conflict_v2/incongruent_v2/misleading_v2/offensive_v2/trustworthy_v2/
 # is_rejected/job_type instead of Main's is_offensive/is_misleading/
 # is_inappropriate, and auditor_data_* carries extra fields.
@@ -54,13 +55,15 @@ COLUMN_MAP = {
     "contributor_data_job_id"      : "job_id",
     "contributor_data_actor_id"    : "rater_id",
     "contributor_data_rating_date" : "job_date",
+    "contributor_data_queue_name"  : "rating_queue_name",
 }
 
 # The raw export has no auditor-identity column at all (only the auditor's
 # judgment answers, in auditor_data_*) — placeholder pending a real source.
 PLACEHOLDER_AUDITOR_ID = "999999999999"
 
-BASE_COLS = ["audit_queue_name", "job_date", "job_id", "rater_id", "auditor_id"]
+BASE_COLS = ["audit_queue_name", "job_date", "job_id", "rater_id", "auditor_id",
+             "rating_queue_name"]
 
 
 # --- Helpers ---
@@ -194,6 +197,12 @@ def adhoc_transform(df, stats):
 
     # Rename columns to internal names
     df.rename(columns=COLUMN_MAP, inplace=True, errors="ignore")
+
+    # Current exports carry the contributor's queue name, while older versions may
+    # predate that field. Preserve the signal when present without making historical
+    # files impossible to reprocess.
+    if "rating_queue_name" not in df.columns:
+        df["rating_queue_name"] = pd.NA
 
     # Keep only submitted (fully audited) jobs
     stats["skipped_not_submitted"] = int((df["jobStatus"].str.upper() != "SUBMITTED").sum())

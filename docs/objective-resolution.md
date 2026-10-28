@@ -34,8 +34,8 @@ flowchart LR
 | `market_objective` | `dim_project_objective` | PO → market (`language-country`, e.g. `ES-CO`) | Keyed by PO, not by market: two POs can share a market. |
 
 **Keys and refresh**
-- Every table is keyed by **mercury project id**. The warehouse does not know the pipeline's segments,
-  so `a01Hs00001ocUa3IAE-0` and `-1` see the same POs.
+- Every table is keyed by **Mercury Project ID** (no segment). The warehouse does not know the pipeline's segments,
+  so the Pipeline Project IDs `a01Hs00001ocUa3IAE-0` and `a01Hs00001ocUa3IAE-1` see the same POs.
 - The refresh path is Mode → CSV on SharePoint → local SQLite mirror. Only `--cache-sync` (or
   `--auto --refresh-cache`) refreshes it.
 - The resolver only ever reads the local SQLite mirror.
@@ -45,8 +45,8 @@ flowchart LR
 | Input | Normaliser | What it does |
 |---|---|---|
 | `rater_id` | `_norm_id` | Strips whitespace and quotes; collapses Excel-style numbers (`"615…6.0"` → `"615…6"`). IDs in scientific notation are already dropped upstream by `id_format_check`. |
-| `rating_queue_name` | `_norm_queue` | Lower-case, collapsed whitespace. The `queue_objective` keys get the same treatment. NULL when the transformer emits no queue (e.g. Ogden Experimental). |
-| project | `_mercury_of` | Derives the mercury id from the pipeline's `<mercury>-<segment>` id. The cache tables are queried with that mercury id. |
+| `rating_queue_name` | `_norm_queue` | Lower-case, collapsed whitespace. The `queue_objective` keys get the same treatment. NULL when the transformer emits no queue. Ogden Experimental now emits its contributor queue name, although that shared queue does not identify a market by itself. |
+| project | `_mercury_of` | Derives the Mercury Project ID from the Pipeline Project ID (`<mercury>-<segment>`). The cache tables are queried with the Mercury Project ID. |
 
 ## 3. The decision cascade
 

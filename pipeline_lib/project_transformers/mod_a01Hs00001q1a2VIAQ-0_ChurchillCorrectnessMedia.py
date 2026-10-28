@@ -117,9 +117,12 @@ def _weighted_mean(values, weights):
 
 
 def _mean_of_questions(row_like):
-    """Unweighted mean of the QUESTION_AGREEMENT_COLUMNS values on a single row/Series -
-    there is only one shared denominator (double_reviews) across questions, so a plain
-    mean is exact, not an approximation."""
+    """Unweighted mean of the QUESTION_AGREEMENT_COLUMNS values on a single row/Series.
+    An approximation, not an exact pooled rate: the questions do NOT share a denominator
+    (the job-level agreement/disagreement files show a different comparison count per
+    question - e.g. videos_when_present is conditional, ~600 vs ~20k in WE 2026.10.02,
+    see question_videos_when_present_count) - but the source only gives the rates, so
+    every question weighs 1."""
     values = pd.to_numeric(
         pd.Series({c: row_like[c] for c in QUESTION_AGREEMENT_COLUMNS}), errors="coerce"
     )
@@ -130,8 +133,9 @@ def _label_counters(row_like, jobs_total):
     """(labels_total, labels_correct) reconstructed the same way `jobs_correct` is (2026-09).
 
     Every question answered on a double-reviewed job is one "label": each
-    `question_<name>_agreement` rate is a per-label accuracy over the SAME denominator
-    (double_reviews), so labels_total = double_reviews x number of questions that carry
+    `question_<name>_agreement` rate is a per-label accuracy, and its denominator is
+    ASSUMED to be double_reviews (the source has no per-question count; the real one
+    differs per question - see _mean_of_questions), so labels_total = double_reviews x number of questions that carry
     an agreement rate, and labels_correct = sum over those questions of
     (agreement x double_reviews), rounded. These are derived counts, not raw ones - the
     source has no per-question counters - and with every question present

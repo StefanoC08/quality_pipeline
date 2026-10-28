@@ -110,7 +110,7 @@ Default to the module suggested in Step 1's table. Choose `GENERIC` over
   native module.
 
 Choose `ADHOC` only when none of the standard methodologies can express the
-transformation. ADHOC requires creating `pipeline_lib/project_transformers/mod_<project_id>.py`
+transformation. ADHOC requires creating `pipeline_lib/project_transformers/mod_<pipeline_project_id>_<Codename>.py`
 with a `transform(df, project_metadata) -> (df, stats_dict)` function — flag
 this to the user as a code change.
 
@@ -492,6 +492,7 @@ Use for native UQD exports. `dataset_type` must be `"UQD"` or `"UQD-LIKE"`.
 |---|---|---|
 | `excluded_labels` | string[] | Labels to drop from the unpivoted output. |
 | `excluded_queues` | string[] | Workflow values whose rows should be dropped entirely. |
+| `exclude_if` | object[] | Raw-row filters, each shaped as `{"column": "...", "values": ["..."]}`. Rows matching a listed value are dropped before parsing; comparison is case-insensitive and trims whitespace. Missing columns have no effect. |
 | `binary_labels` | object[] | Marks labels as binary so the QL fact derivation (`fact_*.sql`) can compute TP/FP/TN/FN. Each item: `{"label_name": "...", "binary_positive_value": "..."}`. |
 | `label_weights` | object | Per-label weight override (defaults to 1.0). |
 | `ignore_missing_auditor_id` | boolean | If true, missing auditor IDs are replaced with placeholder `999999999999` instead of dropping the row. |
@@ -574,7 +575,7 @@ module. Requires a code change.
 To make it work, also create:
 
 ```
-pipeline_lib/project_transformers/mod_<project_id>.py
+pipeline_lib/project_transformers/mod_<pipeline_project_id>_<Codename>.py
 ```
 
 exporting:
@@ -586,8 +587,8 @@ def transform(df: pd.DataFrame, project_metadata: dict) -> tuple[pd.DataFrame, d
     return df_out, stats
 ```
 
-Where `<project_id>` matches the masterfile `_project_id` exactly (case
-sensitive, including the `n<digit>` suffix if present).
+Where `<pipeline_project_id>` is the **Pipeline Project ID** (the masterfile's `_pipeline_full_segment_id`: the Mercury Project ID plus the segment, e.g.
+`a01Hs00001ocUa3IAE-0`), case sensitive, and `<Codename>` is the project codename.
 
 ---
 
@@ -704,7 +705,7 @@ Before returning the JSON, walk through this list. Any **No** is a bug.
 | 11 | If `workflow_map` or `email_srt_map` is set, the named file is dropped into each week folder. |
 | 12 | `excluded_labels` / `excluded_queues` use the exact strings as they appear in the raw data (case-sensitive). |
 | 13 | Regex patterns escape backslashes for JSON (`\\d`, not `\d`). |
-| 14 | `module == "ADHOC"` ⇒ flag to the user that `mod_<project_id>.py` must also be created. |
+| 14 | `module == "ADHOC"` ⇒ flag to the user that `mod_<pipeline_project_id>_<Codename>.py` must also be created. |
 | 15 | `module == "PREAGGREGATED"` ⇒ `module_config.source_grains` is set (only the producible levels, each key one of `label`/`job`/`contributor`/`objective`/`workflow`/`project` — anything else is a `ValueError`) and a reshape module `project_transformers/mod_<pipeline_project_id>_<Codename>.py` exposing `generate_report(level, combined_df, weekdatestr, project_metadata)` must also be created. |
 | 16 | The JSON has no embedded comments (`// …` or `/* … */`). |
 
@@ -741,7 +742,7 @@ START
  │              └── new project_transformers/mod_<pipeline_project_id>_<Codename>.py (generate_report per level)
  │
  └── None of the above
-        └── module=ADHOC + new mod_<project_id>.py
+        └── module=ADHOC + new mod_<pipeline_project_id>_<Codename>.py
 END
 ```
 
@@ -757,7 +758,7 @@ END
 | Forgot to escape backslashes in `replace_regex` | Regex parse error or no matches | JSON requires `\\d`, `\\s`, etc. |
 | Mixed percent / decimal in `rubric_penalty` | Penalties applied as fractions where you meant percents | Pick one notation per project. Values ≥ 1 are auto-divided by 100. |
 | `auditor_column_type: "agreement"` with `rater_label_column` declared | Module ignores the rater column and synthesises responses → unexpected output | Omit `rater_label_column` for agreement / disagreement types. |
-| ADHOC config but no `mod_<project_id>.py` | Pipeline raises ImportError at transform time | Either drop the ADHOC and use a standard module, or land the Python file first. |
+| ADHOC config but no `mod_<pipeline_project_id>_<Codename>.py` | Pipeline raises ImportError at transform time | Either drop the ADHOC and use a standard module, or land the Python file first. |
 | Long contributor IDs stored as Excel scientific notation (`1.23E+18`) | All rows dropped with `skipped_invalid_id` | Re-export raw data with IDs as text, or use `replace_regex` upstream of the transformer. |
 | Roster file matches the `files_filter` | Roster mistakenly enqueued as raw data | Give raw data a distinctive prefix/extension that the roster does not share. |
 

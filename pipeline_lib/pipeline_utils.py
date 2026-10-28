@@ -903,14 +903,36 @@ def convert_to_eval(df: pd.DataFrame, project_base=None, project_methodology=Non
     missing_queue_name = eval_df["rating_queue_name"].isna() & eval_df["rating_queue_id"].notna()
     if missing_queue_name.any():
         id_to_name = lookup_queue_names(eval_df.loc[missing_queue_name, "rating_queue_id"].unique())
-        eval_df.loc[missing_queue_name, "rating_queue_name"] = eval_df.loc[missing_queue_name, "rating_queue_id"].astype(str).map(id_to_name)
+        looked_up_names = eval_df.loc[missing_queue_name, "rating_queue_id"].astype(str).map(id_to_name)
+        resolved_names = looked_up_names.notna()
+        if resolved_names.any():
+            eval_df.loc[looked_up_names.index[resolved_names], "rating_queue_name"] = \
+                looked_up_names.loc[resolved_names].astype("string")
+        if (~resolved_names).any():
+            unresolved_ids = eval_df.loc[looked_up_names.index[~resolved_names], "rating_queue_id"]
+            logger.warning(
+                "Queue-name lookup left %d row(s) unresolved for queue id(s): %s",
+                int((~resolved_names).sum()),
+                sorted(unresolved_ids.astype(str).unique().tolist()),
+            )
 
     # Seleziona le righe che hanno rating_queue_name valorizzato ma rating_queue_id = NaN
     # e popola l'id con un lookup massivo sui soli nomi distinti (no lookup per riga)
     missing_queue_id = eval_df["rating_queue_id"].isna() & eval_df["rating_queue_name"].notna()
     if missing_queue_id.any():
         name_to_id = lookup_queue_ids(eval_df.loc[missing_queue_id, "rating_queue_name"].unique())
-        eval_df.loc[missing_queue_id, "rating_queue_id"] = eval_df.loc[missing_queue_id, "rating_queue_name"].astype(str).map(name_to_id)
+        looked_up_ids = eval_df.loc[missing_queue_id, "rating_queue_name"].astype(str).map(name_to_id)
+        resolved_ids = looked_up_ids.notna()
+        if resolved_ids.any():
+            eval_df.loc[looked_up_ids.index[resolved_ids], "rating_queue_id"] = \
+                looked_up_ids.loc[resolved_ids].astype("string")
+        if (~resolved_ids).any():
+            unresolved_names = eval_df.loc[looked_up_ids.index[~resolved_ids], "rating_queue_name"]
+            logger.warning(
+                "Queue-id lookup left %d row(s) unresolved for queue name(s): %s",
+                int((~resolved_ids).sum()),
+                sorted(unresolved_names.astype(str).unique().tolist()),
+            )
 
     # normalizza a stringa prima di salvare per evitare colonne a tipo misto e parquet incoerenti
     eval_df["rating_queue_id"] = eval_df["rating_queue_id"].astype("string")

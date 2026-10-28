@@ -157,10 +157,10 @@ Selects which Python transformer module processes this project's data.
 | `"UQD"` | `mod_uqd.py` | UQD platform exports |
 | `"CVS"` | `mod_cvs.py` | Comparative Vote Survey exports |
 | `"GALA"` | `mod_gala.py` | GALA rubric audit exports |
-| `"ADHOC"` | `mod_<project_id>.py` | Per-project custom transformer (dynamically loaded) |
-| `"PREAGGREGATED"` | `project_transformers/mod_<project_id>.py` | Per-project reshape of externally pre-aggregated metrics (no granular data, bypasses eval entirely). Legacy DSL value `"AGGREGATE"` is still accepted and canonicalised to this at dispatch time. |
+| `"ADHOC"` | `mod_<pipeline_project_id>_<Codename>.py` | Per-project custom transformer (dynamically loaded) |
+| `"PREAGGREGATED"` | `project_transformers/mod_<pipeline_project_id>_<Codename>.py` | Per-project reshape of externally pre-aggregated metrics (no granular data, bypasses eval entirely). Legacy DSL value `"AGGREGATE"` is still accepted and canonicalised to this at dispatch time. |
 
-For `"ADHOC"`, the pipeline imports `pipeline_lib.project_transformers.mod_<project_id>` at runtime, where `<project_id>` comes from the project registry row. For `"PREAGGREGATED"`, see the dedicated section below — it imports from the **same** `project_transformers/` package (there is no separate `aggregate_transformers/` package) but follows a different, per-level contract (`generate_report`, not `transform`).
+For `"ADHOC"`, the pipeline imports the project's module file (`mod_<pipeline_project_id>_<Codename>.py`) at runtime, where `<pipeline_project_id>` is the project's **Pipeline Project ID** (the Mercury Project ID plus the segment, e.g. `a01Hs00001ocUa3IAE-0`) taken from the project registry row, and `<Codename>` is the project codename. For `"PREAGGREGATED"`, see the dedicated section below — it imports from the **same** `project_transformers/` package (there is no separate `aggregate_transformers/` package) but follows a different, per-level contract (`generate_report`, not `transform`).
 
 ---
 
@@ -602,9 +602,18 @@ Processes exports from the UQD platform. The `module_config` structure is specif
   "files_filter":  { "begins_with": "uqd_", "ends_with": ".csv" },
   "dataset_type":  "UQD",
   "module":        "UQD",
-  "module_config": { }
+  "module_config": {
+    "exclude_if": [
+      { "column": "quality_methodology", "values": ["Quality Rubric"] }
+    ]
+  }
 }
 ```
+
+`module_config.exclude_if` optionally removes raw rows whose configured column exactly
+matches any listed value. Matching ignores surrounding whitespace and letter case. The
+transform report records the number removed as `discarded_exclude_if`; a rule naming a
+column absent from the input has no effect.
 
 ---
 
@@ -649,7 +658,7 @@ Excel sheet fallback in `load_df_from_filepath()` remains (it is generic load be
 
 ## Module: ADHOC
 
-Used when a project needs fully custom transformation logic that cannot be expressed in the standard DSL. The transformer is loaded at runtime from a file named `mod_<project_id>.py` in `pipeline_lib/project_transformers/`.
+Used when a project needs fully custom transformation logic that cannot be expressed in the standard DSL. The transformer is loaded at runtime from a file named `mod_<pipeline_project_id>_<Codename>.py` (Pipeline Project ID plus codename) in `pipeline_lib/project_transformers/`.
 
 ```json
 {
@@ -758,7 +767,7 @@ def generate_report(level: str, combined_df: pd.DataFrame, weekdatestr: str, pro
     file_pattern (or, when called by the cascade under the CASCADE_LEVELS_HANDLED protocol for a
     level this module didn't declare, the finest already-produced ladder DataFrame instead). The
     returned DataFrame IS a real QL table for `level` (one of cfg.QL_LEVELS): it is written via
-    ql_sync.write_ql_table (dual parquet+CSV, owner_id=project_id, with the matching data_origin)
+    ql_sync.write_ql_table (dual parquet+CSV, owner_id=Pipeline Project ID, with the matching data_origin)
     into the same ladder as the DuckDB-derived levels, and is consumed unchanged downstream. `level`
     is guaranteed to be a QL_LEVELS member by the caller - raise ValueError/NotImplementedError for
     any level this module doesn't produce (the caller falls back to the generic rollup for cascade

@@ -1,120 +1,120 @@
-# Project Objective — nuova gerarchia di report (design)
+# Project Objective — new reporting hierarchy (design)
 
-> Branch `refactor_project_objective`. Vedi anche `docs/refactor-plan.md` §4 (UQA), di cui questo
-> lavoro è l'anticipo concreto.
+> Branch `refactor_project_objective`. See also `docs/refactor-plan.md` §4 (UQA), of which this
+> work is the concrete first step.
 
 ---
 
-## AGGIORNAMENTO 2026-08-05 — scala a 6 livelli, implementata (leggere prima del resto)
+## UPDATE 2026-08-05 — 6-level ladder, implemented (read before the rest)
 
-Il design sottostante è stato **implementato con emendamenti** decisi dall'utente. Dove questo
-riquadro contraddice le sezioni successive, vale il riquadro.
+The design below was **implemented with amendments** decided by the user. Where this box
+contradicts the following sections, the box wins.
 
-1. **Sei livelli, non cinque** (§1 superata). La scala implementata (`pipeline_lib/sql/levels/`):
-   label → job → contributor → **project_objective (= market, un unico livello: la mappa 1:1 della
-   cache B rende `market` un attributo denormalizzato della riga objective)** → **workflow
-   (= segment: il masterfile ha una riga per project-segment; chiave = `pipeline_project_id` col
-   suffisso `n<digit>`)** → **project (chiave = id spogliato del suffisso via `r'n[0-9]$'`,
-   equivalente a `mercury_project_id`; aggrega ATTRAVERSO le righe masterfile — il runner unisce i
-   parquet dei segment sibling della stessa base)**.
-2. **`workflow` cambia significato** (§10 #6 chiusa): nella scala QL "workflow" è il segment. La
-   colonna UQv2 `workflow` (queue, o market per i progetti workflow_map) si chiama
-   **`audit_queue_name`** nelle tabelle nuove: attributo ai livelli 1–2, mai in chiave, e
-   `audit_queues_distinct` ai livelli 3–6.
-3. **Niente doppio binario** (premessa "additivo/byte-identico" superata): il layer legacy (~30
-   template, olap_sync, queryrun, parquet legacy, CQR, SPOTCHECK) è stato **rimosso dal repo**; il
-   dashboard attuale è congelato sui CSV già scritti e il nuovo nasce sulle tabelle QL.
-4. **Output** (§6 superata): area nuova `Data_Tables/{parquet,csv}/<owner>/<week>/
-   <owner>_<week>_ql-<level>.{parquet,csv}` — doppio formato, niente base nel filename (le
-   proiezioni sono condivise tra le basi). Stage `--ql`, colonna coda `ql_sync`
-   (true/failed/no_parquet/aggregate/skipped_backfill), reset con `reset_ql_sync`.
-5. **Nessun backfill** (§10 #8 decisa): le tabelle QL partono dalle settimane trasformate dopo il
-   deploy (`utils/ql_mark_backfill_skipped.py` marca lo storico); recupero mirato via
+1. **Six levels, not five** (§1 superseded). The implemented ladder (`pipeline_lib/sql/levels/`):
+   label → job → contributor → **project_objective (= market, a single level: the 1:1 mapping of
+   cache B makes `market` a denormalized attribute of the objective row)** → **workflow
+   (= segment: the masterfile has one row per project-segment; key = `pipeline_project_id` with the
+   `n<digit>` suffix)** → **project (key = id stripped of the suffix via `r'n[0-9]$'`,
+   equivalent to `mercury_project_id`; aggregates ACROSS masterfile rows — the runner unions the
+   parquet files of the sibling segments of the same base)**.
+2. **`workflow` changes meaning** (§10 #6 closed): in the QL ladder "workflow" is the segment. The
+   UQv2 column `workflow` (queue, or market for workflow_map projects) is called
+   **`audit_queue_name`** in the new tables: an attribute at levels 1–2, never in the key, and
+   `audit_queues_distinct` at levels 3–6.
+3. **No dual track** (the "additive/byte-identical" premise is superseded): the legacy layer (~30
+   templates, olap_sync, queryrun, legacy parquet, CQR, SPOTCHECK) has been **removed from the repo**;
+   the current dashboard is frozen on the CSVs already written and the new one is built on the QL tables.
+4. **Output** (§6 superseded): new area `Data_Tables/{parquet,csv}/<owner>/<week>/
+   <owner>_<week>_ql-<level>.{parquet,csv}` — dual format, no base in the filename (the
+   projections are shared across bases). `--ql` stage, trailing column `ql_sync`
+   (true/failed/no_parquet/aggregate/skipped_backfill), reset with `reset_ql_sync`.
+5. **No backfill** (§10 #8 decided): the QL tables start from the weeks transformed after the
+   deploy (`utils/ql_mark_backfill_skipped.py` marks the history); targeted recovery via
    `reset_ql_sync(item_ids=...)`.
-6. **Stato di avanzamento**: §9 passi 1–4 fatti (cache+stage, colonne congelate a transform time
-   con check A-vs-B, fact post-consensus per le 4 basi, 6 proiezioni, stage `--ql` cablato in
-   `--auto`). Mancano: testo delle 3 query Mode (finché `<<FILL IN>>`, tutto risolve UNMAPPED) e il
-   percorso pre-aggregato (§5, AGGREGATE ancora sul flusso vecchio).
-7. **Rinomina (2026-08-05)**: lo schema canonico "UQv2 / Universal Quality V2" si chiama ora
-   **eval** — è il livello 0 della scala (tabella a massima granularità, una riga per valutazione),
-   solo parquet (niente CSV, per spazio), file `*_ql-eval.parquet` nello stesso ramo
-   `Data_Tables\parquet` delle altre tabelle. Nel codice: `EVAL_DTYPES`, `convert_to_eval`,
-   `EVAL_PARQUET_DIR_PATH`. Dove questo documento dice "UQv2" leggi "eval".
-8. **Risoluzione contributor→objective a cascata (2026-08-05)**: la cache A monolitica è
-   sostituita da 4 tabelle (registry project→objectives, srt→cta, cta→assegnazioni,
-   rating_queue→objective; query in `pipeline_lib/sql/mode/`, slot 0-3) e dalla black-box
-   `ObjectiveResolver`: input `(project, rater, queue_name)`, cascata queue →
-   progetto-mono-objective → assegnazione-unica-del-contributor → UNMAPPED (con regola
-   esplicativa: ambiguous / unknown_rater / no_data / no_cache). Il §4.1 (check A-vs-B) e la
-   semantica di congelamento restano invariati; il freezing ora usa la queue_name della riga.
-9. **Registro nuovo (2026-08-05)**: `project_master_list.xlsx` modella i segment esplicitamente
+6. **Progress status**: §9 steps 1–4 done (cache+stage, columns frozen at transform time
+   with A-vs-B check, post-consensus fact for the 4 bases, 6 projections, `--ql` stage wired into
+   `--auto`). Still missing: the text of the 3 Mode queries (while they are `<<FILL IN>>`, everything resolves UNMAPPED) and the
+   pre-aggregated path (§5, AGGREGATE still on the old flow).
+7. **Rename (2026-08-05)**: the canonical schema "UQv2 / Universal Quality V2" is now called
+   **eval** — it is level 0 of the ladder (the highest-granularity table, one row per evaluation),
+   parquet only (no CSV, to save space), `*_ql-eval.parquet` files in the same `Data_Tables\parquet`
+   branch as the other tables. In the code: `EVAL_DTYPES`, `convert_to_eval`,
+   `EVAL_PARQUET_DIR_PATH`. Where this document says "UQv2" read "eval".
+8. **Cascading contributor→objective resolution (2026-08-05)**: the monolithic cache A is
+   replaced by 4 tables (registry project→objectives, srt→cta, cta→assignments,
+   rating_queue→objective; queries in `pipeline_lib/sql/mode/`, slots 0-3) and by the black box
+   `ObjectiveResolver`: input `(project, rater, queue_name)`, cascade queue →
+   single-objective project → contributor's unique assignment → UNMAPPED (with an
+   explanatory rule: ambiguous / unknown_rater / no_data / no_cache). §4.1 (A-vs-B check) and the
+   freezing semantics remain unchanged; freezing now uses the row's queue_name.
+9. **New registry (2026-08-05)**: `project_master_list.xlsx` models segments explicitly
    (`_mercury_project_id`, `_pipeline_segment`, `_pipeline_full_segment_id` = `<mercury>-<seg>`);
-   `_project_target` non esiste più (la cache C è la sorgente dei target). Il livello project è
-   keyato su `mercury_project_id`, niente più regex `n[0-9]$`.
-10. **Percorso pre-aggregato implementato (2026-08-06)** — corregge il punto 6: non manca più. DSL
-    `module: "PREAGGREGATED"` (valore legacy `"AGGREGATE"` canonicalizzato in retro-compat),
-    `module_config.source_grains` (fallback `aggregation_levels`, stessa forma). Engine
-    `pipeline_lib/preaggregated_engine.py` (ex `aggregate_engine.py`): il livello dichiarato dal
-    modulo `generate_report()` vince sempre; i livelli più grossolani non dichiarati vengono
-    derivati in cascata (`build_ladder()`/`_rollup()`, con opt-in `CASCADE_LEVELS_HANDLED` per farli
-    calcolare al modulo stesso), quelli più fini di ogni livello dichiarato restano assenti
-    (irrecuperabili da un rollup). Ogni livello prodotto — dichiarato o derivato — passa da
-    `ql_sync.write_ql_table` nella scala QL vera e propria; il vecchio path CSV legacy `agg-<level>`
-    e le chiavi storiche `smr-*`/`dmp-*`/`uqv2-*` sono stati rimossi (chiave non in `QL_LEVELS` ⇒
-    `ValueError`). Nuova colonna `data_origin` (`eval`/`preaggregated`/`preaggregated_rollup`), in
-    coda, sui livelli 1-6. Esempi migrati: `mod_a01Hs00001q1a2WIAQ-0_ChurchillStructured.py`
-    (contributor+project), `mod_a01TR00000Eb8KdYAJ-0_Stonecoalv43PD.py` (solo contributor); Teapot
-    (`mod_a01TR00000hKP4qYAG-1_Teapot.py`) resta sul nome DSL legacy `aggregation_levels`/
-    `AGGREGATE`, funzionante via i due fallback di retro-compat.
-11. **`ql-stream`, settimo livello parallelo (2026-08)**: PO e rating_queue non hanno gerarchia fissa
-    (N:M verificato su dati reali: queue di training condivise da tutti i PO-lingua di un progetto,
-    ogni PO alimentato da più queue) — niente colonna scalare su `ql-objective`, niente explode delle
-    sue righe (romperebbe il contratto "una riga = un objective" e i rollup additivi già in uso).
-    Soluzione: `ql-stream` (`pipeline_lib/sql/levels/level_stream.sql`), rollup per
-    `(rating_queue_name, project_objective_id)` — PO **resta in chiave** qui (drill-down genuino per
-    PO dentro una singola queue); `market`/`market_overridden` viaggiano come colonne informative
-    (PO→market è una funzione n:1 pulita, quindi non ri-splittano mai un gruppo). Parallelo a
-    `ql-contributor`/`ql-objective`, non un gradino 7 della scala 1-6 (non c'è cascata
-    contributor→objective→stream: ogni livello resta calcolato indipendentemente dal fact). Vive in
-    `cfg.QL_SQL_ONLY_LEVELS`, fuori da `cfg.QL_LEVELS` (l'ordine di cascata che
-    `preaggregated_engine.build_ladder()` percorre) perché il rollup generico non può derivare "stream"
-    per nessun motore — PO↔rating_queue è N:M, non una coarsening — non perché un progetto
-    PREAGGREGATED non possa in linea di principio avere il dato per-queue: un modulo PREAGGREGATED può
-    comunque **dichiarare** `"stream"` direttamente nel proprio `source_grains` se la sua fonte lo
-    contiene già; `build_ladder()` accetta un livello `QL_SQL_ONLY_LEVELS` dichiarato così com'è, senza
-    mai rollarlo in automatico. Se non è dichiarato (2026-09), `ql-stream` viene comunque scritto come
-    taglio "senza coda" di `objective` (`rating_queue_name` NULL, una riga per PO, misure copiate
-    tali e quali — `derive_stream_from_objective()`): è la stessa tabella che `level_stream.sql`
-    produce per un progetto eval il cui transformer non emette alcuna coda, così ogni progetto ha
-    `ql-stream`. `utils/ql_backfill_stream.py` crea i file storici mancanti dal `ql-objective` già scritto.
+   `_project_target` no longer exists (cache C is the source of targets). The project level is
+   keyed on `mercury_project_id`, no more `n[0-9]$` regex.
+10. **Pre-aggregated path implemented (2026-08-06)** — corrects point 6: it is no longer missing. DSL
+    `module: "PREAGGREGATED"` (legacy value `"AGGREGATE"` canonicalized for backward compatibility),
+    `module_config.source_grains` (fallback `aggregation_levels`, same shape). Engine
+    `pipeline_lib/preaggregated_engine.py` (formerly `aggregate_engine.py`): the level declared by the
+    module's `generate_report()` always wins; undeclared coarser levels are
+    derived in cascade (`build_ladder()`/`_rollup()`, with the `CASCADE_LEVELS_HANDLED` opt-in to have
+    the module itself compute them), those finer than every declared level stay absent
+    (not recoverable from a rollup). Every produced level — declared or derived — goes through
+    `ql_sync.write_ql_table` into the actual QL ladder; the old legacy CSV path `agg-<level>`
+    and the historical keys `smr-*`/`dmp-*`/`uqv2-*` have been removed (key not in `QL_LEVELS` ⇒
+    `ValueError`). New `data_origin` column (`eval`/`preaggregated`/`preaggregated_rollup`), trailing,
+    on levels 1-6. Migrated examples: `mod_a01Hs00001q1a2WIAQ-0_ChurchillStructured.py`
+    (contributor+project), `mod_a01TR00000Eb8KdYAJ-0_Stonecoalv43PD.py` (contributor only); Teapot
+    (`mod_a01TR00000hKP4qYAG-1_Teapot.py`) stays on the legacy DSL name `aggregation_levels`/
+    `AGGREGATE`, working via the two backward-compatibility fallbacks.
+11. **`ql-stream`, seventh parallel level (2026-08)**: PO and rating_queue have no fixed hierarchy
+    (N:M verified on real data: training queues shared by all the language-POs of a project,
+    each PO fed by several queues) — no scalar column on `ql-objective`, no explode of
+    its rows (it would break the "one row = one objective" contract and the additive rollups already in use).
+    Solution: `ql-stream` (`pipeline_lib/sql/levels/level_stream.sql`), rollup by
+    `(rating_queue_name, project_objective_id)` — PO **stays in the key** here (genuine per-PO
+    drill-down within a single queue); `market`/`market_overridden` travel as informational columns
+    (PO→market is a clean n:1 function, so they never re-split a group). Parallel to
+    `ql-contributor`/`ql-objective`, not a step 7 of the 1-6 ladder (there is no
+    contributor→objective→stream cascade: every level stays computed independently from the fact). It lives in
+    `cfg.QL_SQL_ONLY_LEVELS`, outside `cfg.QL_LEVELS` (the cascade order that
+    `preaggregated_engine.build_ladder()` walks) because the generic rollup cannot derive "stream"
+    for any engine — PO↔rating_queue is N:M, not a coarsening — not because a
+    PREAGGREGATED project cannot in principle have per-queue data: a PREAGGREGATED module can
+    still **declare** `"stream"` directly in its own `source_grains` if its source
+    already contains it; `build_ladder()` accepts a declared `QL_SQL_ONLY_LEVELS` level as-is, without
+    ever rolling it up automatically. If it is not declared (2026-09), `ql-stream` is still written as
+    the "queue-less" cut of `objective` (`rating_queue_name` NULL, one row per PO, measures copied
+    as they are — `derive_stream_from_objective()`): it is the same table that `level_stream.sql`
+    produces for an eval project whose transformer emits no queue, so every project has
+    `ql-stream`. `utils/ql_backfill_stream.py` creates the missing historical files from the already-written `ql-objective`.
 
-12. **Scala label parallela (2026-09)**: `ql-contributor-label`, `ql-objective-label`,
-    `ql-workflow-label`, `ql-project-label` (`cfg.QL_LABEL_LEVELS`) — i gemelli dei livelli 3–6 con
-    `label` in più nella chiave, nati per i progetti Churchill (ogni "domanda" della double review è
-    una label) che devono esporre score per label per rater/market. `ql-label` (livello 1) è la base
-    comune delle due scale. Regole fissate: `jobs_total`/`jobs_correct` sempre NULL (un job copre più
-    label, sommarli per label conterebbe doppio), quindi `score` label-based per ogni base e
-    `accuracy == score_label`; nessun target panel (il target è per objective, non per label); le due
-    scale non si alimentano a vicenda. Path SQL: `level_<gemello>_label.sql`, `ql-project-label`
-    dalla stessa union cross-segmento di `ql-project` (`cfg.QL_PROJECT_GRAIN_LEVELS`). Path
-    PREAGGREGATED: `build_ladder()` percorre la catena label con le stesse regole della standard
-    (label→objective→workflow→project è un vero coarsening, a differenza di stream); un modulo che
-    non dichiara nessun grain label ottiene copie degeneri (`label` NULL) dei livelli standard
-    (`derive_label_level_from_twin()`, `cfg.QL_LABEL_TWIN`), chi ne dichiara almeno uno ottiene la
-    catena reale. Backfill storico: `utils/ql_backfill_label_ladder.py`.
+12. **Parallel label ladder (2026-09)**: `ql-contributor-label`, `ql-objective-label`,
+    `ql-workflow-label`, `ql-project-label` (`cfg.QL_LABEL_LEVELS`) — the twins of levels 3–6 with
+    `label` added to the key, created for the Churchill projects (every "question" of the double review is
+    a label) that must expose per-label scores per rater/market. `ql-label` (level 1) is the
+    common base of the two ladders. Fixed rules: `jobs_total`/`jobs_correct` always NULL (a job spans several
+    labels, summing them per label would double count), hence `score` is label-based for every base and
+    `accuracy == score_label`; no target panel (the target is per objective, not per label); the two
+    ladders do not feed each other. SQL path: `level_<twin>_label.sql`, `ql-project-label`
+    from the same cross-segment union as `ql-project` (`cfg.QL_PROJECT_GRAIN_LEVELS`). PREAGGREGATED
+    path: `build_ladder()` walks the label chain with the same rules as the standard one
+    (label→objective→workflow→project is a real coarsening, unlike stream); a module that
+    declares no label grain gets degenerate copies (`label` NULL) of the standard levels
+    (`derive_label_level_from_twin()`, `cfg.QL_LABEL_TWIN`), one that declares at least one gets the
+    real chain. Historical backfill: `utils/ql_backfill_label_ladder.py`.
 
-    (Una tabella sorella, `ql-queue` — chiave `(rating_queue_name, market)`, PO deliberatamente escluso
-    e consolidato per market — è esistita dal 2026-08 fino alla sua rimozione, una volta giudicato che
-    `ql-stream` coprisse da sola il bisogno di drill-down sulla coda; vedi la history git di
-    `level_queue.sql` se quel rollup consolidato per market servisse di nuovo.)
+    (A sibling table, `ql-queue` — key `(rating_queue_name, market)`, PO deliberately excluded
+    and consolidated by market — existed from 2026-08 until its removal, once it was judged that
+    `ql-stream` alone covered the queue drill-down need; see the git history of
+    `level_queue.sql` if that market-consolidated rollup is ever needed again.)
 
 ---
 
-## 1. Obiettivo
+## 1. Objective
 
-Aggiungere 5 tabelle a granularità decrescente, ciascuna un roll-up logico della precedente:
+Add 5 tables of decreasing granularity, each a logical roll-up of the previous one:
 
-| # | Livello | Chiave della riga |
+| # | Level | Row key |
 |---|---|---|
 | 1 | **label** | `pipeline_project_id, reporting_week, workflow, job_id, rater_id, label` |
 | 2 | **job** | `pipeline_project_id, reporting_week, workflow, job_id, rater_id` |
@@ -122,145 +122,145 @@ Aggiungere 5 tabelle a granularità decrescente, ciascuna un roll-up logico dell
 | 4 | **project_objective** | `pipeline_project_id, reporting_week, project_objective_id` |
 | 5 | **project** | `pipeline_project_id, reporting_week` |
 
-Il passaggio 3 → 4 avviene tramite l'objective associato al contributor; per i progetti che
-consegnano dati già aggregati il livello 4 (o 3) è il punto di **ingresso**, non un roll-up.
+The step from 3 to 4 goes through the objective associated with the contributor; for projects that
+deliver already-aggregated data, level 4 (or 3) is the **entry** point, not a roll-up.
 
 ```
-granulari:        raw ─► UQv2 (+ project_objective_id congelato) ─► label ─► job ─► contributor ─┐
-                                                                                                 ├─► objective ─► project
-pre-aggregati:    raw ─► mapper ─────────────────────────────────► [livello di ingresso] ────────┘
+granular:         raw ─► UQv2 (+ frozen project_objective_id) ─► label ─► job ─► contributor ─┐
+                                                                                              ├─► objective ─► project
+pre-aggregated:   raw ─► mapper ─────────────────────────────► [entry level] ────────────────┘
 ```
 
 ---
 
-## 2. Decisioni prese
+## 2. Decisions made
 
-> **Libertà di schema (deciso)**: le tabelle nuove non hanno vincoli di compatibilità con le
-> vecchie e **non è richiesta riconciliazione tra passato e futuro**. Quindi: nessuna
-> storicizzazione ricostruita a posteriori, nessun backfill obbligatorio, e dove la scelta è tra
-> "semplice ma con storico misto" e "corretto ma con SCD2 da mantenere" si preferisce il semplice.
-> Le divergenze rispetto alle tabelle vecchie (§8) restano da documentare, non da eliminare.
+> **Schema freedom (decided)**: the new tables have no compatibility constraints with the
+> old ones and **no reconciliation between past and future is required**. Therefore: no
+> history reconstructed after the fact, no mandatory backfill, and where the choice is between
+> "simple but with mixed history" and "correct but with an SCD2 to maintain", simple is preferred.
+> The divergences from the old tables (§8) remain to be documented, not eliminated.
 
-| Tema | Decisione |
+| Topic | Decision |
 |---|---|
-| Semantica temporale del mapping | **Congelato a transform time**: `project_objective_id` diventa una colonna UQv2, scritta una volta sola. Storico stabile e riproducibile; rivedere il passato richiede un backfill esplicito. |
-| Score ai livelli ≥ contributor | **Pesato sul volume** (`somma(corretti)/somma(totali)`), calcolato dai contatori additivi. Nessuna media di medie. |
-| Livello "label" | **Fact table**: una riga per label giudicata. Il job level ne è l'aggregato esatto. |
-| Livello "project" | **Pipeline project**, suffissi segment `n<digit>` inclusi — come i report attuali. |
-| Mapping market ↔ objective | **1:1** (dentro il progetto, vedi §4). Sostituirà `workflow_map`, che resta in vita fino alla deprecazione delle tabelle vecchie. |
-| Livello di ingresso | Proprietà **dichiarata** nella DSL (`source_grain`), non inferita dai dati. |
-| Sorgente e storage cache | Una **query Mode Analytics** per tabella, materializzata in un **SQLite locale** fuori dall'albero sincronizzato (§4.2). |
-| `raters_above_target` | Calcolato solo dove esistono dati a grana contributor, altrimenti **NULL** (§7.2). |
-| Riconciliazione fra livelli | Ogni livello si calcola dalla fact table: il project level **non** è la somma dei conteggi distinti degli objective (§3.3), e va bene così. |
-| Grana del target | **Per `project_objective`**, dalla cache C. Un target uniforme di progetto resta esprimibile come stesso valore su tutti i suoi objective. |
-| Dove vive il target | **Colonna congelata** nelle tabelle contributor e objective (§7.2). Niente dimensione separata, niente versioning: il target è un **input di calcolo** per `raters_above_target`, non una soglia di visualizzazione. |
+| Temporal semantics of the mapping | **Frozen at transform time**: `project_objective_id` becomes a UQv2 column, written only once. Stable and reproducible history; revisiting the past requires an explicit backfill. |
+| Score at levels ≥ contributor | **Volume-weighted** (`sum(correct)/sum(total)`), computed from the additive counters. No average of averages. |
+| "label" level | **Fact table**: one row per judged label. The job level is its exact aggregate. |
+| "project" level | **Pipeline Project**, `n<digit>` segment suffixes included — like the current reports. |
+| Market ↔ objective mapping | **1:1** (within the project, see §4). It will replace `workflow_map`, which stays alive until the old tables are deprecated. |
+| Entry level | A **declared** property in the DSL (`source_grain`), not inferred from the data. |
+| Cache source and storage | One **Mode Analytics query** per table, materialized in a **local SQLite** outside the synced tree (§4.2). |
+| `raters_above_target` | Computed only where contributor-grain data exists, otherwise **NULL** (§7.2). |
+| Reconciliation between levels | Every level is computed from the fact table: the project level is **not** the sum of the objectives' distinct counts (§3.3), and that is fine. |
+| Target grain | **Per `project_objective`**, from cache C. A uniform project target remains expressible as the same value on all its objectives. |
+| Where the target lives | **Frozen column** in the contributor and objective tables (§7.2). No separate dimension, no versioning: the target is a **calculation input** for `raters_above_target`, not a display threshold. |
 
 ---
 
-## 3. Modello dati
+## 3. Data model
 
-### 3.1 Nuove colonne UQv2
+### 3.1 New UQv2 columns
 
-Aggiunte a `UQ_V2_DTYPES` (`pipeline_lib/config.py`) con dtype esplicito — l'invariante del
-file impone che ogni colonna nuova sia dichiarata, mai lasciata all'inferenza:
+Added to `UQ_V2_DTYPES` (`pipeline_lib/config.py`) with an explicit dtype — the file's invariant
+requires every new column to be declared, never left to inference:
 
-| Colonna | Dtype | Note |
+| Column | Dtype | Notes |
 |---|---|---|
-| `project_objective_id` | `string` | congelata a transform time; `UNMAPPED` se la cache non risolve |
-| `project_objective_name` | `string` | denormalizzata per la dashboard (opzionale, vedi §9) |
-| `market` | `string` | il market risolto, oggi sovrascritto dentro `workflow` dal percorso `workflow_map` |
+| `project_objective_id` | `string` | frozen at transform time; `UNMAPPED` if the cache does not resolve |
+| `project_objective_name` | `string` | denormalized for the dashboard (optional, see §9) |
+| `market` | `string` | the resolved market, today overwritten inside `workflow` by the `workflow_map` path |
 
-### 3.2 Grana della fact table e consensus
+### 3.2 Fact table grain and consensus
 
-La riga UQv2 attuale è per `(job_id, rater_id, auditor_id, label)`: nelle basi multi-review lo
-**stesso job×rater×label ha più righe, una per auditor**. Esporre la fact table così com'è farebbe
-**doppio conteggio** al job level.
+The current UQv2 row is per `(job_id, rater_id, auditor_id, label)`: in multi-review bases the
+**same job×rater×label has multiple rows, one per auditor**. Exposing the fact table as it is would
+cause **double counting** at the job level.
 
-**Decisione di design**: il livello 1 è **post-consensus** — una riga per `(job, rater, label)`,
-con `auditor_count` come contatore e la logica di consensus (`label_occurrences → majority →
-consensus → final_decision`, oggi duplicata nei template multi/ordm) applicata **una volta sola**
-nella derivazione, non in ogni report. È la stessa fattorizzazione prevista da `refactor-plan.md` §4.
+**Design decision**: level 1 is **post-consensus** — one row per `(job, rater, label)`,
+with `auditor_count` as a counter and the consensus logic (`label_occurrences → majority →
+consensus → final_decision`, today duplicated in the multi/ordm templates) applied **only once**
+in the derivation, not in every report. It is the same factorization foreseen by `refactor-plan.md` §4.
 
-### 3.3 Contatori e metriche
+### 3.3 Counters and metrics
 
-Tutti i livelli portano lo **stesso set di contatori additivi**; le metriche derivate sono
-**ricalcolate a ogni livello dai contatori**, mai mediate:
+All levels carry the **same set of additive counters**; the derived metrics are
+**recomputed at each level from the counters**, never averaged:
 
 - `labels_total`, `labels_correct`
 - `tp`, `fp`, `tn`, `fn`
-- `jobs_total`, `jobs_correct` (dal `job_override_score` per halo/audit)
+- `jobs_total`, `jobs_correct` (from `job_override_score` for halo/audit)
 - `weight_total`, `weight_correct`
-- `labels_exact`, `labels_relative` (solo base `ordm`, altrimenti 0)
+- `labels_exact`, `labels_relative` (`ordm` base only, otherwise 0)
 
-Derivate: `score = labels_correct / labels_total` (o `jobs_correct / jobs_total` secondo
+Derived: `score = labels_correct / labels_total` (or `jobs_correct / jobs_total` depending on
 `pipeline_metric`), `precision = tp/(tp+fp)`, `recall = tp/(tp+fn)`, `f1`.
 
-**I conteggi distinti non sono additivi** (`contributors_active`, `jobs_distinct`,
-`auditors_distinct`): sommare i contributor di due workflow sovrastima chi lavora su entrambi.
-Quindi **tutti e 5 i livelli si calcolano dalla fact table**, non ognuno dal precedente: il
-roll-up è logico, la materializzazione è indipendente per livello. Costo trascurabile (DuckDB su
-un solo parquet-week), e ogni livello è riproducibile in isolamento.
+**Distinct counts are not additive** (`contributors_active`, `jobs_distinct`,
+`auditors_distinct`): summing the contributors of two workflows overestimates those working on both.
+Therefore **all 5 levels are computed from the fact table**, not each from the previous one: the
+roll-up is logical, the materialization is independent per level. Negligible cost (DuckDB on
+a single parquet-week), and every level is reproducible in isolation.
 
 ---
 
-## 4. Le cache
+## 4. The caches
 
-Tre tabelle distinte, refresh a ogni run della pipeline:
+Three distinct tables, refreshed on every pipeline run:
 
 **Cache A — contributor → objective**
 
 ```
 contributor_id (srt_id)   TEXT
-pipeline_project_id       TEXT      -- ASSUNZIONE, vedi §9
+pipeline_project_id       TEXT      -- ASSUMPTION, see §9
 project_objective_id      TEXT
 project_objective_name    TEXT
 updated_at                TIMESTAMP
 ```
 
-**Cache B — market ↔ objective** (1:1 dentro il progetto)
+**Cache B — market ↔ objective** (1:1 within the project)
 
 ```
-pipeline_project_id       TEXT      -- ASSUNZIONE, vedi §9
+pipeline_project_id       TEXT      -- ASSUMPTION, see §9
 market                    TEXT
 project_objective_id      TEXT
 project_objective_name    TEXT
 updated_at                TIMESTAMP
 ```
 
-**Cache C — target goal** (vedi §7)
+**Cache C — target goal** (see §7)
 
 ```
 pipeline_project_id       TEXT
 project_objective_id      TEXT
-target                    DOUBLE    -- normalizzato 0-1, come _project_target oggi
+target                    DOUBLE    -- normalized 0-1, like _project_target today
 updated_at                TIMESTAMP
 ```
 
-### 4.1 Consistenza incrociata
+### 4.1 Cross-consistency
 
-Poiché B è 1:1 e A punta agli stessi objective, le due sorgenti possono contraddirsi (un
-contributor assegnato a un objective diverso da quello del market delle sue righe). Un check a
-runtime confronta le due risoluzioni dove entrambe sono disponibili e **logga i conflitti con i
-conteggi**, senza bloccare il run — è il tipo di errore che altrimenti si scopre come numeri
-sbagliati in dashboard settimane dopo.
+Since B is 1:1 and A points to the same objectives, the two sources can contradict each other (a
+contributor assigned to an objective different from that of the market of their rows). A
+runtime check compares the two resolutions where both are available and **logs the conflicts with
+counts**, without blocking the run — this is the kind of error that would otherwise be discovered as
+wrong numbers in the dashboard weeks later.
 
 ### 4.2 Storage, TTL, failure mode
 
-**Sorgente: una query Mode Analytics per tabella**, con lo stesso trasporto REST già usato da
-`queue_lookup.py` (patch della query nel report → trigger run → download CSV).
+**Source: one Mode Analytics query per table**, with the same REST transport already used by
+`queue_lookup.py` (patch the query in the report → trigger run → download CSV).
 
-**Storage: un piccolo database SQLite** (una tabella per cache + una tabella `cache_meta` con
-`last_refresh` per tabella, che è dove vive il TTL).
+**Storage: a small SQLite database** (one table per cache + a `cache_meta` table with
+`last_refresh` per table, which is where the TTL lives).
 
-> **Posizione del file: fuori dall'albero sincronizzato.** `PIPELINE_ROOT_PATH` è una cartella
-> sincronizzata (SharePoint) e SQLite sopra una sync di file è una ricetta per corruzione e lock
-> fantasma: la sync non capisce il journal/WAL e può copiare il `.db` a metà transazione. Trattandosi
-> di una cache rigenerabile a ogni run — nessun dato da conservare o condividere — va su disco
-> locale, con percorso configurabile (`CACHE_DB_PATH`, default sotto `%LOCALAPPDATA%`). Se la
-> cache si perde, il run successivo la ricostruisce.
+> **File location: outside the synced tree.** `PIPELINE_ROOT_PATH` is a synced folder
+> (SharePoint) and SQLite on top of a file sync is a recipe for corruption and phantom locks:
+> the sync does not understand the journal/WAL and may copy the `.db` mid-transaction. Since it is
+> a cache regenerable on every run — no data to preserve or share — it goes on local disk,
+> with a configurable path (`CACHE_DB_PATH`, default under `%LOCALAPPDATA%`). If the
+> cache is lost, the next run rebuilds it.
 
-**Contratto del result set** (definito qui, la query Mode si adatta a questi alias — così la query
-può cambiare senza toccare il codice):
+**Result set contract** (defined here, the Mode query adapts to these aliases — so the query
+can change without touching the code):
 
 ```
 cache A:  contributor_id, pipeline_project_id, project_objective_id, project_objective_name
@@ -268,193 +268,193 @@ cache B:  pipeline_project_id, market, project_objective_id, project_objective_n
 cache C:  pipeline_project_id, project_objective_id, target
 ```
 
-- **TTL**: refresh incondizionato all'inizio del run (`--objective-sync`), più un TTL numerico di
-  sicurezza per gli stage lanciati singolarmente (default proposto: 24h).
-- **Refresh fallito**: si prosegue con la cache **stale** e un `WARNING` esplicito nel log e nel
-  report di ingestione. Motivo: bloccare il run fermerebbe l'intera dashboard per un problema di
-  un mapping accessorio. Se la cache è **assente** (primo run, refresh fallito), le righe
-  ottengono `UNMAPPED` e i livelli 4-5 vengono scritti con quel bucket.
-- `UNMAPPED` è un valore di prima classe, **non uno scarto**: il livello project resta la somma
-  esatta degli objective e il gap di copertura è misurabile in dashboard.
+- **TTL**: unconditional refresh at the start of the run (`--objective-sync`), plus a numeric
+  safety TTL for stages launched individually (proposed default: 24h).
+- **Failed refresh**: proceed with the **stale** cache and an explicit `WARNING` in the log and in the
+  ingestion report. Reason: blocking the run would stop the whole dashboard over a problem with an
+  ancillary mapping. If the cache is **absent** (first run, failed refresh), the rows
+  get `UNMAPPED` and levels 4-5 are written with that bucket.
+- `UNMAPPED` is a first-class value, **not a discard**: the project level remains the exact sum
+  of the objectives and the coverage gap is measurable in the dashboard.
 
-### 4.3 Punto di applicazione
+### 4.3 Point of application
 
-Poiché il mapping è congelato, la cache si consulta **a transform time**:
+Since the mapping is frozen, the cache is consulted **at transform time**:
 
 ```
 snapshot ─► enqueue ─► [objective-sync] ─► transform ─► olap ─► pbi
 ```
 
-Nuovo stage in `main.py`, eseguito anche in `--auto` prima di `transform`, lanciabile da solo
-con `--objective-sync`. Per i progetti `AGGREGATE`/pre-aggregati la risoluzione avviene nel loro
-percorso di trasformazione (che non scrive parquet), con le stesse regole.
+New stage in `main.py`, also run in `--auto` before `transform`, launchable on its own
+with `--objective-sync`. For `AGGREGATE`/pre-aggregated projects the resolution happens in their transformation
+path (which does not write parquet), with the same rules.
 
 ---
 
-## 5. Percorso pre-aggregato
+## 5. Pre-aggregated path
 
-Nuova chiave DSL `source_grain ∈ {label, job, contributor, objective}` per dichiarare il livello
-di ingresso. Regole:
+New DSL key `source_grain ∈ {label, job, contributor, objective}` to declare the entry
+level. Rules:
 
-- ingresso `objective`: nessuna cache A; l'objective si risolve dal market via cache B (o è già
-  nei dati, vedi §9). I livelli 1-3 non esistono per quel progetto → report **skippati con log
-  chiaro**, come già oggi per gli AGGREGATE;
-- ingresso `contributor`: cache A come i granulari, livelli 1-2 skippati;
-- progetti aggregati **senza alcun market nei dati** (i tre `mod_a01Hs00001q1a2*`, che dichiarano
-  esplicitamente "the whole project is one bucket"): objective dichiarato staticamente — vedi §9.
+- `objective` entry: no cache A; the objective is resolved from the market via cache B (or is already
+  in the data, see §9). Levels 1-3 do not exist for that project → reports **skipped with a
+  clear log**, as is already the case today for AGGREGATE projects;
+- `contributor` entry: cache A as for the granular ones, levels 1-2 skipped;
+- aggregated projects **with no market at all in the data** (the three `mod_a01Hs00001q1a2*`, which explicitly declare
+  "the whole project is one bucket"): objective declared statically — see §9.
 
-I moduli in `aggregate_transformers/` oggi ricostruiscono a mano lo schema colonna dei report
-finali. Con questo design emettono i contatori canonici e i 5 livelli nascono dai **template
-condivisi**, eliminando la divergenza silenziosa a ogni modifica dei template (§4 del refactor-plan,
-sezione S16).
+The modules in `aggregate_transformers/` today rebuild by hand the column schema of the
+final reports. With this design they emit the canonical counters and the 5 levels are born from the **shared
+templates**, eliminating the silent divergence at every template change (§4 of refactor-plan,
+section S16).
 
 ---
 
 ## 6. Output
 
-Layout identico a oggi — e con `project` = pipeline project **tutti i livelli ci stanno dentro**:
+Layout identical to today — and with `project` = Pipeline Project **all the levels fit inside**:
 
 ```
 OLAP_Export/Export/<pipeline_project_id>/<week>/
-    <project_id>_<week>_<base>_ql-label.csv
-    <project_id>_<week>_<base>_ql-job.csv
-    <project_id>_<week>_<base>_ql-contributor.csv
-    <project_id>_<week>_<base>_ql-objective.csv
-    <project_id>_<week>_<base>_ql-project.csv
+    <pipeline_project_id>_<week>_<base>_ql-label.csv
+    <pipeline_project_id>_<week>_<base>_ql-job.csv
+    <pipeline_project_id>_<week>_<base>_ql-contributor.csv
+    <pipeline_project_id>_<week>_<base>_ql-objective.csv
+    <pipeline_project_id>_<week>_<base>_ql-project.csv
 ```
 
-Consumo Power BI/CQR invariato per le tabelle vecchie; le nuove si aggiungono al dataset.
+Power BI/CQR consumption unchanged for the old tables; the new ones are added to the dataset.
 
-Implementazione SQL: **una derivazione per base** (`halo`/`multi`/`audit`/`ordm`) che produce la
-fact post-consensus, più **5 proiezioni condivise** tra tutte le basi — 9 file invece dei 20 che
-servirebbero replicando il pattern attuale (5 report × 4 basi). `queryrun.py` restava com'è per i
-template vecchi (poi rimosso insieme al layer legacy); per i nuovi va usato un rendering che
-**solleva** sui placeholder sconosciuti (`SafeDict` lasciava passare come testo quelli sconosciuti
-e il fallimento diventava SQL malformato silenzioso — comportamento anch'esso rimosso col layer
-legacy; il renderer attuale è `pipeline_lib/sql/levels/runner.py`, strict).
+SQL implementation: **one derivation per base** (`halo`/`multi`/`audit`/`ordm`) that produces the
+post-consensus fact, plus **5 projections shared** across all bases — 9 files instead of the 20 that
+replicating the current pattern would require (5 reports × 4 bases). `queryrun.py` stayed as it was
+for the old templates (later removed together with the legacy layer); for the new ones a rendering that
+**raises** on unknown placeholders must be used (`SafeDict` let unknown ones through as text
+and the failure became silent malformed SQL — behaviour also removed with the legacy
+layer; the current renderer is `pipeline_lib/sql/levels/runner.py`, strict).
 
 ---
 
-## 7. Target e masterfile
+## 7. Target and masterfile
 
-### 7.1 Il target oggi è già incoerente
+### 7.1 The target is already inconsistent today
 
-Vive in due posti con due semantiche diverse:
+It lives in two places with two different semantics:
 
-1. `_project_target` dal masterfile → normalizzato 0-1 da `pipeline_utils.get_project_target` →
-   **congelato** nella colonna UQv2 `pipeline_project_target` a transform time;
-2. lo **stesso** valore riletto **a report time** (`olap_sync.py:69`, rimosso col layer report
-   legacy) e iniettato nei template come placeholder scalare `{target}` (`queryrun.py:65`, idem).
+1. `_project_target` from the masterfile → normalized 0-1 by `pipeline_utils.get_project_target` →
+   **frozen** in the UQv2 column `pipeline_project_target` at transform time;
+2. the **same** value re-read **at report time** (`olap_sync.py:69`, removed with the legacy report
+   layer) and injected into the templates as the scalar placeholder `{target}` (`queryrun.py:65`, likewise).
 
-Una modifica del target aggiorna quindi i report rigenerati ma non i parquet già scritti: le due
-fonti divergono in silenzio. Da risolvere ora, non dopo.
+A change to the target therefore updates the regenerated reports but not the parquet files already written: the two
+sources silently diverge. To be solved now, not later.
 
-### 7.2 Il target è un input di calcolo, e va congelato nella riga
+### 7.2 The target is a calculation input, and must be frozen in the row
 
-**Deciso**: il target è la soglia con cui si producono i **raters above target** a livello
-objective. Non è un attributo di visualizzazione ma un **input di calcolo che collassa la
-granularità**: il conteggio è producibile solo dove esistono ancora le righe contributor, e una
-volta prodotto il target usato deve stare nella riga — altrimenti il numero e la soglia mostrata
-possono divergere. Quindi: **colonna congelata, nessun versioning, nessuna `dim_target`.**
+**Decided**: the target is the threshold used to produce the **raters above target** at the
+objective level. It is not a display attribute but a **calculation input that collapses the
+granularity**: the count can only be produced where the contributor rows still exist, and
+once produced, the target used must be in the row — otherwise the number and the displayed threshold
+can diverge. Hence: **frozen column, no versioning, no `dim_target`.**
 
-Colonne aggiunte:
+Added columns:
 
-| Livello | Colonna | Note |
+| Level | Column | Notes |
 |---|---|---|
-| contributor | `project_objective_target` | il target applicato a quella riga |
-| contributor | `is_above_target` | `boolean`; rende il conteggio del livello superiore **auditabile** riga per riga |
-| objective | `project_objective_target` | il target usato per il conteggio |
-| objective | `raters_above_target` | conteggio distinto dei contributor sopra soglia |
-| objective | `raters_evaluated` | denominatore: **tutti** i contributor con dati nell'objective/settimana, nessuna soglia di volume minimo (deciso: keep it simple) |
-| objective | `pct_raters_above_target` | derivata, `raters_above_target / raters_evaluated` |
+| contributor | `project_objective_target` | the target applied to that row |
+| contributor | `is_above_target` | `boolean`; makes the upper-level count **auditable** row by row |
+| objective | `project_objective_target` | the target used for the count |
+| objective | `raters_above_target` | distinct count of contributors above the threshold |
+| objective | `raters_evaluated` | denominator: **all** contributors with data in the objective/week, no minimum volume threshold (decided: keep it simple) |
+| objective | `pct_raters_above_target` | derived, `raters_above_target / raters_evaluated` |
 
-**Regola di disponibilità (decisa)**: `raters_above_target` (e le colonne collegate) si calcolano
-**solo se esistono dati a grana contributor**. Per i progetti che entrano già a grana objective
-(§5) le tre colonne sono **NULL** — non zero, che sarebbe indistinguibile da "nessun rater sopra
-soglia". `project_objective_target` resta comunque valorizzato dalla cache C.
+**Availability rule (decided)**: `raters_above_target` (and the related columns) are computed
+**only if contributor-grain data exists**. For projects that already enter at objective grain
+(§5) the three columns are **NULL** — not zero, which would be indistinguishable from "no rater above
+the threshold". `project_objective_target` is still populated from cache C.
 
-Punto di congelamento: il target viene risolto dalla cache C **quando la riga objective viene
-scritta** (report time) e non viene più riscritto. Se una partizione `(progetto, settimana)` viene
-rigenerata dopo una revisione del target, quella settimana adotta il nuovo valore — accettato:
-non c'è requisito di riconciliazione storica (§2), e il target resta sempre leggibile nella riga
-accanto al numero che ha prodotto.
+Freezing point: the target is resolved from cache C **when the objective row is
+written** (report time) and is never rewritten. If a `(project, week)` partition is
+regenerated after a target revision, that week adopts the new value — accepted:
+there is no historical reconciliation requirement (§2), and the target is always readable in the row
+next to the number it produced.
 
-Attenzione a una proprietà di `raters_above_target`: **non è additivo**. Il roll-up al livello
-project non può sommare i conteggi degli objective se un contributor appare su più objective —
-motivo in più per calcolare ogni livello dalla fact table (§3.3) e non dal livello precedente.
+Mind a property of `raters_above_target`: it is **not additive**. The roll-up to the project level
+cannot sum the objectives' counts if a contributor appears on several objectives —
+one more reason to compute every level from the fact table (§3.3) and not from the previous level.
 
-### 7.3 Modifiche al masterfile
+### 7.3 Masterfile changes
 
-| Colonna | Modifica |
+| Column | Change |
 |---|---|
-| `Target Goal` / `_project_target` | Da sorgente a **override opzionale**: la cache C vince quando risolve, il masterfile resta fallback (progetti non ancora censiti a sorgente) . **Non rimossa**: `get_project_target`, `pipeline_project_target` e `{target}` alimentano i template vecchi, che devono restare invariati. |
-| `_source_grain` (nuova) | Livello di ingresso dichiarato: `label` \| `job` \| `contributor` \| `objective` (§5). Default `label` = comportamento attuale. |
-| `_project_objective_id` (nuova) | Objective statico per i progetti pre-aggregati che non portano alcun market (§10 #5). Vuota per tutti gli altri. |
-| `_project_config` → `workflow_map` | Resta attivo finché le tabelle vecchie non vengono deprecate (§8 #2). |
+| `Target Goal` / `_project_target` | From source to **optional override**: cache C wins when it resolves, the masterfile remains a fallback (projects not yet registered at the source). **Not removed**: `get_project_target`, `pipeline_project_target` and `{target}` feed the old templates, which must remain unchanged. |
+| `_source_grain` (new) | Declared entry level: `label` \| `job` \| `contributor` \| `objective` (§5). Default `label` = current behaviour. |
+| `_project_objective_id` (new) | Static objective for pre-aggregated projects that carry no market (§10 #5). Empty for all the others. |
+| `_project_config` → `workflow_map` | Stays active until the old tables are deprecated (§8 #2). |
 
-Il masterfile **live** (`PIPELINE_ROOT_PATH/OLAP_Export/project_masterfile.xlsx`) non viene toccato
-senza ok esplicito: le colonne nuove vengono gestite lato codice con default retrocompatibili
-(colonna assente = comportamento attuale), così il file si può aggiornare quando vuoi senza
-sincronizzare le due cose.
-
----
-
-## 8. Divergenze attese dalle tabelle attuali
-
-Da mettere per iscritto ora, perché salteranno all'occhio in dashboard:
-
-1. **Volumi più alti** per i progetti con `workflow_map`: oggi `dispatcher.py:96-117` **scarta** le
-   righe `UNMAPPED`; le tabelle nuove le tengono nel bucket `UNMAPPED`.
-2. **`workflow` cambia significato**: oggi per quei progetti contiene il market; nelle tabelle
-   nuove il market vive in `market`/`project_objective_id` e `workflow` torna al suo significato
-   proprio. Le tabelle vecchie continuano a vedere il comportamento attuale fino alla deprecazione.
-3. **Storico vuoto all'inizio**: i parquet già scritti non hanno `project_objective_id` (letti come
-   NULL grazie a `union_by_name=true`). Serve una decisione sul backfill (§9).
+The **live** masterfile (`PIPELINE_ROOT_PATH/OLAP_Export/project_masterfile.xlsx`) is not touched
+without explicit approval: the new columns are handled on the code side with backward-compatible defaults
+(absent column = current behaviour), so the file can be updated whenever you like without
+synchronizing the two things.
 
 ---
 
-## 9. Ordine di implementazione proposto
+## 8. Expected divergences from the current tables
 
-1. ~~**Infrastruttura cache**: SQLite + provider Mode + stage `--objective-sync`.~~ **FATTO**:
-   `pipeline_lib/mode_client.py` (client Mode riusabile), `pipeline_lib/objective_cache.py`
-   (SQLite, refresh all-or-nothing, lookup), `CACHE_DB_PATH` in `config.py`, `--objective-sync`
-   in `main.py` (anche in `--auto`, prima del transform). Nessun consumer, nessuna modifica di
-   schema, zero impatto sull'output. **Manca solo il testo delle tre query Mode**: finché
-   contengono il marker `<<FILL IN>>` lo stage si salta con un warning, senza chiamare Mode.
-2. **Colonne nuove** in `UQ_V2_DTYPES` + risoluzione objective a transform time per i progetti
-   granulari (`workflow_map` resta attivo in parallelo, tabelle vecchie invariate).
-   Verifica obbligatoria: rigenerare i report di un `(progetto, settimana)` prima e dopo e
-   **diffare gli header** dei CSV — alcuni template chiudono con `SELECT *` da una CTE, e se una
-   di quelle CTE propagasse le colonne raw le colonne nuove finirebbero nei CSV esistenti.
-   Controllo statico fatto su `smr_error_contribution_halo` e `smr_rater_label_halo`: le CTE finali
-   sono proiettate esplicitamente, quindi il rischio sembra teorico — ma va verificato su tutti.
-3. Derivazione fact post-consensus per una base (`audit`) + livelli 1-3, confronto dei numeri
-   headline con i CSV attuali della stessa settimana.
-4. Livelli 4-5 e le altre tre basi.
-5. Percorso pre-aggregato (`source_grain`) e progetti `AGGREGATE`.
-6. Cache C + `raters_above_target` ai livelli contributor/objective (§7).
-7. Backfill dello storico, se deciso.
+To be put in writing now, because they will stand out in the dashboard:
 
-Ogni passo lascia la pipeline funzionante e le tabelle attuali invariate.
+1. **Higher volumes** for projects with `workflow_map`: today `dispatcher.py:96-117` **discards** the
+   `UNMAPPED` rows; the new tables keep them in the `UNMAPPED` bucket.
+2. **`workflow` changes meaning**: today for those projects it contains the market; in the new
+   tables the market lives in `market`/`project_objective_id` and `workflow` goes back to its own
+   meaning. The old tables keep seeing the current behaviour until deprecation.
+3. **Empty history at the start**: the parquet files already written have no `project_objective_id` (read as
+   NULL thanks to `union_by_name=true`). A decision on the backfill is needed (§9).
 
 ---
 
-## 10. Aperte (assunzioni in uso, da confermare)
+## 9. Proposed implementation order
 
-| # | Questione | Assunzione corrente |
+1. ~~**Cache infrastructure**: SQLite + Mode provider + `--objective-sync` stage.~~ **DONE**:
+   `pipeline_lib/mode_client.py` (reusable Mode client), `pipeline_lib/objective_cache.py`
+   (SQLite, all-or-nothing refresh, lookup), `CACHE_DB_PATH` in `config.py`, `--objective-sync`
+   in `main.py` (also in `--auto`, before the transform). No consumer, no schema
+   change, zero impact on the output. **Only the text of the three Mode queries is missing**: while
+   they contain the `<<FILL IN>>` marker the stage is skipped with a warning, without calling Mode.
+2. **New columns** in `UQ_V2_DTYPES` + objective resolution at transform time for the granular
+   projects (`workflow_map` stays active in parallel, old tables unchanged).
+   Mandatory check: regenerate the reports of a `(project, week)` before and after and
+   **diff the headers** of the CSVs — some templates end with `SELECT *` from a CTE, and if one
+   of those CTEs propagated the raw columns, the new columns would end up in the existing CSVs.
+   Static check done on `smr_error_contribution_halo` and `smr_rater_label_halo`: the final CTEs
+   are explicitly projected, so the risk seems theoretical — but it must be verified on all of them.
+3. Post-consensus fact derivation for one base (`audit`) + levels 1-3, comparison of the headline
+   numbers with the current CSVs of the same week.
+4. Levels 4-5 and the other three bases.
+5. Pre-aggregated path (`source_grain`) and `AGGREGATE` projects.
+6. Cache C + `raters_above_target` at the contributor/objective levels (§7).
+7. Backfill of the history, if decided.
+
+Every step leaves the pipeline working and the current tables unchanged.
+
+---
+
+## 10. Open (assumptions in use, to be confirmed)
+
+| # | Question | Current assumption |
 |---|---|---|
-| ~~1~~ | ~~Sorgente dei tre mapping~~ | **Deciso**: una query Mode Analytics per tabella, storage su SQLite locale (§4.2). Resta da fornire il **testo delle tre query**: il contratto degli alias è in §4.2, quindi il codice si scrive prima e la query si incastra dopo |
-| 2 | **Chiave della cache A**: `contributor_id` da solo o `(contributor_id, pipeline_project_id)` | Chiave composta: l'objective è project-scoped e un contributor può lavorare su più progetti |
-| 3 | **Chiave della cache B**: `market` è unico globalmente o dentro il progetto | Chiave composta `(pipeline_project_id, market)` — un market come `en-US` esiste in molti progetti |
-| 4 | Progetti già a objective level: portano un **id objective** nei dati o solo il market | Solo il market → cache B unico punto di ingresso per i pre-aggregati |
-| 5 | Progetti aggregati **senza market** (`mod_a01Hs00001q1a2*`) | Objective dichiarato staticamente nel `_project_config` (o in una colonna del masterfile) |
-| 6 | `workflow` resta dimensione nei livelli nuovi? | Sì, col suo significato proprio (queue/workflow), accanto a `project_objective_id` |
-| 7 | Elenco definitivo delle **metriche per livello** | Il set di §3.3; da estendere se manca qualcosa di richiesto dalla dashboard |
-| 8 | **Backfill** dello storico | Nessuno per default (le tabelle nuove partono dalla settimana corrente). Alternativa: script one-shot su N settimane col mapping attuale, dichiarato come approssimazione (non è point-in-time) |
-| 9 | `project_objective_name` denormalizzato nei parquet | Sì, ma congelato come l'id: una rinomina dell'objective non si propaga allo storico |
-| ~~10~~ | ~~Grana del target~~ | **Deciso**: per `project_objective` (§2) |
-| 11 | Esiste **un target per metrica** (score, F1, …) o uno solo per objective | Uno solo, come oggi (`_project_target` singolo normalizzato 0-1) |
-| ~~12~~ | ~~Eleggibilità al confronto / volume minimo~~ | **Deciso**: nessuna soglia, tutti i contributor nel denominatore. Conseguenza accettata: su objective a basso volume un contributor con pochi job può spingere `pct_raters_above_target` verso l'alto |
-| 14 | `is_above_target`: confronto **inclusivo** (`score >= target`) o stretto (`>`) | Inclusivo |
-| 15 | Quale score si confronta col target | Lo score del livello contributor secondo `pipeline_metric` (label-based per multi/ordm, job-based per halo/audit) |
-| ~~13~~ | ~~`dim_target` separata o target denormalizzato nelle fact~~ | **Deciso**: dimensione separata (§7.2) |
+| ~~1~~ | ~~Source of the three mappings~~ | **Decided**: one Mode Analytics query per table, storage on local SQLite (§4.2). The **text of the three queries** remains to be provided: the alias contract is in §4.2, so the code is written first and the query slots in afterwards |
+| 2 | **Key of cache A**: `contributor_id` alone or `(contributor_id, pipeline_project_id)` | Composite key: the objective is project-scoped and a contributor can work on multiple projects |
+| 3 | **Key of cache B**: is `market` globally unique or within the project | Composite key `(pipeline_project_id, market)` — a market such as `en-US` exists in many projects |
+| 4 | Projects already at objective level: do they carry an **objective id** in the data or only the market | Only the market → cache B is the single entry point for the pre-aggregated ones |
+| 5 | Aggregated projects **without a market** (`mod_a01Hs00001q1a2*`) | Objective declared statically in `_project_config` (or in a masterfile column) |
+| 6 | Does `workflow` remain a dimension in the new levels? | Yes, with its own meaning (queue/workflow), alongside `project_objective_id` |
+| 7 | Definitive list of **metrics per level** | The set in §3.3; to be extended if something required by the dashboard is missing |
+| 8 | **Backfill** of the history | None by default (the new tables start from the current week). Alternative: one-shot script over N weeks with the current mapping, declared as an approximation (not point-in-time) |
+| 9 | Denormalized `project_objective_name` in the parquet files | Yes, but frozen like the id: a rename of the objective does not propagate to the history |
+| ~~10~~ | ~~Target grain~~ | **Decided**: per `project_objective` (§2) |
+| 11 | Is there **one target per metric** (score, F1, …) or only one per objective | Only one, as today (single `_project_target` normalized 0-1) |
+| ~~12~~ | ~~Eligibility for comparison / minimum volume~~ | **Decided**: no threshold, all contributors in the denominator. Accepted consequence: on low-volume objectives a contributor with few jobs can push `pct_raters_above_target` upward |
+| 14 | `is_above_target`: **inclusive** comparison (`score >= target`) or strict (`>`) | Inclusive |
+| 15 | Which score is compared with the target | The contributor-level score according to `pipeline_metric` (label-based for multi/ordm, job-based for halo/audit) |
+| ~~13~~ | ~~Separate `dim_target` or target denormalized in the facts~~ | **Decided**: separate dimension (§7.2) |

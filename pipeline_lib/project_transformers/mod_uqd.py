@@ -277,6 +277,12 @@ def uqd_transform(df, stats, mod_config):
         "use_extracted": True,
         "excluded_labels": [],
         "excluded_queues": [],
+        "exclude_if": [
+            {
+                "column": "quality_methodology",
+                "values": ["Quality Rubric"]
+            }
+        ],
         "ignore_missing_auditor_id": False,
         "use_provided_job_score": False,
         "binary_labels": [
@@ -302,6 +308,21 @@ def uqd_transform(df, stats, mod_config):
     """
 
     stats["rows_initial"] = len(df)
+
+    # Optional raw-row pre-filter, matching GENERIC's DSL contract. Apply it before
+    # column mapping, validation and deduplication so mixed UQD exports can discard a
+    # methodology (for example "Quality Rubric") without being edited by hand.
+    # Comparisons are exact after trimming whitespace and case-folding.
+    exclude_if = mod_config.get("exclude_if", [])
+    rows_before_exclude_if = len(df)
+    for rule in exclude_if:
+        excl_col = rule.get("column")
+        excl_values = rule.get("values", [])
+        if excl_col in df.columns:
+            excl_values_normalized = {str(value).strip().casefold() for value in excl_values}
+            normalized = df[excl_col].astype("string").str.strip().str.casefold()
+            df = df.loc[~normalized.isin(excl_values_normalized)].copy()
+    stats["discarded_exclude_if"] = rows_before_exclude_if - len(df)
 
     if UQD_QUEUE_ID_COL_NAME not in df.columns:
         df[UQD_QUEUE_ID_COL_NAME] = pd.NA
