@@ -25,10 +25,10 @@ silently desync the rolled-up score from (TPs+TNs)/(TPs+TNs+FPs+FNs) whenever a 
 confusion classification at all (all four mTP/mFP/mTN/mFN zero, so confusion_total < row
 count) - fixed 2026-08 after exactly that divergence showed up in ql-workflow/ql-objective.
 
-The workbook is cumulative (contains full history to date, not just the current week), so
-every row must be filtered down to the target reporting week before aggregating: WC is the
-week-commencing (Saturday) date; WE = WC + 6 days is the week-ending (Friday) date that
-matches this project's `WE yyyy.mm.dd` raw folder convention.
+The reporting week is defined exclusively by the raw-data `WE yyyy.mm.dd` folder and is
+passed in as `weekdatestr`. The workbook's `WC` column is deliberately ignored: it can be
+stale or inconsistent with the export/folder date, and must neither filter rows nor
+override the reporting week assigned to the output.
 
 Contributor grain (this module's only output) is ONE ROW PER RATER, matching
 level_contributor.sql exactly: its GROUP BY is (pipeline_project_id, reporting_week,
@@ -66,17 +66,11 @@ CONTRIBUTOR_COLUMNS = [
 ]
 
 
-def _filter_to_reporting_week(combined_df, weekdatestr):
-    wc = pd.to_datetime(combined_df["WC"], errors="coerce")
-    we = wc + pd.Timedelta(days=6)
-    target_week = pd.to_datetime(weekdatestr)
-    return combined_df[we == target_week].copy()
-
-
 def _prepare(combined_df, weekdatestr):
-    df = _filter_to_reporting_week(combined_df, weekdatestr)
-    if df.empty:
-        return df
+    # The folder-derived weekdatestr is authoritative. Do not inspect or filter on WC:
+    # upstream workbooks have arrived with a stale WC even though their WE folder and
+    # filename correctly identify the reporting period.
+    df = combined_df.copy()
 
     df[RATER_COLUMN] = df[RATER_COLUMN].astype(str)
     df[AUDITOR_COLUMN] = df[AUDITOR_COLUMN].astype(str)

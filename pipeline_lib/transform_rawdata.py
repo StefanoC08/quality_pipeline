@@ -143,6 +143,19 @@ def _build_diagnosis(ingestion_result, transform_error, rows_in, rows_out, drops
     that ingests 30% of its rows is a data problem even though nothing 'failed'."""
     notes = []
 
+    if not ingestion_result and str(transform_error).startswith("reporting_week_not_found:"):
+        notes.append(
+            "(!!) The workbook contains no rows for the reporting week of its raw-data\n"
+            "     folder. Replace/regenerate the export with the expected week, or move it\n"
+            "     to the folder matching the source dates, then let the pipeline retry it."
+        )
+    elif not ingestion_result and transform_error == "no_preaggregated_output":
+        notes.append(
+            "(!!) None of the configured PREAGGREGATED source grains produced a table.\n"
+            "     See TRANSFORMER STATS > preaggregated_grains for the file pattern, rows\n"
+            "     read, and whether the source was missing or the report was empty."
+        )
+
     ranked = sorted(drops.items(), key=lambda kv: kv[1], reverse=True)
     top_reason, top_count = ranked[0] if ranked else (None, 0)
 

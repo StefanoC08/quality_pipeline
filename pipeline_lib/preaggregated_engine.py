@@ -545,11 +545,21 @@ def process_preaggregated_item(item, project_metadata):
         return combined_by_pattern[cache_key]
 
     declared = {}
+    # Kept in transform_info on every no-output/failure path so the sidecar report
+    # explains whether a configured grain found no rows, produced an empty table, or
+    # failed inside the project transformer.  Previously these details lived only in
+    # pipeline.log and a PREAGGREGATED item with zero outputs was reported as SUCCESS.
+    grain_stats = {}
     try:
         for level, level_config in source_grains.items():
             file_pattern = level_config.get("file_pattern")
             if not file_pattern:
                 logger.error(f"Missing file_pattern for level '{level}' in project {project_id}")
+                grain_stats[level] = {
+                    "file_pattern": None,
+                    "rows_read": 0,
+                    "result": "missing_file_pattern",
+                }
                 continue
 
             file_select = level_config.get("file_select")
@@ -562,7 +572,13 @@ def process_preaggregated_item(item, project_metadata):
                 )
 
             combined_df = get_combined_df(file_pattern, file_select)
+            grain_stats[level] = {
+                "file_pattern": file_pattern,
+                "file_select": file_select,
+                "rows_read": int(len(combined_df)),
+            }
             if combined_df.empty:
+                grain_stats[level]["result"] = "no_source_rows"
                 logger.info(
                     f"No source files yet for level '{level}' (pattern {file_pattern}) - "
                     f"project {project_id}, week {data_week_str}"
@@ -571,17 +587,27 @@ def process_preaggregated_item(item, project_metadata):
 
             report_df = report_module.generate_report(level, combined_df, data_week_str, project_metadata)
             if report_df is None or report_df.empty:
+                grain_stats[level]["result"] = "empty_report"
+                grain_stats[level]["rows_out"] = 0
                 logger.info(
                     f"Empty level '{level}' produced for project {project_id}, "
                     f"week {data_week_str} - skipping"
                 )
                 continue
+            grain_stats[level]["result"] = "produced"
+            grain_stats[level]["rows_out"] = int(len(report_df))
             declared[level] = report_df
     except Exception as e:
+        if "level" in locals() and level in grain_stats:
+            grain_stats[level]["result"] = "transformer_error"
+            grain_stats[level]["error"] = str(e)
         resolver.stop_recording()
         objective_cache.stop_market_recording()
         logger.error(f"Error generating preaggregated reports for project {project_id}: {e}")
-        process_item_dict["transform_info"] = {"transform_error": f"{e}"}
+        process_item_dict["transform_info"] = {
+            "transform_error": f"{e}",
+            "etl": {"preaggregated_grains": grain_stats},
+        }
         return False, process_item_dict
 
     # Always recorded, so the report states whether an exclusion file was provided.
@@ -590,17 +616,19 @@ def process_preaggregated_item(item, project_metadata):
     if not declared:
         resolution = resolver.stop_recording()
         market_resolution = objective_cache.stop_market_recording()
-        logger.info(f"No preaggregated reports produced yet for project {project_id} - week {data_week_str}")
+        logger.error(f"No preaggregated reports produced for project {project_id} - week {data_week_str}")
         process_item_dict["transform_info"] = {
+            "transform_error": "no_preaggregated_output",
             "project_id": project_id,
             "project_name": project_metadata.get("project_name"),
+            "etl": {"preaggregated_grains": grain_stats},
         }
         _attach_resolution_detail(process_item_dict["transform_info"], resolver, resolution, market_resolution)
         if exclusion_report:
             process_item_dict["transform_info"]["rater_exclusion"] = exclusion_report
         process_item_dict["content_weeks"] = [data_week_str]
         process_item_dict["output_filenames"] = []
-        return True, process_item_dict
+        return False, process_item_dict
 
     try:
         ladder, origins = build_ladder(declared, project_id, data_week_str, project_metadata, report_module)
