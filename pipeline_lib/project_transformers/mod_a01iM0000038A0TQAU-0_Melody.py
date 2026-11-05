@@ -32,10 +32,15 @@ COLUMN_MAP = {
     "srt_annotator_id":  "rater_id",
     "srt_queue_id":      "rating_queue_id",
     "srt_queue_name":    "rating_queue_name",
-    "ds":                "job_date",
 }
 
-REQUIRED_COLUMNS = ["srt_job_id", "srt_annotator_id", "response_id", "payload", "ds"]
+# Rated date: the Nov-2026 export carries `submitted_pt` ("YYYY-MM-DD HH:MM:SS.mmm America/Los_Angeles",
+# the day the job was actually rated, PT); the older export only had the `ds` partition date.
+DATE_COLUMNS = ["submitted_pt", "ds"]
+
+# rater_id is ALWAYS the SRT id. The HALO-only `annotator_id` is deliberately NOT accepted as a
+# fallback: it would silently change every rater's identity versus previous weeks.
+REQUIRED_COLUMNS = ["srt_job_id", "srt_annotator_id", "response_id", "payload"]
 
 REVIEWABLE_FIELD = "audio_reviewable"
 REVIEWABLE_OK    = "yes"
@@ -58,28 +63,26 @@ def load_source(file_path):
     with pd.ExcelFile(file_path, engine="openpyxl") as workbook:
         sheets = workbook.sheet_names
         if len(sheets) == 1:
-            selected = sheets[0]
+            selected = [sheets[0]]
         else:
-            prod_sheets = [name for name in sheets if "prod" in name.casefold()]
-            if not prod_sheets:
+            # One tab per production workflow (e.g. noisy_prod, spk_clean_prod); training tabs
+            # (no "prod" in the name) are ignored. All production tabs are read and concatenated.
+            selected = [name for name in sheets if "prod" in name.casefold()]
+            if not selected:
                 raise ValueError(
                     "Melody workbook has multiple sheets but none contains 'prod' "
                     f"(case-insensitive): {sheets}"
                 )
-            if len(prod_sheets) > 1:
-                raise ValueError(
-                    "Melody workbook has multiple sheets containing 'prod'; "
-                    f"selection is ambiguous: {prod_sheets}"
-                )
-            selected = prod_sheets[0]
 
-        logger.info(f"Loading Melody source sheet '{selected}'")
-        return pd.read_excel(
-            workbook,
-            sheet_name=selected,
-            dtype=str,
-            keep_default_na=False,
-        )
+        logger.info(f"Loading Melody source sheet(s) {selected}")
+        frames = []
+        for name in selected:
+            frame = pd.read_excel(workbook, sheet_name=name, dtype=str, keep_default_na=False)
+            # A tab named after its workflow supplies queue_name when the column is absent.
+            if "queue_name" not in frame.columns and len(selected) > 1:
+                frame["queue_name"] = name
+            frames.append(frame)
+        return pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
 
 
 def _parse_payload(raw):
@@ -100,21 +103,31 @@ def _norm(value):
 
 def adhoc_transform(df, stats):
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
+    date_col = next((c for c in DATE_COLUMNS if c in df.columns), None)
+    if date_col is None:
+        missing.append(f"one of {DATE_COLUMNS}")
     if missing:
         stats["transform_error"] = f"missing_columns: {missing}"
         return pd.DataFrame()
+    stats["job_date_source_column"] = date_col
 
     # Same response exported once per ds partition.
     before = len(df)
     df = df.drop_duplicates(subset="response_id", keep="first").copy()
     stats["skipped_duplicate_response"] = before - len(df)
 
+    df["job_date"] = df[date_col]
     df.rename(columns=COLUMN_MAP, inplace=True)
     if "rating_queue_name" not in df.columns:
         df["rating_queue_name"] = pd.NA
     if "rating_queue_id" not in df.columns:
         df["rating_queue_id"] = pd.NA
-    df["audit_queue_name"] = "default_workflow"
+    # `queue_name` is the production workflow (noisy_prod, spk_clean_prod, ...): kept as reference.
+    if "queue_name" in df.columns:
+        workflow = df["queue_name"].astype(str).str.strip()
+        df["audit_queue_name"] = workflow.where(workflow != "", "default_workflow")
+    else:
+        df["audit_queue_name"] = "default_workflow"
 
     df["job_date"] = df["job_date"].apply(tu.convert_tricky_date)
     stats["skipped_invalid_datetime"] = int(df["job_date"].isnull().sum())
