@@ -107,7 +107,8 @@ class FalconSpec:
 
 SPEC_ROSTER = FalconSpec(
     "roster", "falcon_roster.sql",
-    ("srt_id", "market", "staffing_group", "roster_project_name", "roster_status", "role"), 0,
+    ("srt_id", "market", "staffing_group", "roster_project_name", "roster_status", "role",
+     "roster_po_id", "roster_po_name"), 0,
 )
 SPEC_QUEUE_MARKET = FalconSpec(
     "queue_market", "falcon_queue_market.sql",
@@ -169,7 +170,6 @@ def refresh(specs=SPECS) -> dict:
     manifest = {"refreshed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "rows": counts}
     (CACHE_DIR / MANIFEST_FILE).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     _load_tables.cache = None
-    known_markets.cache = None
     return counts
 
 
@@ -193,203 +193,17 @@ def _load_tables() -> dict[str, pd.DataFrame]:
     return _load_tables.cache
 
 
-# ── Project map ─────────────────────────────────────────────────────────────
-
-@dataclass(frozen=True)
-class FalconIdentity:
-    pipeline_project_id: str
-    codename: str | None
-    staffing_groups: frozenset
-    roster_project_names: frozenset
-    maxbill_project_names: frozenset
-
-    @property
-    def is_empty(self) -> bool:
-        return not (self.staffing_groups or self.roster_project_names or self.maxbill_project_names)
-
-
-def _split(cell) -> frozenset:
-    if cell is None or pd.isna(cell):
-        return frozenset()
-    return frozenset(n for n in (_norm_name(p) for p in str(cell).split(LIST_SEP)) if n)
-
-
-def load_project_map(path: Path = PROJECT_MAP_PATH) -> dict[str, FalconIdentity]:
-    df = pd.read_csv(path, dtype=str)
-    out = {}
-    for row in df.itertuples(index=False):
-        pid = _norm_id(row.pipeline_project_id)
-        if not pid:
-            continue
-        if pid in out:
-            raise ValueError(f"duplicate pipeline_project_id in {path.name}: {pid}")
-        out[pid] = FalconIdentity(
-            pipeline_project_id=pid,
-            codename=None if pd.isna(row.codename) else row.codename,
-            staffing_groups=_split(row.staffing_groups),
-            roster_project_names=_split(row.roster_project_names),
-            maxbill_project_names=_split(row.maxbill_project_names),
-        )
-    return out
-
-
-# ── Resolver ────────────────────────────────────────────────────────────────
-
-@dataclass
-class _RosterEntry:
-    markets: set = field(default_factory=set)
-    active_markets: set = field(default_factory=set)
-
-
-class FalconMarketResolver:
-    """(rater_id, rating_queue_id, rating_queue_name) -> (market, rule), project-scoped.
-
-    Per-project dicts are built once from the staging CSVs; resolutions are memoised.
-    `rater_detail()` exposes what the decision was based on, for the comparison report.
-    """
-
-    def __init__(self, identity: FalconIdentity | None):
-        self.identity = identity
-        self._memo: dict = {}
-        self.roster: dict[str, _RosterEntry] = {}
-        self.queue_by_id: dict[str, set] = {}
-        self.queue_by_name: dict[str, set] = {}
-        self.project_markets: set = set()
-        self.max_bill_ids: set = set()
-        self.unmapped_max_bills: set = set()  # language/location missing from markets_db
-        if identity is not None and not identity.is_empty:
-            self._load()
-
-    def _load(self) -> None:
-        t = _load_tables()
-        ident = self.identity
-
-        r = t["roster"]
-        sg = r["staffing_group"].map(_norm_name)
-        nm = r["roster_project_name"].map(_norm_name)
-        r = r[sg.isin(ident.staffing_groups) | nm.isin(ident.roster_project_names)]
-        for srt, market, status in zip(r["srt_id"], r["market"], r["roster_status"]):
-            srt, market = _norm_id(srt), norm_market(market)
-            if not srt or not market:
-                continue
-            entry = self.roster.setdefault(srt, _RosterEntry())
-            entry.markets.add(market)
-            if not is_inactive_roster_status(status):
-                entry.active_markets.add(market)
-            self.project_markets.add(market)
-
-        q = t["queue_market"]
-        sg = q["staffing_group"].map(_norm_name)
-        nm = q["maxbill_project_name"].map(_norm_name)
-        q = q[sg.isin(ident.staffing_groups) | nm.isin(ident.maxbill_project_names)]
-        self.max_bill_ids = set(q["max_bill_id"].dropna())
-        for mb, market, qid, qname in zip(q["max_bill_id"], q["market"], q["queue_id"], q["queue_name"]):
-            market = norm_market(market)
-            if market is None:
-                self.unmapped_max_bills.add(mb)
-                continue
-            self.project_markets.add(market)
-            qid, qname = _norm_id(qid), _norm_queue(qname)
-            if qid:
-                self.queue_by_id.setdefault(qid, set()).add(market)
-            if qname:
-                self.queue_by_name.setdefault(qname, set()).add(market)
-
-    # -- lookups -------------------------------------------------------------
-
-    def queue_markets(self, queue_id=None, queue_name=None) -> tuple[set | None, str]:
-        """Markets of a queue (id first, name fallback). None when the queue is unknown."""
-        qid, qname = _norm_id(queue_id), _norm_queue(queue_name)
-        if qid and qid in self.queue_by_id:
-            return self.queue_by_id[qid], "id"
-        if qname and qname in self.queue_by_name:
-            return self.queue_by_name[qname], "name"
-        if qid or qname:
-            return None, "unknown"
-        return None, "absent"
-
-    def rater_detail(self, rater_id) -> _RosterEntry | None:
-        return self.roster.get(_norm_id(rater_id))
-
-    def normalize_signal(self, value, spec: ms.MarketSignalSpec | None) -> str | None:
-        if spec is None:
-            return None
-        return ms.normalize(value, known_markets() | self.project_markets, spec.aliases)
-
-    def resolve(self, rater_id, queue_id=None, queue_name=None, signal=None,
-                spec: ms.MarketSignalSpec | None = None) -> tuple[str, str]:
-        sig = self.normalize_signal(signal, spec)
-        mode = spec.mode if spec is not None else None
-        key = (_norm_id(rater_id), _norm_id(queue_id), _norm_queue(queue_name), sig, mode)
-        hit = self._memo.get(key)
-        if hit is None:
-            hit = self._memo[key] = self._resolve(*key)
-        return hit
-
-    @staticmethod
-    def _one(s: set) -> str | None:
-        return next(iter(s)) if len(s) == 1 else None
-
-    def _resolve(self, rater, qid, qname, sig=None, mode=None) -> tuple[str, str]:
-        if self.identity is None or self.identity.is_empty:
-            if sig:  # nothing to disambiguate against: the per-row market is all we have
-                return sig, "signal"
-            return UNMAPPED, "unmapped_no_falcon_project"
-        q_markets, _ = self.queue_markets(qid, qname)
-        entry = self.roster.get(rater) if rater else None
-        on_roster = entry is not None and bool(entry.markets)
-
-        if sig and mode == "source":
-            if not on_roster:
-                return sig, "signal"
-            if sig in entry.markets:
-                return sig, ("contributor" if len(entry.markets) == 1 else "contributor_signal")
-            return sig, "signal_override"
-
-        if on_roster:
-            only = self._one(entry.markets)
-            if only:
-                if sig and sig != only:
-                    return only, "contributor_signal_mismatch"
-                if q_markets is not None and only not in q_markets:
-                    return only, "contributor_queue_mismatch"
-                return only, "contributor"
-            if sig and sig in entry.markets:
-                return sig, "contributor_signal"
-            if q_markets is not None:
-                m = self._one(entry.markets & q_markets)
-                if m:
-                    return m, "contributor_queue"
-                m = self._one(entry.active_markets & q_markets)
-                if m:
-                    return m, "contributor_queue_active"
-            m = self._one(entry.active_markets)
-            if m:
-                return m, "contributor_active"
-            return UNMAPPED, "unmapped_ambiguous"
-
-        if sig:
-            return sig, "signal"
-        if q_markets is not None:
-            m = self._one(q_markets)
-            if m:
-                return m, "queue"
-            return UNMAPPED, "unmapped_ambiguous_queue"
-
-        m = self._one(self.project_markets)
-        if m:
-            return m, "single_market"
-        return UNMAPPED, "unmapped_unknown_rater"
+# ── Project map + resolver: the PRODUCTION implementation (market_resolution) ──
+# Staging only supplies its own tables (.cache/falcon_staging), so staging and production
+# can never diverge on the waterfall.
+from pipeline_lib.lookups.market_resolution import (  # noqa: E402
+    FalconIdentity, FalconMarketResolver, load_project_map,
+)
+from pipeline_lib.lookups import market_resolution as _mr  # noqa: E402
 
 
 def known_markets() -> frozenset:
-    """Market vocabulary for signal normalisation: every market the Falcon roster and the
-    max-bill/markets_db join know about (account-wide, not project-scoped)."""
-    if getattr(known_markets, "cache", None) is None:
-        t = _load_tables()
-        vals = pd.concat([t["roster"]["market"], t["queue_market"]["market"]]).map(norm_market)
-        known_markets.cache = frozenset(v for v in vals.dropna() if v)
-    return known_markets.cache
+    return _mr.known_markets(_load_tables())
 
 
 _RESOLVERS: dict = {}
@@ -398,5 +212,5 @@ _RESOLVERS: dict = {}
 def get_resolver(pipeline_project_id) -> FalconMarketResolver:
     pid = _norm_id(pipeline_project_id)
     if pid not in _RESOLVERS:
-        _RESOLVERS[pid] = FalconMarketResolver(load_project_map().get(pid))
+        _RESOLVERS[pid] = FalconMarketResolver(load_project_map().get(pid), _load_tables())
     return _RESOLVERS[pid]

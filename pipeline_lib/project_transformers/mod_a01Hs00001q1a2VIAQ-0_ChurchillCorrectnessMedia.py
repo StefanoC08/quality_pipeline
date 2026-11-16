@@ -38,20 +38,30 @@ Limits inherent to this source (documented inline where each field is computed):
     double-reviewed job as one label (see `_label_counters`). precision/recall/f1/
     exact_agreement/relative_agreement need a confusion matrix or exact/relative label
     counters this source does not have, so they stay NA.
-  - No queue signal in the data: `project_objective_id`/`project_objective_name` are
-    resolved per rater via `objective_cache`'s waterfall with `rating_queue_name=None`
-    (so the resolution rule is the project's `single_objective` shortcut or the rater's
-    `contributor` (CTA assignment) rule - never `queue`). `market` is then derived from
-    the resolved objective via the 1:1 market<->objective cache (cache B), same inverse-
-    lookup pattern as `transform_rawdata.apply_objective_mapping` on the granular path;
-    it stays NA when the objective doesn't resolve (UNMAPPED).
+  - No queue signal in the data: `market` is resolved per rater on the Falcon roster
+    (`market_resolution.get_resolver(project_id).resolve(rater_id)` - the `contributor`
+    rule, or `single_market` for a rater not on the roster); 'UNMAPPED' when it doesn't
+    resolve. The objective grain is keyed by market (2026-11, Mercury deprecated);
+    `project_objective_id`/`project_objective_name` are INFORMATIONAL only - the PO of the
+    rater's roster row in that market (`roster_objective`), 'UNMAPPED' when absent or
+    ambiguous. Targets are per market (`market_resolution.lookup_market_targets`).
 """
 
 import numpy as np
 import pandas as pd
 
-import pipeline_lib.lookups.objective_cache as objective_cache
+import pipeline_lib.lookups.market_resolution as market_resolution
 import pipeline_lib.preaggregated_engine as preaggregated_engine
+
+
+def _informational_po(resolver, rater_id, market):
+    """INFORMATIONAL (project_objective_id, project_objective_name) of a rater: the PO of
+    their Falcon roster row in `market`; 'UNMAPPED' when absent or ambiguous. Never a key
+    - the objective grain is keyed by market (2026-11)."""
+    po_id, po_name = resolver.roster_objective(rater_id, market)
+    if not po_id:
+        return market_resolution.UNMAPPED, market_resolution.UNMAPPED
+    return po_id, po_name if po_name else pd.NA
 
 # Opt-in to the engine's CASCADE_LEVELS_HANDLED protocol (see the module docstring
 # above and preaggregated_engine's): "objective" and "workflow" stay engine-derived,
@@ -209,15 +219,13 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
     if rater_stats_agg.empty:
         return pd.DataFrame(columns=CONTRIBUTOR_COLUMNS)
 
-    resolver = objective_cache.get_resolver(project_id)
-    targets = objective_cache.lookup_objective_targets(
-        project_id, (project_metadata.get("project_config") or {}).get("objective_targets"))
-    # Per-objective market lookup (cache B, keyed by objective_id), same pattern as
-    # transform_rawdata.apply_objective_mapping on the granular path. An objective that
-    # doesn't resolve (UNMAPPED, or simply absent from the map) leaves market as NA
-    # below - never the literal "UNMAPPED" string, matching what the granular path
-    # writes (pandas .map() misses -> NaN -> pd.NA on the string dtype).
-    objective_to_market = objective_cache.lookup_market_objectives(project_id)  # {obj_id: market}
+    # rater -> market on the Falcon roster (no queue/market signal in this source);
+    # targets per market, for the markets actually present.
+    resolver = market_resolution.get_resolver(project_id)
+    markets = {resolver.resolve(str(x))[0] for x in rater_stats_agg["reviewer_id"]}
+    targets, _sources = market_resolution.lookup_market_targets(
+        [project_id], (project_metadata.get("project_config") or {}).get("objective_targets"),
+        markets=markets)
 
     rows = []
     for _, r in rater_stats_agg.iterrows():
@@ -233,11 +241,10 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
         )
         labels_total, labels_correct = _label_counters(r, jobs_total)
 
-        # No market/queue signal in this source - rating_queue_name=None routes the
-        # waterfall straight to the project's single_objective shortcut or the rater's
-        # CTA-assignment ("contributor") rule.
-        obj_id, obj_name, _rule = resolver.resolve(rater_id, rating_queue_name=None)
-        target = targets.get(obj_id)
+        # No market/queue signal in this source - the rater's roster rows decide.
+        market, _rule = resolver.resolve(rater_id)
+        obj_id, obj_name = _informational_po(resolver, rater_id, market)
+        target = targets.get(market)
         is_above_target = (
             score >= target if target is not None and pd.notna(score) else pd.NA
         )
@@ -247,7 +254,7 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
             "rater_id": rater_id,
             "project_objective_id": obj_id,
             "project_objective_name": obj_name,
-            "market": objective_to_market.get(obj_id, pd.NA),
+            "market": market,
             "market_overridden": False,
             # No job-id column in this source (only aggregate daily review counts) - a
             # real distinct-job count is not computable, so this stays NA rather than
@@ -403,7 +410,7 @@ def _label_rows(row_like, jobs_total):
 def _generate_contributor_label(combined_df, weekdatestr, project_metadata):
     """ql-contributor-label: one row per (rater, question). Same source and the same
     weekly aggregation as _generate_contributor (jobs-weighted mean of the daily rates);
-    objective/market resolved per rater exactly the same way."""
+    market (and informational PO) resolved per rater exactly the same way."""
     columns = list(preaggregated_engine.LEVEL_COLUMN_ORDER["contributor_label"])
     project_id = project_metadata["project_id"]
     identity = _identity_columns(weekdatestr, project_metadata)
@@ -412,20 +419,20 @@ def _generate_contributor_label(combined_df, weekdatestr, project_metadata):
     if rater_stats_agg.empty:
         return pd.DataFrame(columns=columns)
 
-    resolver = objective_cache.get_resolver(project_id)
-    objective_to_market = objective_cache.lookup_market_objectives(project_id)
+    resolver = market_resolution.get_resolver(project_id)
 
     rows = []
     for _, r in rater_stats_agg.iterrows():
         rater_id = str(r["reviewer_id"])
-        obj_id, obj_name, _rule = resolver.resolve(rater_id, rating_queue_name=None)
+        market, _rule = resolver.resolve(rater_id)
+        obj_id, obj_name = _informational_po(resolver, rater_id, market)
         for lr in _label_rows(r, r["double_reviews"]):
             row = dict(identity)
             row.update({
                 "rater_id": rater_id,
                 "project_objective_id": obj_id,
                 "project_objective_name": obj_name,
-                "market": objective_to_market.get(obj_id, pd.NA),
+                "market": market,
                 "market_overridden": False,
                 "jobs_distinct": pd.NA,
                 "auditors_distinct": pd.NA,

@@ -8,6 +8,12 @@
 -- before the columns existed (read as NULL via union_by_name); UNMAPPED last. A frozen
 -- 'UNMAPPED' stays UNMAPPED - revisiting the past requires an explicit backfill.
 --
+-- Market (2026-11, Mercury deprecated): `market` is the objective-grain KEY downstream
+-- (SRT id -> market via the Falcon roster, frozen at transform time) and is never NULL
+-- here: blank/NULL (old parquet with no frozen market and no market_map hit) becomes
+-- 'UNMAPPED'. project_objective_id/_name are INFORMATIONAL only (the Mercury PO of the
+-- rater's roster row), never a key.
+--
 -- Rendered by runner.py with: {input_path}
 WITH filtered AS (
     SELECT *
@@ -48,7 +54,7 @@ SELECT
     k.label,
     COALESCE(NULLIF(k.project_objective_id, ''), om.project_objective_id, 'UNMAPPED') AS project_objective_id,
     COALESCE(NULLIF(k.project_objective_name, ''), om.project_objective_name, 'UNMAPPED') AS project_objective_name,
-    COALESCE(NULLIF(k.market, ''), mm.market) AS market,
+    COALESCE(NULLIF(COALESCE(NULLIF(k.market, ''), mm.market), ''), 'UNMAPPED') AS market,
     COALESCE(k.market_overridden, false) AS market_overridden,
     k.auditor_id,
     a.auditor_count,

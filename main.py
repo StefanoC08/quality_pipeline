@@ -10,7 +10,8 @@ import time
 from pipeline_lib.logging_config import setup_logging
 import pipeline_lib.config as cfg
 import pipeline_lib.pipeline_utils as pu
-from pipeline_lib.lookups.objective_cache import objective_sync, cache_summary, ensure_local_cache
+from pipeline_lib.lookups import market_resolution
+from pipeline_lib.lookups.objective_cache import ensure_local_cache as ensure_objective_cache
 from pipeline_lib.lookups.queue_lookup import refresh_queue_lookup_cache
 from pipeline_lib.powerbi import powerbi_refresh
 from pipeline_lib.pipeline_utils import cleanup_snapshot_queue
@@ -28,12 +29,16 @@ from pipeline_lib.lookups.project_lookup import sync_project_statuses
 
 
 def cache_sync():
-    """Refresh every Mode-backed lookup cache: objective/target SQLite + queue lookup CSV.
+    """Refresh every Mode-backed lookup cache: the Falcon market cache (roster, queue ->
+    market, programs, quality targets) + queue lookup CSV.
 
     Decoupled from the pipeline run by design: a normal --auto iteration works on the
     cached data; refresh happens only here (standalone --cache-sync) or when --auto is
-    launched with --refresh-cache."""
-    objective_sync()
+    launched with --refresh-cache. The Mercury objective cache is NOT refreshed any more
+    (Mercury cutover 2026-11-16): its CSVs stay as a static, read-only snapshot (project
+    names for the QL ladder, fallback for pre-freezing parquet)."""
+    print("[INFO] Falcon market cache refresh started")
+    print(f"[INFO] Falcon market cache: {market_resolution.refresh_cache()}")
     print("[INFO] Queue lookup cache refresh started")
     refresh_queue_lookup_cache()
     print("[INFO] Queue lookup cache refresh ended")
@@ -41,12 +46,12 @@ def cache_sync():
 
 def print_cache_age():
     """Show how stale the cached lookups are when running without a refresh."""
-    summary = cache_summary()
-    if summary:
-        refreshed = next(iter(summary.values()))["refreshed_at"]
-        print(f"[INFO] Using cached lookups (objective cache refreshed {refreshed}; use --refresh-cache to update)")
+    refreshed = market_resolution.cache_refreshed_at()
+    if refreshed:
+        print(f"[INFO] Using cached lookups (Falcon market cache refreshed {refreshed}; use --refresh-cache to update)")
     else:
-        print("[WARN] No objective cache present - objective resolution will be UNMAPPED (run --cache-sync)")
+        print("[WARN] No Falcon market cache present - market resolution will be UNMAPPED (run --cache-sync)")
+        logger.warning("No Falcon market cache present - market resolution will be UNMAPPED (run --cache-sync)")
 
 
 def refresh_project_registry():
@@ -140,7 +145,7 @@ def main():
     group = parser.add_mutually_exclusive_group()
 
     group.add_argument('--auto', action='store_true',
-                        help='Run a full pipeline iteration: project status sync, snapshot, enqueue, '
+                        help='Run a full pipeline iteration: snapshot, enqueue, '
                              'transform, ql, pbi (in that order). Lookup caches are NOT refreshed '
                              'unless --refresh-cache is also given.')
     group.add_argument('--snapshot', action='store_true',
@@ -148,7 +153,7 @@ def main():
     group.add_argument('--enqueue', action='store_true',
                         help='Only diff the last two snapshots and push new/changed files to the transform queue')
     group.add_argument('--cache-sync', action='store_true',
-                        help='Refresh the Mode-backed lookup caches (objective/target SQLite + queue lookup CSV) '
+                        help='Refresh the Mode-backed lookup caches (Falcon market cache + queue lookup CSV) '
                              'standalone, without running any other stage')
     group.add_argument('--transform', action='store_true',
                         help='Only transform all enqueued items and write the eval parquet')
@@ -201,31 +206,23 @@ def main():
         from pipeline_lib.ql_sync import ql_sync
 
         if args.auto:
-            # Step 0: refresh project statuses from Mercury (via Mode). Deprecated projects
-            # get an end date and drop out of the registry, so they stop being synced and no
-            # further weekly raw folders are created. Non-fatal: with Mode or Excel COM
-            # unavailable the iteration continues on the current masterfile.
-            stage = "project status sync"
-            try:
-                sync_result = sync_project_statuses()
-                if sync_result.get("deprecated"):
-                    refresh_project_registry()
-            except Exception as e:
-                print(f"[WARN] Project status sync failed - continuing with the current masterfile: {e}")
-                logger.exception("Project status sync failed - continuing with the current masterfile")
+            # Step 0 (project status sync from Mercury project_sl) is DISABLED since the
+            # Mercury cutover (2026-11-16): project deprecation is manual in the masterfile.
+            # `--project-sync` still runs it explicitly while Mercury remains queryable.
 
             # Lookup caches: refreshed only on request (--refresh-cache) or standalone
-            # (--cache-sync). A normal iteration runs on the cached data - objective/market
-            # mappings are frozen into the parquet at transform time from whatever the cache
-            # holds now. Either way, ensure_local_cache() rebuilds the local sqlite mirror
-            # of the objective cache from the durable SharePoint CSVs first: the pipeline's
-            # runtime can be an ephemeral container, so the local mirror may not have
-            # survived since the last iteration even though nothing needs refreshing from Mode.
+            # (--cache-sync). A normal iteration runs on the cached data - markets are frozen
+            # into the parquet at transform time from whatever the Falcon cache holds now.
+            # Either way the local copies are brought in line with the durable SharePoint
+            # CSVs first (the runtime can be an ephemeral container): the Falcon market cache
+            # (verified against its manifest) and the static Mercury objective-cache mirror
+            # (project names, old-parquet fallback).
             stage = "cache sync" if args.refresh_cache else "ensure local cache"
+            ensure_objective_cache()
             if args.refresh_cache:
                 cache_sync()
             else:
-                ensure_local_cache()
+                print(f"[INFO] Falcon market cache: {market_resolution.ensure_local_cache()}")
                 print_cache_age()
 
             stage = "snapshot"

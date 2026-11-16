@@ -1,5 +1,7 @@
 -- QL 'stream_label' (ql-stream-label): the label-ladder twin of level_stream.sql - one
--- row per (project, week, rating_queue_name, project_objective_id, label). Like stream it
+-- row per (project, week, rating_queue_name, market, label) - market is the key since
+-- 2026-11 (Mercury deprecated), project_objective_id/_name are INFORMATIONAL only (single
+-- distinct non-UNMAPPED PO of the group, else NULL). Like stream it
 -- is NOT part of any coarsening chain (PO<->rating_queue is many-to-many, see
 -- level_stream.sql's header for the full reasoning); it answers "within this queue, for
 -- this PO, how does each label score".
@@ -26,11 +28,17 @@ WITH label_side AS (
         pipeline_project_id,
         reporting_week,
         rating_queue_name,
-        project_objective_id,
+        market,
         label,
         MAX(rating_queue_id) AS rating_queue_id,
-        MAX(project_objective_name) AS project_objective_name,
-        MAX(market) AS market,
+        -- project_objective_id/_name: INFORMATIONAL only (market is the key): the group's
+        -- single distinct non-'UNMAPPED' PO, else NULL; the name comes from the same rows.
+        CASE WHEN COUNT(DISTINCT NULLIF(project_objective_id, 'UNMAPPED')) = 1
+             THEN MAX(NULLIF(project_objective_id, 'UNMAPPED')) END AS project_objective_id,
+        CASE WHEN COUNT(DISTINCT NULLIF(project_objective_id, 'UNMAPPED')) = 1
+             THEN MAX(CASE WHEN NULLIF(project_objective_id, 'UNMAPPED') IS NOT NULL
+                           THEN NULLIF(project_objective_name, 'UNMAPPED') END)
+        END AS project_objective_name,
         BOOL_OR(market_overridden) AS market_overridden,
 
         COUNT(DISTINCT rater_id) AS contributors_active,
@@ -52,7 +60,7 @@ WITH label_side AS (
         ANY_VALUE(pipeline_base) AS pipeline_base,
         ANY_VALUE(pipeline_metric) AS pipeline_metric
     FROM fact
-    GROUP BY pipeline_project_id, reporting_week, rating_queue_name, project_objective_id, label
+    GROUP BY pipeline_project_id, reporting_week, rating_queue_name, market, label
 ),
 scored AS (
     SELECT
@@ -111,4 +119,4 @@ SELECT
     pipeline_base,
     pipeline_metric
 FROM scored
-ORDER BY pipeline_project_id, reporting_week, rating_queue_name, project_objective_id, label
+ORDER BY pipeline_project_id, reporting_week, rating_queue_name, market, label

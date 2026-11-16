@@ -1,23 +1,23 @@
-# Falcon queries — STAGING market resolution (post-Mercury)
+# Falcon queries — contributor → market resolution (PRODUCTION since 2026-11-16)
 
-**Not used by the production pipeline.** Mercury is being deprecated (no more
-`mercury_project_id`, project objectives or CTA assignments); these queries stage the
-replacement contributor → market resolution on the Falcon tables, so it can be compared
-with the current one before going to production. Consumers:
-`pipeline_lib/lookups/falcon_staging.py` (resolver) and `utils/falcon_staging_compare.py`
-(comparison against the market frozen in the eval parquet). Nothing in `main.py` or the
-transform/QL stages imports them.
+Mercury is deprecated (no more project objectives or CTA assignments to resolve against).
+These queries feed the production market resolution, `pipeline_lib/lookups/market_resolution.py`
+(two-tier cache: durable `falcon_<table>.csv` + `falcon_cache_manifest.json` under
+`Pipeline_State/cache`, refreshed by `--cache-sync`; local verified copy in `.cache/falcon`).
+The staging tools (`falcon_staging.py`, which reuses the production resolver on its own
+`.cache/falcon_staging` tables, and `utils/falcon_staging_compare.py`) are kept for comparisons.
 
 | Slot | File | Purpose |
 |---|---|---|
 | 0 | `falcon_roster.sql` | `combined_rosters`: SRT id → market, per staffing group / roster project name (+ roster status, no PII) |
 | 1 | `falcon_queue_market.sql` | `maxbill_hours` → `queue_details_db` (queues of each max_bill_id) and `max_bill_id` → billing_language/location → `markets_db` → market |
 | 2 | `falcon_program.sql` | `falcon_program_wb`: program registry (display name, codename alias, staffing group) — reference for the project map |
+| 3 | `falcon_targets.sql` | `falcon_targets`: quality targets per max_bill_id and week → per (project, market) via the max-bill → market join |
 
 Same alias contract as `../mode/`: each query returns exactly the lowercase columns in
-its header. Runs through `MODE_FALCON_REPORT_TOKEN` if set, else `MODE_REPORT_TOKEN`
-(slots 0–2, re-patched by the next production `--cache-sync`; don't run both at once).
-The pull lands in `.cache/falcon_staging/` (local, never on the SharePoint tree).
+its header. Production runs through `MODE_REPORT_TOKEN`, slots 0–3. The staging pull
+(`falcon_staging.refresh`) uses `MODE_FALCON_REPORT_TOKEN` if set, else `MODE_REPORT_TOKEN`,
+and lands in `.cache/falcon_staging/` (local, never on the SharePoint tree).
 
 ## Project identity: `falcon_project_map.csv`
 
@@ -66,8 +66,13 @@ waterfall above as fallback. Uolo runs `source` on `source.market` until its ros
 * **Falcon market = the rater's staffing market (billing language + location)**;
   Mercury market = the project objective's language/country. They can differ (Uolo:
   raters rostered EN-PH, assigned to the Tagalog-Philippines objective).
-* **No project objective.** Falcon resolves a market only: `project_objective_id`,
-  per-objective targets and the PO-keyed QL levels need a replacement before promotion.
+* **No project objective - by decision (2026-11-16): the resolution is SRT id -> MARKET.**
+  The Mercury PO of the rater's roster row (`roster_po_id`/`roster_po_name`, from
+  `project_objective_*_for_reports`) is carried as **informational only** - never a key,
+  never used to resolve - and left blank when the market has several POs on the rater's
+  roster rows (Chive: V3 and V4 objectives of the same market, ~40% of its rows). Promotion
+  therefore re-keys the PO-keyed parts on market: `ql-objective`/`ql-stream` keys and the
+  per-objective targets (market-keyed already in the DSL `objective_targets`).
 * `markets_db` lacks some max-bill language/locations (2026-11: French-Canada,
   Spanish-Chile — Melody) → those queues carry no market.
 * **One roster row per contributor, not per CP** (verified 2026-11-16): of 499 project-contributor

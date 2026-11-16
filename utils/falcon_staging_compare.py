@@ -155,7 +155,7 @@ def load_signal_keys(pid: str, metadata: dict, spec: ms.MarketSignalSpec, weeks:
 def resolve(keys: pd.DataFrame, specs: dict) -> pd.DataFrame:
     if ms.COLUMN not in keys.columns:
         keys[ms.COLUMN] = pd.NA
-    markets, rules, roster, roster_active, qmk, qmatch, sigs = [], [], [], [], [], [], []
+    markets, rules, roster, roster_active, qmk, qmatch, sigs, po_ids, po_names = [], [], [], [], [], [], [], [], []
     for row in keys.itertuples(index=False):
         res = fs.get_resolver(row.pipeline_project_id)
         spec = specs.get(row.pipeline_project_id)
@@ -163,6 +163,9 @@ def resolve(keys: pd.DataFrame, specs: dict) -> pd.DataFrame:
         m, rule = res.resolve(row.rater_id, row.rating_queue_id, row.rating_queue_name,
                               signal=raw_sig, spec=spec)
         sigs.append(res.normalize_signal(raw_sig, spec) if spec else None)
+        po_id, po_name = res.roster_objective(row.rater_id, m)  # informational only
+        po_ids.append(po_id)
+        po_names.append(po_name)
         markets.append(m)
         rules.append(rule)
         entry = res.rater_detail(row.rater_id)
@@ -175,6 +178,8 @@ def resolve(keys: pd.DataFrame, specs: dict) -> pd.DataFrame:
     out["current_market"] = out["current_market"].map(fs.norm_market).fillna(fs.UNMAPPED)
     out["market_signal_norm"] = sigs
     out["falcon_market"] = markets
+    out["roster_po_id"] = po_ids
+    out["roster_po_name"] = po_names
     out["falcon_rule"] = rules
     out["roster_markets"] = roster
     out["roster_active_markets"] = roster_active
@@ -203,9 +208,12 @@ def summarise(res: pd.DataFrame) -> pd.DataFrame:
     piv["falcon_coverage"] = (piv["agree"] + piv["disagree"] + piv["falcon_only"]) / piv["rows"]
     both = piv["agree"] + piv["disagree"]
     piv["agreement_when_both_mapped"] = (piv["agree"] / both).where(both > 0)
+    mapped = res[res["falcon_market"] != fs.UNMAPPED]
+    piv["roster_po_coverage"] = (mapped[mapped["roster_po_id"].notna()].groupby("pipeline_project_id")["rows"].sum()
+                                 / mapped.groupby("pipeline_project_id")["rows"].sum())
     piv.insert(0, "codename", [pm[p].codename if p in pm else None for p in piv.index])
     cols = ["codename", "rows", "raters", "current_coverage", "falcon_coverage",
-            "agreement_when_both_mapped", "agree", "disagree", "falcon_unmapped",
+            "agreement_when_both_mapped", "roster_po_coverage", "agree", "disagree", "falcon_unmapped",
             "falcon_only", "both_unmapped"]
     return piv[cols].reset_index().sort_values("pipeline_project_id")
 
@@ -280,6 +288,7 @@ def main():
         .reset_index().to_csv(out / "rules_by_project.csv", index=False))
     detail_cols = ["pipeline_project_id", "week", "rater_id", "rating_queue_id", "rating_queue_name",
                    ms.COLUMN, "market_signal_norm", "current_market", "current_objective_name", "falcon_market", "falcon_rule",
+                   "roster_po_id", "roster_po_name",
                    "roster_markets", "roster_active_markets", "queue_markets", "queue_match", "rows"]
     for name, outcome in (("disagreements", "disagree"), ("falcon_unmapped", "falcon_unmapped"),
                           ("falcon_only", "falcon_only")):
@@ -290,7 +299,7 @@ def main():
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 20)
     fmt = summary.copy()
-    for c in ("current_coverage", "falcon_coverage", "agreement_when_both_mapped"):
+    for c in ("current_coverage", "falcon_coverage", "agreement_when_both_mapped", "roster_po_coverage"):
         fmt[c] = fmt[c].map(lambda v: "" if pd.isna(v) else f"{v:.1%}")
     print(fmt.to_string(index=False))
     tot = res.groupby("outcome")["rows"].sum()

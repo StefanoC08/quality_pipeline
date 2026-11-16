@@ -2,9 +2,10 @@
 -- the fact table; job counters from fact_job; both computed independently from their
 -- source (never from the previous level - distinct counts are not additive).
 --
--- Target semantics (project-objective-plan.md §7.2): the target applied to the row is the
--- objective's target from cache C (target_map view), with the masterfile project target
--- as fallback ({fallback_target}, NULL when the masterfile has none). is_above_target is
+-- Target semantics (project-objective-plan.md §7.2, re-keyed 2026-11): the target applied
+-- to the row is the rater's MARKET target - target_map (market, target, target_source) from
+-- pipeline_lib/lookups/market_resolution.target_map_df (Falcon -> DSL objective_targets ->
+-- frozen Mercury backup) - with the masterfile project target as fallback ({fallback_target}, NULL when the masterfile has none). is_above_target is
 -- inclusive (score >= target) and NULL - not false - when no target resolves, keeping the
 -- objective-level raters_above_target count auditable row by row.
 --
@@ -106,7 +107,7 @@ SELECT
     rater_id,
     metric_scored.project_objective_id,
     project_objective_name,
-    market,
+    metric_scored.market,
     market_overridden,
 
     jobs_distinct,
@@ -147,5 +148,5 @@ SELECT
     pipeline_metric
 FROM metric_scored
 LEFT JOIN target_map tm
-  ON metric_scored.project_objective_id = tm.project_objective_id
+  ON metric_scored.market = tm.market
 ORDER BY pipeline_project_id, reporting_week, rater_id

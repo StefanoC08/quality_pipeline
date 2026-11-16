@@ -10,6 +10,18 @@ the canonical **eval table** (parquet; formerly "Universal Quality V2"/UQv2), de
 weekly tables at decreasing granularity, dual parquet+CSV output) via DuckDB, and triggers a Power BI
 refresh. There is no historical backfill — only incremental forward processing.
 
+**Mercury cutover (2026-11-16) — read this first.** Mercury is deprecated. Contributor resolution is
+now **SRT id → market** on the Falcon tables (`pipeline_lib/lookups/market_resolution.py`), never →
+project objective: the Falcon roster (`combined_rosters`) is the source of truth, the rating queue and
+the DSL `market_signal` disambiguate. The objective grain of the QL ladder (`ql-objective`, `ql-stream`
+and their label twins) is **keyed by market**; `project_objective_id`/`project_objective_name` survive
+only as INFORMATIONAL columns (the Mercury PO of the rater's roster row, NULL/'UNMAPPED' when
+absent/ambiguous). Quality targets are per (project, market): Falcon `falcon_targets` → DSL
+`objective_targets` → frozen Mercury backup. The Mercury objective cache (`objective_cache.py`) is no
+longer refreshed: it stays as a static snapshot for project names and the old-parquet fallback. Stage 0
+(project status sync) is disabled. Wherever a section below still describes the Mercury
+objective resolver / per-objective targets, this paragraph and the "Market resolution" section win.
+
 **Transition state (2026-08)**: the legacy report layer (~30 per-base OLAP SQL templates, `olap_sync`,
 `queryrun`/SafeDict, the legacy `Data_Transformed` parquet, CQR, SPOTCHECK) has been **removed from this
 repo**, and so has the temporary `smr-*`/`uqv2-quality-rater` bridge that kept feeding the old, frozen
@@ -92,23 +104,25 @@ validation on this JSON: a malformed config silently becomes `{}` and the projec
 time.
 
 **Pipeline stages** (`main.py` orchestrates; each independently runnable):
-0. **Project status sync** (`project_lookup.sync_project_statuses`, `--auto` only, non-fatal) — pulls
-   closed Mercury projects from Mode, flags them Deprecated in the masterfile via Excel COM and sets
-   `Project End Date` (never overwriting a hand-set date), then reloads the in-memory registry so the
-   deprecation takes effect in the same iteration (stage modules snapshot the masterfile at import time).
+0. **Project status sync** — **DISABLED in `--auto` since the Mercury cutover (2026-11-16)**: project
+   deprecation is manual in the masterfile. `--project-sync` still runs
+   `project_lookup.sync_project_statuses` explicitly (Mercury closed projects → Deprecated + `Project
+   End Date` via Excel COM) while Mercury stays queryable.
 1. **Snapshot** (`rawdata_fetch.generate_rawdata_snapshot`) — hashes raw data folders, records changes.
 2. **Enqueue** (`rawdata_fetch.compare_rawdata_snapshots`) — diffs the last two snapshots, pushes
    new/changed files into the transformation queue with status `enqueued`.
-3. **Cache sync** (`main.cache_sync`: `objective_cache.objective_sync` + queue lookup refresh) — NOT
-   part of a plain `--auto`: runs standalone (`--cache-sync`) or on request (`--auto --refresh-cache`).
-   Mappings are frozen into the parquet at transform time from whatever the cache holds. A plain
-   `--auto` instead calls `objective_cache.ensure_local_cache()`, which rebuilds the local SQLite
-   mirror from the durable SharePoint CSVs if the two are out of sync (e.g. after a container
-   restart) — never a Mode call.
+3. **Cache sync** (`main.cache_sync`: `market_resolution.refresh_cache` (Falcon roster, queue→market,
+   programs, quality targets) + queue lookup refresh) — NOT part of a plain `--auto`: runs standalone
+   (`--cache-sync`) or on request (`--auto --refresh-cache`). Markets are frozen into the parquet at
+   transform time from whatever the cache holds. A plain `--auto` instead calls
+   `market_resolution.ensure_local_cache()` (local copy of the durable SharePoint CSVs, verified
+   against their manifest) and `objective_cache.ensure_local_cache()` (static Mercury snapshot) —
+   never a Mode call.
 4. **Transform** (`transform_rawdata.transform_enqueued_items`) — loads each queued raw file, applies
-   DSL pre-processing, dispatches to a `project_transformers/mod_*.py` module, **freezes
-   `project_objective_id`/`project_objective_name`/`market` into the rows** (UNMAPPED when the cache
-   doesn't resolve), writes the eval parquet, updates queue status.
+   DSL pre-processing, dispatches to a `project_transformers/mod_*.py` module, **freezes `market`
+   (Falcon, 'UNMAPPED' when unresolved) + `market_rule`/`market_overridden`/`market_signal` and the
+   informational `project_objective_id`/`project_objective_name` into the rows**
+   (`apply_objective_mapping`, historical name), writes the eval parquet, updates queue status.
 5. **QL sync** (`ql_sync.ql_sync`) — derives the six QL tables per transformed item via DuckDB
    (`pipeline_lib/sql/levels/`), writes parquet + CSV under `Data_Tables`.
 6. **Power BI refresh** (`powerbi.powerbi_refresh`) — POSTs to the webhook; skipped in `--auto` only if
@@ -123,7 +137,7 @@ from the previous level, because distinct counts are not additive):
 | 1 | label | `ql-label` | project, week, job_id, rater_id, label |
 | 2 | job | `ql-job` | project, week, job_id, rater_id |
 | 3 | contributor | `ql-contributor` | project, week, rater_id |
-| 4 | objective (= market, 1:1) | `ql-objective` | project, week, project_objective_id |
+| 4 | objective (= market) | `ql-objective` | project, week, **market** (PO informational since 2026-11-16) |
 | 5 | workflow (= **segment**) | `ql-workflow` | pipeline_project_id (= full segment id), week |
 | 6 | project (cross-segment) | `ql-project` | mercury_project_id (frozen eval column), week |
 
@@ -269,8 +283,9 @@ renders them with a **strict** renderer that raises on unknown placeholders, nor
 Score rule: job-based (`job_override_score`) with label fallback for halo/audit; label-based
 (weighted) for multi/ordm — this is the fallback rule `score` uses when `pipeline_metric` is
 blank/unrecognised (see "QL score semantics" below for the primary-metric selection). Targets
-are per-objective (cache C, DSL `objective_targets` fallback); `is_above_target` is
-inclusive (>=) and NULL — never 0 — when no target resolves.
+are per market (`target_map` view = `market_resolution.target_map_df`: Falcon → DSL `objective_targets`
+→ Mercury backup; `runner.run_levels(target_project_ids=...)` lets ql-project cover every sibling
+segment); `is_above_target` is inclusive (>=) and NULL — never 0 — when no target resolves.
 
 **Queue tracking**: `transformation_queue.csv` has a `ql_sync` column — `""` (ready once transformed),
 `true`, `failed` (re-run via `TransformationQueueManager.reset_ql_sync`), `no_parquet`, `aggregate`
@@ -408,34 +423,39 @@ change is needed when dropping in new SQL. DataFrame helpers
 `lookup_project_name()` is a plain scalar lookup (no DuckDB view) consumed directly by
 `ql_sync.write_ql_table`.
 
-**Falcon market resolution — STAGING ONLY (2026-11, Mercury deprecation)**: a replacement
-contributor → market procedure on the Falcon tables (`appenlens_prd.falcon.*`: rosters,
-max-bill, queue details, markets) lives in `pipeline_lib/lookups/falcon_staging.py` +
-`pipeline_lib/sql/mode_falcon/` (queries, README, and `falcon_project_map.csv` = pipeline id →
-staffing group / name fallback), compared against the frozen eval `market` by
-`utils/falcon_staging_compare.py` (`--refresh` pulls from Mode; output in `.cache/falcon_staging/`).
-It is deliberately NOT wired into the pipeline — do not import it from transform/QL code until it
-has been validated and promoted. It resolves a market only (no project objective): see the README's
-"Known semantic differences". **Decision (2026-11): `combined_rosters` is the source of truth, the
-queue only disambiguates.** The roster keeps one row per contributor (not per CP), so a raw column can
-carry the per-row market through the DSL key **`market_signal`** (`pipeline_lib/market_signal.py`,
-modes `disambiguate`/`source`, docs/dsl-reference.md): the dispatcher copies it into a stable
-`market_signal` column before the transformer runs; it is not in `EVAL_DTYPES` yet, so production
-output is unchanged. Uolo declares `{"column": "source.market", "mode": "source"}` until its roster
-is fixed (then `disambiguate`). DSL keys are edited with `utils/masterfile_set_dsl_key.py` (Excel
-COM, backup first); the Mercury tables were snapshotted with `utils/mercury_backup.py` into
-`Pipeline_State/backup/mercury_<ts>/`.
+**Market resolution (production since 2026-11-16, Mercury cutover)** —
+`pipeline_lib/lookups/market_resolution.py` + `pipeline_lib/sql/mode_falcon/` (queries, README,
+`falcon_project_map.csv` = pipeline segment id → Falcon staffing group / project-name fallback, one row
+per segment — a segment missing from it resolves `unmapped_no_falcon_project`). Decisions: the roster is
+the source of truth, the queue and the DSL `market_signal` only disambiguate; resolution is SRT id →
+market, never → PO. `FalconMarketResolver` waterfall (rule per row, frozen as `market_rule`, counted as
+`market_rule_<rule>` in the ingestion report): contributor (+ `_queue_mismatch`/`_signal_mismatch`
+flags) → contributor_signal → contributor_queue(_active) → contributor_active → signal → queue →
+single_market → unmapped_*. The roster keeps ONE row per contributor (not per CP), so a raw column can
+carry the per-row market through **`market_signal`** (`pipeline_lib/market_signal.py`, modes
+`disambiguate`/`source`, docs/dsl-reference.md; the dispatcher copies it into the `market_signal` eval
+column before the transformer runs, a module must keep that column). Uolo declares
+`{"column": "source.market", "mode": "source"}` until its roster is fixed (then `disambiguate`).
+Informational PO: `roster_objective()` (the roster row's `project_objective_id_for_reports`, blank when
+the market has several POs — Chive V3/V4). **Targets** (`lookup_market_targets`/`target_map_df`): Falcon
+`falcon_targets` (metric quality, Placeholder dropped, market-level before agent-level, active first,
+latest week ≤ today — the table lags, a last-known target beats none; values > 1 are percentages) →
+DSL `objective_targets` (explicit market, then `"*"`) → `mercury_market_targets_frozen.csv` (built once
+by `build_mercury_target_backup()` from the `utils/mercury_backup.py` snapshot). **Cache**: durable
+`falcon_<table>.csv` + `falcon_cache_manifest.json` (+ the frozen Mercury targets) under
+`STATE_CACHE_DIR_PATH`, local verified copy in `.cache/falcon` (override `FALCON_CACHE_DIR`); Mode slots
+0–3. Staging tools kept: `falcon_staging.py` (reuses the production resolver on its own
+`.cache/falcon_staging` tables) + `utils/falcon_staging_compare.py`; `utils/cutover_regression.py`
+re-runs transform+QL for recent weeks into an isolated root and compares with production. DSL keys are
+edited with `utils/masterfile_set_dsl_key.py` (Excel COM, backup first); the Mercury tables were
+snapshotted with `utils/mercury_backup.py` into `Pipeline_State/backup/mercury_<ts>/`. `objective_scope`
+is obsolete (ignored with a warning: Falcon identifies segments by staffing group).
 
-**DSL `objective_targets` fallback (2026-11, FOB-668)**: optional top-level DSL key
-`{"<MARKET>": target, "*": target}` (0–100 or 0–1) filling the target of the objectives that have **no**
-Quality target in Mercury — Mercury always wins, the fallback never overrides a cached target. Market →
-objective via cache B (keyed by objective, so objectives sharing a market both get it); `"*"` covers the
-rest. Applied inside `lookup_objective_targets()`/`target_map_df()` (the only two target entry points),
-so the SQL QL path (`ql_sync` → `runner.run_levels(objective_targets=...)` → `target_map` view) and the
-PREAGGREGATED modules (pass `project_config["objective_targets"]`) both get it with no template change.
-QL-time, not frozen; `ql-project` uses the union of the same-base segments' values. Invalid value →
-ValueError (item fails); unknown market → warning. Full contract: docs/dsl-reference.md
-"objective_targets".
+**DSL `objective_targets` (2026-11, FOB-668; market-keyed since the cutover)**: optional top-level DSL
+key `{"<MARKET>": target, "*": target}` (0–100 or 0–1): the target of a market Falcon has no quality
+target for (explicit market first, then `"*"`), before the frozen Mercury backup. QL-time, not frozen;
+`ql-project` uses the union of the same-base segments' values. Invalid value → ValueError (item fails).
+Full contract: docs/dsl-reference.md "objective_targets".
 
 **Mode Analytics client** (`pipeline_lib/lookups/mode_client.py`): THE single Mode implementation — `queue_lookup.py`,
 `project_lookup.py` and `objective_cache.py` (all three in `pipeline_lib/lookups/`) are thin users (SQL + caching only, zero REST plumbing).
@@ -465,8 +485,8 @@ exist.
 **`START_DATE_DEFAULT` gates all processing**: `config.py` hardcodes `"2026-05-01"` as the earliest
 allowed date, regardless of a project's `project_start_date`.
 
-**Objective freezing is transform-time**: `project_objective_id`/`market` are written once into the
-eval rows. Re-reading the past requires an explicit backfill (re-transform). At QL time the frozen
+**Market freezing is transform-time**: `market` (and the informational PO) are written once into the
+eval rows; parquet written before 2026-11-16 carries the Mercury-resolved values. Re-reading the past requires an explicit backfill (re-transform). At QL time the frozen
 column wins; the cache is only a fallback for pre-freezing parquet (read as NULL via the runner's
 schema-normalising input view — `union_by_name` alone does NOT add columns no file has). A frozen
 `UNMAPPED` stays UNMAPPED.

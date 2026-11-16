@@ -13,6 +13,12 @@
 -- 0 otherwise; NULL - the job is not scorable (fact_job gives it jobs_total = 0) - when any of
 -- the rater's labels has no consensus (agreement can then be neither confirmed nor denied).
 --
+-- Market (2026-11, Mercury deprecated): `market` is the objective-grain KEY downstream
+-- (SRT id -> market via the Falcon roster, frozen at transform time) and is never NULL
+-- here: blank/NULL (old parquet with no frozen market and no market_map hit) becomes
+-- 'UNMAPPED'. project_objective_id/_name are INFORMATIONAL only (the Mercury PO of the
+-- rater's roster row), never a key.
+--
 -- Rendered by runner.py with: {input_path}, {consensus_rule} ('majority' | 'plurality' | 'plurality_median' | 'precomputed'),
 -- {agreement_unit} ('label' | 'job').
 WITH filtered AS (
@@ -167,7 +173,7 @@ SELECT
     f.label,
     COALESCE(NULLIF(f.project_objective_id, ''), om.project_objective_id, 'UNMAPPED') AS project_objective_id,
     COALESCE(NULLIF(f.project_objective_name, ''), om.project_objective_name, 'UNMAPPED') AS project_objective_name,
-    COALESCE(NULLIF(f.market, ''), mm.market) AS market,
+    COALESCE(NULLIF(COALESCE(NULLIF(f.market, ''), mm.market), ''), 'UNMAPPED') AS market,
     COALESCE(f.market_overridden, false) AS market_overridden,
     f.auditor_id,
     a.auditor_count,

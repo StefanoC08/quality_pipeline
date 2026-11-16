@@ -1,0 +1,651 @@
+"""Contributor -> MARKET resolution on the Falcon tables (production, post-Mercury, 2026-11).
+
+Mercury is deprecated: there is no project objective / CTA assignment to resolve against any
+more. Decisions (2026-11-16):
+  * the resolution is SRT id -> market, never -> project objective;
+  * the Falcon roster (`combined_rosters`) is the source of truth, the queue and the DSL
+    `market_signal` only disambiguate (or, with `market_signal.mode = "source"`, the raw
+    column wins - Uolo, until its roster carries one row per CP);
+  * the Mercury PO of the rater's roster row (`project_objective_id_for_reports`) is carried
+    as INFORMATIONAL only (blank when absent/ambiguous) - it is never a key;
+  * quality targets are per (project, market): Falcon `falcon_targets` -> DSL
+    `objective_targets` -> frozen Mercury backup.
+
+Project identity. Falcon has no mercury id: a pipeline segment is identified by staffing
+group (preferred) or project name (per table) through the versioned
+pipeline_lib/sql/mode_falcon/falcon_project_map.csv.
+
+Waterfall (each resolution names its rule):
+  contributor                  the rater's roster rows carry exactly one market
+  contributor_queue_mismatch   same, the queue is known and maps elsewhere (roster wins, flagged)
+  contributor_signal_mismatch  same, the market_signal says otherwise (roster wins, flagged)
+  contributor_signal           several roster markets, the signal picks one
+  contributor_queue            several roster markets, the queue's markets leave one
+  contributor_queue_active / contributor_active   still ambiguous: drop Termed roster rows
+  signal                       rater not on the roster, market_signal used
+  signal_override              market_signal mode "source": signal not among the roster markets
+  queue                        rater not on the roster, the queue maps to one market
+  single_market                the project has exactly one market overall
+  unmapped_*                   no_falcon_project | ambiguous | ambiguous_queue | unknown_rater
+Roster status is only a tie-break after the queue, never a filter.
+
+Storage (same two-tier model as the objective cache). The durable copy is one CSV per Mode
+query (`falcon_<table>.csv`) plus `falcon_cache_manifest.json` (refreshed_at + per-file
+rowcount/sha256, written last) under STATE_CACHE_DIR_PATH on the SharePoint tree.
+`ensure_local_cache()` (every --auto) copies them to a local folder (.cache/falcon, override
+FALCON_CACHE_DIR) only once every file matches the manifest, so a half-synced SharePoint set
+never reaches the resolver; lookups read the local copy only. `refresh_cache()` (--cache-sync /
+--auto --refresh-cache) is the only Mode round-trip.
+
+Mercury target backup: `mercury_market_targets_frozen.csv` in the same cache folder, built
+once by `build_mercury_target_backup()` from a utils/mercury_backup.py snapshot (Mercury
+objective targets mapped to markets). Static - never refreshed.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import logging
+import os
+import shutil
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+
+import pipeline_lib.config as cfg
+from pipeline_lib import market_signal as ms
+from pipeline_lib.lookups.mode_client import ModeClient
+
+logger = logging.getLogger(__name__)
+
+UNMAPPED = "UNMAPPED"
+LIST_SEP = "|"
+
+SQL_DIR = Path(__file__).resolve().parent.parent / "sql" / "mode_falcon"
+PROJECT_MAP_PATH = SQL_DIR / "falcon_project_map.csv"
+DURABLE_DIR = Path(cfg.STATE_CACHE_DIR_PATH)
+LOCAL_DIR = Path(os.getenv("FALCON_CACHE_DIR", Path(__file__).resolve().parent.parent.parent / ".cache" / "falcon"))
+MANIFEST_FILE = "falcon_cache_manifest.json"
+MERCURY_TARGETS_FILE = "mercury_market_targets_frozen.csv"
+OBJECTIVE_TARGETS_DEFAULT_KEY = "*"
+
+# Target candidate preference (falcon_targets): market-level before agent-level.
+_TARGET_LEVEL_RANK = {"market": 0, "agent": 1}
+_PO_STATUS_RANK = {"open": 0, "paused": 1, "hidden": 2, "draft": 3, "closed": 4}
+
+
+# ── Normalisation ───────────────────────────────────────────────────────────
+
+def norm_id(value) -> str | None:
+    """IDs as stable strings: strip, drop a float '.0' artefact, None for blanks."""
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return None
+    s = str(value).strip().strip('"')
+    if s.endswith(".0") and s[:-2].isdigit():
+        s = s[:-2]
+    return s or None
+
+
+def norm_queue(value) -> str | None:
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return None
+    s = " ".join(str(value).split()).lower()
+    return s or None
+
+
+def norm_market(value) -> str | None:
+    """Falcon market codes are mostly LL-CC already; a few roster cells use '_' (JA_JP)."""
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return None
+    s = str(value).strip().upper().replace("_", "-").replace(" ", "")
+    return s or None
+
+
+def _norm_name(value) -> str | None:
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return None
+    s = " ".join(str(value).split()).lower()
+    return s or None
+
+
+def is_inactive_roster_status(status) -> bool:
+    s = _norm_name(status)
+    return bool(s) and s.startswith("termed")
+
+
+def normalise_target(value) -> float | None:
+    """Targets arrive on a mixed scale (0.85 and 85 mean the same): > 1 is a percentage."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if pd.isna(v):
+        return None
+    return v / 100.0 if v > 1 else v
+
+
+# ── Mode specs ──────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class FalconSpec:
+    name: str
+    sql_file: str
+    columns: tuple
+    query_index: int
+
+    def load_sql(self) -> str:
+        return (SQL_DIR / self.sql_file).read_text(encoding="utf-8")
+
+    @property
+    def file_name(self) -> str:
+        return f"falcon_{self.name}.csv"
+
+
+SPEC_ROSTER = FalconSpec(
+    "roster", "falcon_roster.sql",
+    ("srt_id", "market", "staffing_group", "roster_project_name", "roster_status", "role",
+     "roster_po_id", "roster_po_name"), 0,
+)
+SPEC_QUEUE_MARKET = FalconSpec(
+    "queue_market", "falcon_queue_market.sql",
+    ("max_bill_id", "staffing_group", "maxbill_project_name", "billing_language", "location",
+     "market", "queue_id", "queue_name", "queue_type", "shared"), 1,
+)
+SPEC_PROGRAM = FalconSpec(
+    "program", "falcon_program.sql",
+    ("project_display_name", "alias", "staffing_group", "project_status"), 2,
+)
+SPEC_TARGETS = FalconSpec(
+    "targets", "falcon_targets.sql",
+    ("max_bill_id", "target_level", "target_type", "target_value", "is_active",
+     "target_week_starting_date", "target_week_ending_date", "created_date_utc"), 3,
+)
+SPECS = (SPEC_ROSTER, SPEC_QUEUE_MARKET, SPEC_PROGRAM, SPEC_TARGETS)
+
+
+# ── Two-tier cache ──────────────────────────────────────────────────────────
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _read_manifest(folder: Path) -> dict | None:
+    path = folder / MANIFEST_FILE
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        logger.warning("Falcon cache manifest unreadable: %s", path)
+        return None
+
+
+def refresh_cache(specs=SPECS, report_token: str | None = None) -> dict:
+    """Mode -> durable CSVs (atomic per file) -> manifest (last) -> local copy.
+    Raises on any failure: a half-refreshed set is never published (the manifest is
+    written only after every CSV)."""
+    token = report_token or os.getenv("MODE_REPORT_TOKEN", "")
+    client = ModeClient(token, label="falcon-cache")
+    DURABLE_DIR.mkdir(parents=True, exist_ok=True)
+    files = {}
+    for spec in specs:
+        df = client.run_sql(spec.load_sql(), query_index=spec.query_index)
+        missing = [c for c in spec.columns if c not in df.columns]
+        if missing:
+            raise ValueError(f"falcon query '{spec.name}' is missing column(s) {missing}")
+        df = df[list(spec.columns)]
+        path = DURABLE_DIR / spec.file_name
+        tmp = path.with_suffix(".csv.tmp")
+        df.to_csv(tmp, index=False, quoting=csv.QUOTE_NONNUMERIC)
+        os.replace(tmp, path)
+        files[spec.file_name] = {"rows": len(df), "sha256": _sha256(path)}
+        logger.info("falcon cache: %s -> %d rows", spec.name, len(df))
+    manifest = {"refreshed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "files": files}
+    tmp = DURABLE_DIR / (MANIFEST_FILE + ".tmp")
+    tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    os.replace(tmp, DURABLE_DIR / MANIFEST_FILE)
+    ensure_local_cache()
+    return {k: v["rows"] for k, v in files.items()}
+
+
+def ensure_local_cache() -> str:
+    """Bring the local copy in line with the durable set. Returns a status string:
+    'current' | 'rebuilt' | 'stale' (durable set inconsistent, local kept) | 'missing'."""
+    durable = _read_manifest(DURABLE_DIR)
+    local = _read_manifest(LOCAL_DIR)
+    if durable is None:
+        if local is None:
+            logger.warning("No Falcon cache (durable or local): market resolution will be UNMAPPED - run --cache-sync")
+            return "missing"
+        logger.warning("No durable Falcon cache manifest - keeping the local copy (%s)", local.get("refreshed_at"))
+        return "stale"
+    if local is not None and local.get("refreshed_at") == durable.get("refreshed_at"):
+        return "current"
+    for name, meta in durable.get("files", {}).items():
+        path = DURABLE_DIR / name
+        if not path.exists() or _sha256(path) != meta.get("sha256"):
+            logger.warning("Falcon cache: %s does not match the manifest (sync in progress?) - keeping the "
+                           "previous local copy", name)
+            return "stale"
+    LOCAL_DIR.mkdir(parents=True, exist_ok=True)
+    for name in durable.get("files", {}):
+        tmp = LOCAL_DIR / (name + ".tmp")
+        shutil.copy2(DURABLE_DIR / name, tmp)
+        os.replace(tmp, LOCAL_DIR / name)
+    backup = DURABLE_DIR / MERCURY_TARGETS_FILE
+    if backup.exists():
+        shutil.copy2(backup, LOCAL_DIR / MERCURY_TARGETS_FILE)
+    (LOCAL_DIR / MANIFEST_FILE).write_text(json.dumps(durable, indent=2), encoding="utf-8")
+    _reset_memory()
+    logger.info("Falcon cache: local copy rebuilt (refreshed_at %s)", durable.get("refreshed_at"))
+    return "rebuilt"
+
+
+def cache_refreshed_at() -> str | None:
+    m = _read_manifest(LOCAL_DIR)
+    return m.get("refreshed_at") if m else None
+
+
+_TABLES: dict | None = None
+_RESOLVERS: dict = {}
+
+
+def _reset_memory() -> None:
+    global _TABLES
+    _TABLES = None
+    _RESOLVERS.clear()
+
+
+def load_tables(folder: Path | None = None) -> dict:
+    """{spec name: DataFrame} from the local copy (empty frames when absent)."""
+    global _TABLES
+    if folder is None and _TABLES is not None:
+        return _TABLES
+    base = folder or LOCAL_DIR
+    tables = {}
+    for spec in SPECS:
+        path = base / spec.file_name
+        if path.exists():
+            tables[spec.name] = pd.read_csv(path, dtype=str, keep_default_na=True)
+        else:
+            tables[spec.name] = pd.DataFrame(columns=list(spec.columns))
+    mt = base / MERCURY_TARGETS_FILE
+    tables["mercury_targets"] = (pd.read_csv(mt, dtype=str) if mt.exists()
+                                 else pd.DataFrame(columns=["mercury_project_id", "market", "target"]))
+    if folder is None:
+        _TABLES = tables
+    return tables
+
+
+# ── Project map ─────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class FalconIdentity:
+    pipeline_project_id: str
+    codename: str | None
+    staffing_groups: frozenset
+    roster_project_names: frozenset
+    maxbill_project_names: frozenset
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.staffing_groups or self.roster_project_names or self.maxbill_project_names)
+
+
+def _split(cell) -> frozenset:
+    if cell is None or (not isinstance(cell, str) and pd.isna(cell)):
+        return frozenset()
+    return frozenset(n for n in (_norm_name(p) for p in str(cell).split(LIST_SEP)) if n)
+
+
+def load_project_map(path: Path = PROJECT_MAP_PATH) -> dict:
+    df = pd.read_csv(path, dtype=str)
+    out = {}
+    for row in df.itertuples(index=False):
+        pid = norm_id(row.pipeline_project_id)
+        if not pid:
+            continue
+        if pid in out:
+            raise ValueError(f"duplicate pipeline_project_id in {path.name}: {pid}")
+        out[pid] = FalconIdentity(
+            pipeline_project_id=pid,
+            codename=None if pd.isna(row.codename) else row.codename,
+            staffing_groups=_split(row.staffing_groups),
+            roster_project_names=_split(row.roster_project_names),
+            maxbill_project_names=_split(row.maxbill_project_names),
+        )
+    return out
+
+
+def known_markets(tables: dict) -> frozenset:
+    vals = pd.concat([tables["roster"]["market"], tables["queue_market"]["market"]]).map(norm_market)
+    return frozenset(v for v in vals.dropna() if v)
+
+
+# ── Resolver ────────────────────────────────────────────────────────────────
+
+@dataclass
+class _RosterEntry:
+    markets: set = field(default_factory=set)
+    active_markets: set = field(default_factory=set)
+    pos: dict = field(default_factory=dict)  # market -> {(po_id, po_name)}: informational only
+
+
+class FalconMarketResolver:
+    """(rater_id, rating_queue_id, rating_queue_name, market_signal) -> (market, rule).
+
+    Project-scoped dicts built once from the tables; resolutions memoised."""
+
+    def __init__(self, identity: FalconIdentity | None, tables: dict):
+        self.identity = identity
+        self._memo: dict = {}
+        self.roster: dict = {}
+        self.queue_by_id: dict = {}
+        self.queue_by_name: dict = {}
+        self.project_markets: set = set()
+        self.max_bill_ids: set = set()
+        self.unmapped_max_bills: set = set()
+        self._known = known_markets(tables)
+        if identity is not None and not identity.is_empty:
+            self._load(tables)
+
+    def _load(self, t: dict) -> None:
+        ident = self.identity
+        r = t["roster"]
+        r = r[r["staffing_group"].map(_norm_name).isin(ident.staffing_groups)
+              | r["roster_project_name"].map(_norm_name).isin(ident.roster_project_names)]
+        po_ids = r["roster_po_id"] if "roster_po_id" in r.columns else pd.Series(pd.NA, index=r.index)
+        po_names = r["roster_po_name"] if "roster_po_name" in r.columns else pd.Series(pd.NA, index=r.index)
+        for srt, market, status, po_id, po_name in zip(r["srt_id"], r["market"], r["roster_status"], po_ids, po_names):
+            srt, market = norm_id(srt), norm_market(market)
+            if not srt or not market:
+                continue
+            entry = self.roster.setdefault(srt, _RosterEntry())
+            entry.markets.add(market)
+            if not is_inactive_roster_status(status):
+                entry.active_markets.add(market)
+            if isinstance(po_id, str) and po_id.strip():
+                entry.pos.setdefault(market, set()).add(
+                    (po_id.strip(), po_name.strip() if isinstance(po_name, str) else None))
+            self.project_markets.add(market)
+
+        q = t["queue_market"]
+        q = q[q["staffing_group"].map(_norm_name).isin(ident.staffing_groups)
+              | q["maxbill_project_name"].map(_norm_name).isin(ident.maxbill_project_names)]
+        self.max_bill_ids = set(q["max_bill_id"].dropna())
+        for mb, market, qid, qname in zip(q["max_bill_id"], q["market"], q["queue_id"], q["queue_name"]):
+            market = norm_market(market)
+            if market is None:
+                self.unmapped_max_bills.add(mb)
+                continue
+            self.project_markets.add(market)
+            qid, qname = norm_id(qid), norm_queue(qname)
+            if qid:
+                self.queue_by_id.setdefault(qid, set()).add(market)
+            if qname:
+                self.queue_by_name.setdefault(qname, set()).add(market)
+
+    # -- lookups -------------------------------------------------------------
+
+    def queue_markets(self, queue_id=None, queue_name=None) -> tuple:
+        qid, qname = norm_id(queue_id), norm_queue(queue_name)
+        if qid and qid in self.queue_by_id:
+            return self.queue_by_id[qid], "id"
+        if qname and qname in self.queue_by_name:
+            return self.queue_by_name[qname], "name"
+        if qid or qname:
+            return None, "unknown"
+        return None, "absent"
+
+    def rater_detail(self, rater_id) -> _RosterEntry | None:
+        return self.roster.get(norm_id(rater_id))
+
+    def roster_objective(self, rater_id, market) -> tuple:
+        """INFORMATIONAL: the Mercury PO of the rater's roster row in `market`;
+        (None, None) when absent or ambiguous. Never used to resolve anything."""
+        entry = self.roster.get(norm_id(rater_id))
+        pos = entry.pos.get(market) if entry is not None and market else None
+        if not pos or len(pos) != 1:
+            return None, None
+        return next(iter(pos))
+
+    def normalize_signal(self, value, spec) -> str | None:
+        if spec is None:
+            return None
+        return ms.normalize(value, self._known | self.project_markets, spec.aliases)
+
+    def resolve(self, rater_id, queue_id=None, queue_name=None, signal=None, spec=None) -> tuple:
+        sig = self.normalize_signal(signal, spec)
+        mode = spec.mode if spec is not None else None
+        key = (norm_id(rater_id), norm_id(queue_id), norm_queue(queue_name), sig, mode)
+        hit = self._memo.get(key)
+        if hit is None:
+            hit = self._memo[key] = self._resolve(*key)
+        return hit
+
+    @staticmethod
+    def _one(s: set):
+        return next(iter(s)) if len(s) == 1 else None
+
+    def _resolve(self, rater, qid, qname, sig=None, mode=None) -> tuple:
+        if self.identity is None or self.identity.is_empty:
+            if sig:
+                return sig, "signal"
+            return UNMAPPED, "unmapped_no_falcon_project"
+        q_markets, _ = self.queue_markets(qid, qname)
+        entry = self.roster.get(rater) if rater else None
+        on_roster = entry is not None and bool(entry.markets)
+
+        if sig and mode == "source":
+            if not on_roster:
+                return sig, "signal"
+            if sig in entry.markets:
+                return sig, ("contributor" if len(entry.markets) == 1 else "contributor_signal")
+            return sig, "signal_override"
+
+        if on_roster:
+            only = self._one(entry.markets)
+            if only:
+                if sig and sig != only:
+                    return only, "contributor_signal_mismatch"
+                if q_markets is not None and only not in q_markets:
+                    return only, "contributor_queue_mismatch"
+                return only, "contributor"
+            if sig and sig in entry.markets:
+                return sig, "contributor_signal"
+            if q_markets is not None:
+                m = self._one(entry.markets & q_markets)
+                if m:
+                    return m, "contributor_queue"
+                m = self._one(entry.active_markets & q_markets)
+                if m:
+                    return m, "contributor_queue_active"
+            m = self._one(entry.active_markets)
+            if m:
+                return m, "contributor_active"
+            return UNMAPPED, "unmapped_ambiguous"
+
+        if sig:
+            return sig, "signal"
+        if q_markets is not None:
+            m = self._one(q_markets)
+            if m:
+                return m, "queue"
+            return UNMAPPED, "unmapped_ambiguous_queue"
+
+        m = self._one(self.project_markets)
+        if m:
+            return m, "single_market"
+        return UNMAPPED, "unmapped_unknown_rater"
+
+
+def get_resolver(pipeline_project_id) -> FalconMarketResolver:
+    pid = norm_id(pipeline_project_id)
+    if pid not in _RESOLVERS:
+        _RESOLVERS[pid] = FalconMarketResolver(load_project_map().get(pid), load_tables())
+    return _RESOLVERS[pid]
+
+
+def mercury_of(pipeline_project_id) -> str | None:
+    pid = norm_id(pipeline_project_id)
+    return pid.rsplit("-", 1)[0] if pid and "-" in pid else pid
+
+
+# ── Targets ─────────────────────────────────────────────────────────────────
+
+def normalize_objective_targets(raw) -> dict | None:
+    """DSL `objective_targets` -> {MARKET or "*": target 0-1}; None when absent. Raises on an
+    invalid value (a target the config asks for but can't apply must fail the item)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"objective_targets must be an object, got {type(raw).__name__}")
+    out = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"objective_targets has an empty or non-string key: {key!r}")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"objective_targets[{key!r}] must be a number, got {value!r}")
+        target = normalise_target(value)
+        if target is None or not 0 < target <= 1:
+            raise ValueError(f"objective_targets[{key!r}] = {value!r} is out of range "
+                             "(expected 0 < target <= 100, or <= 1 on the 0-1 scale)")
+        norm_key = key.strip().upper()
+        if norm_key in out:
+            raise ValueError(f"objective_targets has duplicate key {key!r} (keys are case-insensitive)")
+        out[norm_key] = target
+    return out or None
+
+
+def falcon_market_targets(pipeline_project_ids, tables: dict | None = None, as_of=None) -> dict:
+    """{market: target} from falcon_targets for the projects' max-bills: metric_type quality
+    (the query filters it), Placeholder rows dropped, market-level before agent-level,
+    active before inactive, then the most recent week starting on/before `as_of` (today)."""
+    t = tables or load_tables()
+    targets, qm = t["targets"], t["queue_market"]
+    if targets.empty or qm.empty:
+        return {}
+    pmap = load_project_map()
+    sgs, names = set(), set()
+    for pid in pipeline_project_ids:
+        ident = pmap.get(norm_id(pid))
+        if ident is not None:
+            sgs |= ident.staffing_groups
+            names |= ident.maxbill_project_names
+    if not sgs and not names:
+        return {}
+    mb = qm[qm["staffing_group"].map(_norm_name).isin(sgs) | qm["maxbill_project_name"].map(_norm_name).isin(names)]
+    mb = mb[["max_bill_id", "market"]].dropna().drop_duplicates()
+    mb["market"] = mb["market"].map(norm_market)
+    df = targets.merge(mb, on="max_bill_id", how="inner")
+    if df.empty:
+        return {}
+    df = df[df["target_type"].fillna("").str.strip().str.lower() != "placeholder"].copy()
+    df["value"] = df["target_value"].map(normalise_target)
+    df = df[df["value"].notna() & (df["value"] > 0)]
+    as_of = pd.Timestamp(as_of or datetime.now().date())
+    df["week"] = pd.to_datetime(df["target_week_starting_date"], errors="coerce")
+    df = df[df["week"].isna() | (df["week"] <= as_of)]
+    if df.empty:
+        return {}
+    df["level_rank"] = df["target_level"].fillna("").str.strip().str.lower().map(_TARGET_LEVEL_RANK).fillna(9)
+    df["active_rank"] = (df["is_active"].fillna("").str.strip().str.lower() != "true").astype(int)
+    df["created"] = pd.to_datetime(df["created_date_utc"], errors="coerce")
+    df = df.sort_values(["market", "level_rank", "active_rank", "week", "created"],
+                        ascending=[True, True, True, False, False], na_position="last")
+    return dict(df.groupby("market")["value"].first())
+
+
+def mercury_backup_targets(pipeline_project_ids, tables: dict | None = None) -> dict:
+    t = tables or load_tables()
+    mt = t["mercury_targets"]
+    if mt.empty:
+        return {}
+    mids = {mercury_of(p) for p in pipeline_project_ids}
+    sub = mt[mt["mercury_project_id"].isin(mids)]
+    out = {}
+    for market, target in zip(sub["market"].map(norm_market), sub["target"].map(normalise_target)):
+        if market and target is not None:
+            out[market] = max(out.get(market, 0.0), target)
+    return out
+
+
+def lookup_market_targets(pipeline_project_ids, objective_targets=None, markets=(), tables=None) -> tuple:
+    """Per-market quality targets: Falcon -> DSL `objective_targets` (explicit market, then
+    "*") -> frozen Mercury backup. Returns ({market: target}, {market: source}).
+    `markets` are extra markets to cover (e.g. those present in the data), so the DSL "*"
+    default reaches markets no other source knows about."""
+    if isinstance(pipeline_project_ids, str):
+        pipeline_project_ids = [pipeline_project_ids]
+    falcon = falcon_market_targets(pipeline_project_ids, tables)
+    dsl = normalize_objective_targets(objective_targets) or {}
+    mercury = mercury_backup_targets(pipeline_project_ids, tables)
+    universe = {m for m in (set(falcon) | set(mercury) | {k for k in dsl if k != OBJECTIVE_TARGETS_DEFAULT_KEY}
+                            | {norm_market(x) for x in markets}) if m and m != UNMAPPED}
+    targets, sources = {}, {}
+    for m in sorted(universe):
+        if m in falcon:
+            targets[m], sources[m] = falcon[m], "falcon"
+        elif m in dsl:
+            targets[m], sources[m] = dsl[m], "dsl"
+        elif OBJECTIVE_TARGETS_DEFAULT_KEY in dsl:
+            targets[m], sources[m] = dsl[OBJECTIVE_TARGETS_DEFAULT_KEY], "dsl_default"
+        elif m in mercury:
+            targets[m], sources[m] = mercury[m], "mercury_backup"
+    return targets, sources
+
+
+def target_map_df(pipeline_project_ids, objective_targets=None, markets=()) -> pd.DataFrame:
+    """DuckDB `target_map` view for the QL runner: (market, target, target_source)."""
+    targets, sources = lookup_market_targets(pipeline_project_ids, objective_targets, markets)
+    return pd.DataFrame({"market": list(targets), "target": [targets[m] for m in targets],
+                         "target_source": [sources[m] for m in targets]},
+                        columns=["market", "target", "target_source"]).astype(
+        {"market": "string", "target": "float64", "target_source": "string"})
+
+
+def build_mercury_target_backup(backup_dir) -> int:
+    """One-shot: Mercury Quality targets (per objective) of a utils/mercury_backup.py snapshot
+    -> per (mercury project, market), written to the durable cache folder. When several
+    objectives share a market the live-est objective wins (Open > Paused > Hidden > Draft >
+    Closed), then the highest target."""
+    d = Path(backup_dir) / "derived"
+    tg = pd.read_csv(d / "objective_cache_objective_target.csv", dtype=str)
+    mo = pd.read_csv(d / "objective_cache_market_objective.csv", dtype=str)
+    df = tg.merge(mo[["project_objective_id", "market", "po_status"]], on="project_objective_id", how="inner")
+    df["target"] = df["target"].map(normalise_target)
+    df["market"] = df["market"].map(norm_market)
+    df["rank"] = df["po_status"].fillna("").str.strip().str.lower().map(_PO_STATUS_RANK).fillna(9)
+    df = df[df["target"].notna() & df["market"].notna()]
+    df = (df.sort_values(["mercury_project_id", "market", "rank", "target"], ascending=[True, True, True, False])
+            .drop_duplicates(["mercury_project_id", "market"]))
+    out = df[["mercury_project_id", "market", "target", "project_objective_id", "po_status"]]
+    DURABLE_DIR.mkdir(parents=True, exist_ok=True)
+    out.to_csv(DURABLE_DIR / MERCURY_TARGETS_FILE, index=False)
+    LOCAL_DIR.mkdir(parents=True, exist_ok=True)
+    out.to_csv(LOCAL_DIR / MERCURY_TARGETS_FILE, index=False)
+    _reset_memory()
+    return len(out)
+
+
+# ── Transform-time freezing ─────────────────────────────────────────────────
+
+def resolution_detail(resolver: FalconMarketResolver, resolved: dict) -> list:
+    """One traceability entry per distinct (rater, queue_id, queue_name, signal) resolved."""
+    out = []
+    for (rater, qid, qname, sig), (market, rule) in resolved.items():
+        entry = resolver.rater_detail(rater)
+        out.append({
+            "rater_id": norm_id(rater), "rating_queue_id": norm_id(qid), "rating_queue_name": qname,
+            "market_signal": None if sig is None or (not isinstance(sig, str) and pd.isna(sig)) else sig,
+            "market": market, "rule": rule,
+            "roster_markets": sorted(entry.markets) if entry else [],
+        })
+    return out
