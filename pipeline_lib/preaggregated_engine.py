@@ -534,13 +534,20 @@ def process_preaggregated_item(item, project_metadata):
                 # for the week (e.g. the Friday-dated rolling last-7-days export).
                 matches = matches[-1:]
             daily_dfs = []
+            files_read = []
             for match in matches:
                 try:
                     daily_dfs.append(pu.load_df_from_filepath(match, sheet_name=sheet_name))
+                    files_read.append(os.path.basename(match))
                 except Exception as e:
                     logger.warning(f"Could not load preaggregated source file {match}: {e}")
+            # files_read is what the item ACTUALLY consumed - the report shows it because
+            # the queue item's own (triggering) file is irrelevant here: every item of a
+            # project-week re-globs the folder, and with file_select="latest" the trigger
+            # is usually not even among the files read.
             combined_by_pattern[cache_key] = (
-                pd.concat(daily_dfs, ignore_index=True) if daily_dfs else pd.DataFrame()
+                pd.concat(daily_dfs, ignore_index=True) if daily_dfs else pd.DataFrame(),
+                files_read,
             )
         return combined_by_pattern[cache_key]
 
@@ -571,10 +578,11 @@ def process_preaggregated_item(item, project_metadata):
                     f"{project_id} - the only supported value is 'latest'"
                 )
 
-            combined_df = get_combined_df(file_pattern, file_select)
+            combined_df, files_read = get_combined_df(file_pattern, file_select)
             grain_stats[level] = {
                 "file_pattern": file_pattern,
                 "file_select": file_select,
+                "files_read": files_read,
                 "rows_read": int(len(combined_df)),
             }
             if combined_df.empty:
@@ -670,6 +678,9 @@ def process_preaggregated_item(item, project_metadata):
     process_item_dict["transform_info"] = {
         "project_id": project_id,
         "project_name": project_metadata.get("project_name"),
+        # Also on success (it used to be attached on the failure paths only), so the
+        # report always names the source files each grain actually read.
+        "etl": {"preaggregated_grains": grain_stats},
     }
     _attach_resolution_detail(process_item_dict["transform_info"], resolver, resolution, market_resolution)
     if exclusion_report:

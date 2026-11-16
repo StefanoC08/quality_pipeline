@@ -152,7 +152,7 @@ def _build_diagnosis(ingestion_result, transform_error, rows_in, rows_out, drops
     elif not ingestion_result and transform_error == "no_preaggregated_output":
         notes.append(
             "(!!) None of the configured PREAGGREGATED source grains produced a table.\n"
-            "     See TRANSFORMER STATS > preaggregated_grains for the file pattern, rows\n"
+            "     See PREAGGREGATED SOURCE FILES for the file pattern, files and rows\n"
             "     read, and whether the source was missing or the report was empty."
         )
 
@@ -288,6 +288,37 @@ def _format_exclusion(exclusion):
     return text
 
 
+def _format_preaggregated_grains(grains, rawfile):
+    """The PREAGGREGATED SOURCE FILES report section: per declared grain, the files the
+    engine actually read. A PREAGGREGATED item re-globs its week folder, so the queue
+    item's own file (the report's `File`) only TRIGGERED the run - with
+    file_select="latest" it is usually not even read."""
+    text = ""
+    read_anywhere = set()
+    for level, info in grains.items():
+        info = info or {}
+        select = info.get("file_select") or "all (concatenated)"
+        text += f"{level}\n"
+        text += f"  Pattern      : {info.get('file_pattern')}  [select: {select}]\n"
+        files = info.get("files_read") or []
+        read_anywhere.update(files)
+        if files:
+            for name in files:
+                text += f"  File read    : {name}\n"
+        else:
+            text += "  File read    : none\n"
+        text += f"  Rows read    : {_fmt_count(info.get('rows_read', 'unknown'))}"
+        if info.get("rows_out") is not None:
+            text += f" | rows out: {_fmt_count(info['rows_out'])}"
+        text += f" | result: {info.get('result', 'unknown')}\n"
+        if info.get("error"):
+            text += f"  Error        : {_fmt_value(info['error'])}\n"
+    if rawfile not in read_anywhere:
+        text += (f"(i) The triggering file {rawfile} was not read by any grain: the\n"
+                 f"    tables above come from the files listed, not from it.\n")
+    return text
+
+
 def _exclusion_summary(exclusion):
     """One-line answer to "was a rater exclusion list provided?" for the report header."""
     if exclusion is None:
@@ -392,7 +423,10 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
     text += "\n"
     text += f"Base           : {project_metadata.get('project_base', 'unknown')}\n"
     text += f"Methodology    : {project_metadata.get('project_methodology', 'unknown')}\n"
-    text += f"Exclusion file : {_exclusion_summary(log.get('rater_exclusion'))}\n"
+    if log.get("deduplicated_by_item"):
+        text += f"Exclusion file : see the report of item {log['deduplicated_by_item']}\n"
+    else:
+        text += f"Exclusion file : {_exclusion_summary(log.get('rater_exclusion'))}\n"
 
     # --- Result ---
     text += _section("RESULT")
@@ -422,7 +456,22 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
     # _fmt_value's 280-char truncation here or, unbounded, bloat this narrative report
     # into the kind of oversized field that used to break the queue CSV when opened in
     # Excel - the reason it, and this whole report, are files on disk and not CSV columns.
-    shown = set(FUNNEL_KEYS) | set(drops) | {"etl_module", "objective_resolution_detail"}
+    # Deduplicated PREAGGREGATED item (see transform_enqueued_items): nothing was read or
+    # written for it - say which item of the same run did the work.
+    if log.get("deduplicated_by_item"):
+        text += _section("NOT RE-PROCESSED")
+        text += (f"Project-week {project_id} / {data_week} was already processed in this run\n"
+                 f"by queue item {log['deduplicated_by_item']} (file {log.get('deduplicated_by_file')}).\n"
+                 f"A PREAGGREGATED item re-reads the whole week folder, so processing this\n"
+                 f"item again would only rewrite the same QL tables - see that item's report.\n")
+
+    # PREAGGREGATED: the files each grain actually read (own section - it used to be a
+    # truncated one-liner under TRANSFORMER STATS).
+    if etl_log.get("preaggregated_grains"):
+        text += _section("PREAGGREGATED SOURCE FILES")
+        text += _format_preaggregated_grains(etl_log["preaggregated_grains"], rawfile)
+
+    shown = set(FUNNEL_KEYS) | set(drops) | {"etl_module", "objective_resolution_detail", "preaggregated_grains"}
     remaining = {k: v for k, v in etl_log.items() if k not in shown}
     if remaining:
         text += _section("TRANSFORMER STATS")
@@ -963,6 +1012,25 @@ def process_item(item):
     return result, process_item_dict
 
 
+def _preaggregated_week_key(item):
+    """(project_id, week) for a PREAGGREGATED queue item, None for anything else (or when
+    the key can't be determined - process_item() then reports the problem as usual)."""
+    try:
+        project_metadata = pu.get_project_metadata(item["project_id"], project_list_df)
+        if not isinstance(project_metadata, dict):
+            return None
+        module = (project_metadata.get("project_config") or {}).get("module")
+        if module not in ("PREAGGREGATED", "AGGREGATE"):
+            return None
+        week = pd.to_datetime(item["data_week"], errors="coerce")
+        if pd.isna(week):
+            return None
+        return item["project_id"], week.strftime("%Y-%m-%d")
+    except Exception:
+        logger.exception("Could not determine the PREAGGREGATED week key of item %s", item.get("item_id"))
+        return None
+
+
 def transform_enqueued_items():
     total_enqueued = transformation_queue.count(status="enqueued")
     print(f"[INFO] Transforming enqueued files ({total_enqueued} files)")
@@ -973,7 +1041,15 @@ def transform_enqueued_items():
 
     success_count = 0
     failed_count = 0
+    deduplicated_count = 0
     queue_write_failures = 0
+    # PREAGGREGATED items re-glob their whole week folder: whichever file triggered them,
+    # every item of the same project-week produces the same QL tables. Process each
+    # project-week once per run; later items of it are marked transformed with a pointer
+    # to the item that did the work. Local to this run on purpose (nothing persisted) -
+    # a later run that enqueues a new file re-processes the week from scratch. Only
+    # successes are recorded, so a failed item lets the next one of the week retry.
+    preaggregated_done = {}   # (project_id, week) -> (item_id, filename, content_weeks)
 
     for i in range(total_enqueued):
         enqueued_item = transformation_queue.pop()
@@ -984,6 +1060,49 @@ def transform_enqueued_items():
         logger.debug(f"[{i+1}/{total_enqueued}] Processing Item ID {enqueued_item_id}: {enqueued_item}")
 
         print(f"[{i+1}/{total_enqueued}] Processing ItemID {enqueued_item_id} | {enqueued_item['project_id']} | {enqueued_item['project_name']} | WE {enqueued_item['data_week']}")
+
+        preagg_key = _preaggregated_week_key(enqueued_item)
+        if preagg_key in preaggregated_done:
+            done_item_id, done_filename, done_content_weeks = preaggregated_done[preagg_key]
+            deduplicated_count += 1
+            logger.info(
+                "Item %s (%s, week %s, file %s) not re-processed: project-week already "
+                "transformed in this run by item %s (file %s)",
+                enqueued_item_id, preagg_key[0], preagg_key[1], enqueued_item.get("filename"),
+                done_item_id, done_filename,
+            )
+            transform_info = {
+                "project_id": preagg_key[0],
+                "deduplicated_by_item": done_item_id,
+                "deduplicated_by_file": done_filename,
+            }
+            try:
+                generate_report(
+                    folder=pu.get_week_folder(pd.to_datetime(enqueued_item["data_week"]),
+                                              enqueued_item["project_id"], RAWDATA_BASE_DIR)["path"],
+                    rawfile=enqueued_item["filename"],
+                    ingestion_result=True,
+                    project_id=enqueued_item["project_id"],
+                    data_week=enqueued_item["data_week"],
+                    project_metadata=pu.get_project_metadata(enqueued_item["project_id"], project_list_df),
+                    log=transform_info,
+                )
+            except Exception:
+                logger.exception("Could not write the report of deduplicated item %s", enqueued_item_id)
+            try:
+                transformation_queue.complete_transform(enqueued_item_id, "transformed", {
+                    "output_filenames": json.dumps([]),
+                    "content_weeks": json.dumps(done_content_weeks),
+                    "transform_info": json.dumps(transform_info),
+                    "ql_sync": "aggregate",
+                })
+            except Exception:
+                queue_write_failures += 1
+                logger.exception(
+                    "Failed to record deduplicated result for item %s in the transformation queue",
+                    enqueued_item_id,
+                )
+            continue
 
         # START PROCESSING ENQUEUED ITEM
         # Per-item fault isolation: an exception escaping process_item() must never leave
@@ -1024,6 +1143,8 @@ def transform_enqueued_items():
         if result:
             transform_result = "transformed"
             success_count += 1
+            if preagg_key is not None:
+                preaggregated_done[preagg_key] = (enqueued_item_id, enqueued_item.get("filename"), content_weeks)
             logger.info(f"Processed and saved: {output_filenames} - Content Weeks: {content_weeks}")
         else:
             transform_result = "failed"
@@ -1066,8 +1187,10 @@ def transform_enqueued_items():
         # END PROCESSING ENQUEUED ITEM
 
     summary = (
-        f"Transformation complete: {success_count + failed_count}/{total_enqueued} items processed "
+        f"Transformation complete: {success_count + failed_count + deduplicated_count}/{total_enqueued} items processed "
         f"- {success_count} transformed, {failed_count} failed"
+        + (f", {deduplicated_count} PREAGGREGATED item(s) not re-processed (project-week already "
+           f"transformed in this run)" if deduplicated_count else "")
         + (f", {queue_write_failures} queue update(s) failed" if queue_write_failures else "")
     )
     print(f"[INFO] {summary}")

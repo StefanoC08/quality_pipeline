@@ -484,6 +484,16 @@ traceback before re-raising (exit code stays non-zero for the scheduler), and in
 so even errors outside `main()` land in `Pipeline_State/logs/pipeline.log`. Console `print`s are
 invisible on the scheduled runner: anything an operator must see goes through `logger`.
 
+**PREAGGREGATED items run once per project-week per run (2026-11)**: every raw file is its own
+queue item, but a PREAGGREGATED item ignores its triggering file and re-globs the whole week folder
+(with `file_select: "latest"` the trigger is usually not even read — e.g. Churchill Structured's 7
+daily `rater_stats_last_7_days_*` files). `transform_enqueued_items()` keeps a run-local
+`preaggregated_done` dict: the first successful item of a (project, week) does the work, later ones
+are marked `transformed` with `transform_info.deduplicated_by_item` and a short "NOT RE-PROCESSED"
+report; a failed item is not recorded, so the next one of the week retries. Nothing is persisted. The
+report's `PREAGGREGATED SOURCE FILES` section lists, per grain, the files actually read
+(`preaggregated_grains[<level>].files_read`).
+
 **Weekly rater exclusion file (FOB-551, `pipeline_lib/rater_exclusion.py`)**: an optional
 `_exclusion.csv`/`.xlsx` (`^_?exclusion[^.]*\.(csv|xlsx)$`, any project) in a raw week folder lists
 rater IDs (SRT numeric or UUID) to drop from that week. Never raw data (skipped before `files_filter`
