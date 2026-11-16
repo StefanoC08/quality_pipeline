@@ -787,24 +787,25 @@ Used for projects that receive **no granular data** — only metrics already pre
 
 ```json
 {
-  "files_filter":  { "contains": "structured_description_appen", "ends_with": ".csv" },
-  "dataset_type":  "CVS",
+  "files_filter":  { "contains": ["structured_description", "last_7_days"], "ends_with": ".csv" },
+  "dataset_type":  "ANY",
   "module":        "PREAGGREGATED",
   "module_config": {
     "source_grains": {
-      "contributor": {
-        "file_pattern": "structured_description_appen_rater_stats_prod_daily_*.csv"
-      },
-      "project": {
-        "file_pattern": "structured_description_appen_overall_stats_prod_weekly_*.csv"
-      }
+      "contributor":       { "file_pattern": "annotation_structured_description_rater_stats_last_7_days_2*.csv", "file_select": "latest" },
+      "contributor_label": { "file_pattern": "annotation_structured_description_rater_stats_last_7_days_2*.csv", "file_select": "latest" },
+      "project":           { "file_pattern": "annotation_structured_description_rater_stats_last_7_days_2*.csv", "file_select": "latest" },
+      "project_label":     { "file_pattern": "annotation_structured_description_rater_stats_last_7_days_2*.csv", "file_select": "latest" }
     }
   }
 }
 ```
-(This is the shape of the real Churchill project — `mod_a01Hs00001q1a2WIAQ-0_ChurchillStructured.py` —
-which declares a per-rater daily grain and the already-reviews-weighted weekly project total; see that
-module for the worked implementation.)
+(This is the shape of the real Churchill Structured Description project —
+`mod_a01Hs00001q1a2WIAQ-0_ChurchillStructured.py` — every grain read from the single latest rolling
+7-day audit file: per-rater rows for `contributor`/`contributor_label`, the file's `all` row verbatim
+for `project`/`project_label`. Objective/workflow are cascaded by the engine; the module's
+`PROJECT_MEASURES_VERBATIM` opt-in (a module attribute, not a DSL key) then copies the declared
+project figures onto them — see CLAUDE.md. See that module for the worked implementation.)
 
 | Key | Required | Description |
 |---|---|---|

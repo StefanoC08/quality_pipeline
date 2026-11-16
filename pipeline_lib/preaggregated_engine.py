@@ -78,6 +78,14 @@ Churchill modules (mod_a01Hs00001q1a2{uIAA,VIAQ,WIAQ}-0_*) claim "objective"/"wo
 and delegate straight to `rollup_with_job_fallback()` below - see that function's
 docstring for why base-"multi" projects with job-grain-only sources need it.
 
+PROJECT_MEASURES_VERBATIM protocol (2026-11): a module MAY also expose a module-level
+``PROJECT_MEASURES_VERBATIM`` set (among objective/workflow/objective_label/
+workflow_label). After the cascade, those levels keep the rollup's identity,
+contributors_active and target panel, but their measures are replaced by the module's
+declared project / project_label figures - for single-market sources whose project-wide
+number is the client's own and the per-rater rollup can't reproduce it. See
+_overlay_project_measures(). Current opt-ins: the three Churchill modules.
+
 `_rollup()` mirrors the shared shape of pipeline_lib/sql/levels/level_contributor.sql /
 level_objective.sql / level_workflow.sql / level_project.sql in Python: additive
 counters are summed (min_count=1, so an all-NULL group stays NULL rather than becoming
@@ -126,6 +134,17 @@ logger = logging.getLogger(__name__)
 
 # Name of the opt-in module attribute described in the module docstring above.
 CASCADE_LEVELS_HANDLED_ATTR = "CASCADE_LEVELS_HANDLED"
+
+# PROJECT_MEASURES_VERBATIM opt-in (2026-11, see _overlay_project_measures): a module-level
+# set of levels (among objective/workflow/objective_label/workflow_label) whose measures
+# are replaced by the declared project/project_label figures after the cascade.
+PROJECT_MEASURES_VERBATIM_ATTR = "PROJECT_MEASURES_VERBATIM"
+VERBATIM_MEASURE_COLUMNS = (
+    "jobs_distinct", "labels_total", "labels_correct", "tp", "fp", "tn", "fn",
+    "labels_exact", "labels_relative", "weight_total", "weight_correct",
+    "jobs_total", "jobs_correct",
+    "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
+)
 
 # Counters that are always safe to SUM across a rollup - the raw numerator/denominator
 # pairs the metric panel is recomputed from (mirrors the fact_*.sql column set, present
@@ -830,6 +849,13 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
                 project_id, data_week_str, made,
             )
 
+    # Opt-in "project measures verbatim" overlay (2026-11) - BEFORE the stream
+    # derivation below, so ql-stream/ql-stream-label (verbatim copies of objective/
+    # objective_label) inherit it. See _overlay_project_measures().
+    verbatim_levels = getattr(report_module, PROJECT_MEASURES_VERBATIM_ATTR, frozenset())
+    if verbatim_levels:
+        _overlay_project_measures(ladder, origins, declared, verbatim_levels, project_id, data_week_str)
+
     # Degenerate "stream" (2026-09): every project carries a ql-stream table. A module
     # that knows its rating queues declares "stream" itself (handled in the loop above);
     # otherwise the table is the queue-less cut of the produced "objective" rows - one
@@ -894,6 +920,78 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
             ladder["project"] = project_df
 
     return ladder, origins
+
+
+def _overlay_project_measures(ladder, origins, declared, levels, project_id, data_week_str):
+    """PROJECT_MEASURES_VERBATIM opt-in (2026-11): copy the measures (counters + metric
+    panel, VERBATIM_MEASURE_COLUMNS) of the module's DECLARED "project" / "project_label"
+    row(s) onto the already-built objective / workflow (label twins: per label) rows.
+
+    For single-market PREAGGREGATED sources whose project-wide figure is the client's
+    own number (the Churchill files) while objective/workflow are rolled up from the
+    per-rater rows - which never reproduces it exactly (reconstructed per-rater
+    counters, double-review instances, rounding). Everything else on the row is kept
+    from the rollup: identity, contributors_active, the target panel (objective target,
+    raters_above_target/raters_evaluated/pct from the per-rater is_above_target), so
+    the declared-project backfill of the target panel from workflow keeps working.
+
+    Applied only where the copy is the same population as the project row: never when
+    the project has sibling segments (the project row would span all of them); an
+    objective grain only when it has exactly one objective (otherwise that level keeps
+    its rollup, logged). Mutates ladder/origins in place; overlaid levels get
+    data_origin "preaggregated" (their measures are source figures, not a rollup)."""
+    from pipeline_lib.ql_sync import sibling_project_ids  # lazy: keep ql_sync off the import path
+    if len(sibling_project_ids(project_id)) > 1:
+        logger.warning(
+            "Project %s week %s: %s set but the project has sibling segments - the "
+            "project row spans all of them, overlay skipped", project_id, data_week_str,
+            PROJECT_MEASURES_VERBATIM_ATTR,
+        )
+        return
+
+    for level in levels:
+        if level not in ladder:
+            continue
+        is_label = level in cfg.QL_LABEL_LEVELS
+        source = declared.get("project_label" if is_label else "project")
+        if source is None or source.empty:
+            logger.warning("Project %s week %s: no declared %s row - '%s' keeps its rollup",
+                           project_id, data_week_str, "project_label" if is_label else "project", level)
+            continue
+        target = ladder[level].copy()
+        if level.startswith("objective"):
+            objectives = target["project_objective_id"].unique()
+            if len(objectives) != 1:
+                logger.warning(
+                    "Project %s week %s: '%s' spans %d objectives %s - the project figures "
+                    "can't be attributed to one, keeping the rollup", project_id,
+                    data_week_str, level, len(objectives), list(objectives),
+                )
+                continue
+        columns = [c for c in VERBATIM_MEASURE_COLUMNS if c in target.columns and c in source.columns]
+        if is_label:
+            # jobs_* stay NULL on the label ladder whatever the source carries.
+            columns = [c for c in columns if c not in LABEL_LADDER_NULL_COLUMNS]
+            by_label = source.drop_duplicates("label", keep="last").set_index("label")
+            missing = sorted(set(target["label"].dropna()) - set(by_label.index))
+            if missing:
+                logger.warning("Project %s week %s: label(s) %s absent from project_label - "
+                               "'%s' keeps the rollup for them", project_id, data_week_str, missing, level)
+            hit = target["label"].isin(by_label.index)
+            for col in columns:
+                mapped = pd.to_numeric(target["label"].map(by_label[col]), errors="coerce")
+                target[col] = mapped.where(hit, pd.to_numeric(target[col], errors="coerce"))
+        else:
+            if len(target) != 1:
+                continue
+            row = source.iloc[-1]
+            for col in columns:
+                target[col] = pd.to_numeric(pd.Series([row[col]] * len(target), index=target.index),
+                                            errors="coerce")
+        ladder[level] = target
+        origins[level] = "preaggregated"
+        logger.info("Project %s week %s: '%s' measures taken verbatim from the declared project grain",
+                    project_id, data_week_str, level)
 
 
 def _first_notna(series):

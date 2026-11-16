@@ -48,8 +48,17 @@ SCORES (base "audit", so the shared rule is COALESCE(score_job, score_label)):
     "Count: all correct", so score == accuracy == the rater's own "Fraction: all
     correct" VERBATIM - the same Effectiveness Score metric the project level reports.
     "Count: with audit" is carried as jobs_distinct (distinct audited jobs).
-  - ql-objective / ql-workflow: engine-generic rollup (no CASCADE_LEVELS_HANDLED
-    anymore): pooled jobs_correct/jobs_total, i.e. the pooled all-correct rate.
+  - ql-objective / ql-workflow (+ their label twins): the engine's generic rollup of
+    the contributor rows, then (2026-11, PROJECT_MEASURES_VERBATIM below) their
+    measures are replaced by the declared ql-project / ql-project-label figures, i.e.
+    the "all" row VERBATIM - single market, so the project-wide client numbers ARE the
+    market's and the segment's. The pooled per-rater rollup alone differed by a few
+    thousandths: the per-rater implied denominators round(Count/Fraction) are only
+    approximate (the client's Fraction is not always Count/denominator - WE 2026.11.06:
+    6 raters on main_description, 17 on additional_description, and the "all" row
+    itself). Identity, contributors_active and the target panel stay from the rollup.
+    An objective grain spanning >1 objective keeps the rollup (engine-side check).
+    ql-stream / ql-stream-label copy objective / objective_label, so they follow.
   - ql-project: the "all" row VERBATIM (FOB-572 continuity): score == accuracy ==
     "Fraction: all correct". contributors_active is now real (count of numeric-ID rows
     with audited jobs). The target panel stays NA here - build_ladder() backfills it
@@ -57,13 +66,10 @@ SCORES (base "audit", so the shared rule is COALESCE(score_job, score_label)):
   - label ladder (THE primary deliverable of this project - per-label scores are what
     gets reported): ql-contributor-label and ql-project-label are declared, one row per
     (rater|project, label) with score == accuracy == the Fraction VERBATIM;
-    ql-objective-label / ql-workflow-label come from the engine's generic label-chain
-    rollup, which pools weight_correct/weight_total - exactly the implied-denominator
-    methodology, label by label (weight_* == labels_* on every row we emit). The label
-    rule makes jobs_* NULL at every label level for every base, so the "audit" base
-    switch does not disturb this chain. ql-project-label (verbatim fractions) may
-    differ by a few thousandths from the pooled ql-workflow-label - same accepted
-    pattern as ql-project vs ql-workflow.
+    ql-objective-label / ql-workflow-label carry the "all" row's per-label Fractions
+    verbatim too (see above), so they equal ql-project-label. weight_* == labels_* on
+    every row we emit. The label rule makes jobs_* NULL at every label level for every
+    base, so the "audit" base switch does not disturb this chain.
 
 Other inherent limits of this source: no job ids (jobs_distinct at label grain stays
 NA), no confusion matrix (tp/fp/tn/fn, labels_exact/labels_relative, precision/recall/
@@ -80,6 +86,11 @@ import pandas as pd
 
 import pipeline_lib.lookups.objective_cache as objective_cache
 import pipeline_lib.preaggregated_engine as preaggregated_engine
+
+# Engine opt-in (preaggregated_engine._overlay_project_measures): after the cascade, the
+# measures of these levels are the declared project / project_label figures - the
+# file's "all" row - instead of the per-rater rollup. Single-market project.
+PROJECT_MEASURES_VERBATIM = frozenset({"objective", "workflow", "objective_label", "workflow_label"})
 
 AUDIT_ANNOTATOR_ID_COLUMN = "Annotator ID"
 AUDIT_ALL_ROW_ID = "all"
@@ -511,6 +522,6 @@ def generate_report(level, combined_df, weekdatestr, project_metadata):
         f"PREAGGREGATED level '{level}' is not produced by this module for "
         f"{project_metadata.get('project_id')}; only 'contributor'/'project' and their "
         "label twins 'contributor_label'/'project_label' are source grains here - "
-        "'objective'/'workflow' and 'objective_label'/'workflow_label' are derived by "
-        "the engine's generic rollup (base 'audit': pooled COALESCE(job, label) score)."
+        "'objective'/'workflow' and their label twins are the engine's rollup, with the "
+        "'all' row's measures overlaid (PROJECT_MEASURES_VERBATIM)."
     )

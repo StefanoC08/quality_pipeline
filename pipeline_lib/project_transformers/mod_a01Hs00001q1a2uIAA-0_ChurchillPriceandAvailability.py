@@ -61,6 +61,15 @@ import pipeline_lib.preaggregated_engine as preaggregated_engine
 # already-produced ladder DataFrame for these levels, not raw source data.
 CASCADE_LEVELS_HANDLED = frozenset({"objective", "workflow"})
 
+# Engine opt-in (preaggregated_engine._overlay_project_measures, 2026-11): after the
+# cascade, the measures of these levels are the declared project / project_label figures
+# - the client's WEEKLY overall_stats total - instead of the rollup of the daily per-rater
+# rows, which never reproduces it (double-review instances counted per rater, rates
+# reconstructed into integer counters). Single-market project, so the project total IS
+# the market's and the segment's; identity, contributors_active and the target panel
+# stay from the rollup, and an objective grain spanning >1 objective keeps the rollup.
+PROJECT_MEASURES_VERBATIM = frozenset({"objective", "workflow", "objective_label", "workflow_label"})
+
 # Shared between overall_stats (project grain) and rater_stats (contributor grain).
 QUESTION_AGREEMENT_COLUMNS = [
     "question_availability_agreement",
