@@ -57,7 +57,7 @@ Controls which files inside a week folder are considered valid raw data for the 
 |---|---|---|---|
 | `begins_with` | No | string | Filename must start with this literal string |
 | `contains` | No | string or array of strings | Filename must contain all listed substrings (in order) |
-| `ends_with` | No | string | Filename must end with this literal string |
+| `ends_with` | No | string or list of strings | Filename must end with this literal string; a list means "any of them" (e.g. `[".csv", ".xlsx"]` when a source switches export format - Murray, 2026-11) |
 | `match_case_insensitive` | No | boolean | When `true`, `begins_with`/`contains`/`ends_with` are all matched case-insensitively. Default `false` (unchanged case-sensitive behaviour). |
 
 The three parts are combined into a single regex: `^<begins_with>.*<contains[0]>.*<contains[1]>...*<ends_with>$`. Matching is case-sensitive unless `match_case_insensitive` is `true`.

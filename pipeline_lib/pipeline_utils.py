@@ -258,8 +258,15 @@ def extract_file_pattern(files_filter_dict):
     for item in contains:
         pattern += ".*" + re.escape(item)
 
-    # End pattern
-    if ends:
+    # End pattern: a string, or a list of alternatives (e.g. [".csv", ".xlsx"] when a
+    # source switches export format) - any of them may close the name.
+    if isinstance(ends, (list, tuple)):
+        ends = [e for e in ends if isinstance(e, str) and e]
+        if ends:
+            pattern += ".*(?:" + "|".join(re.escape(e) for e in ends) + ")$"
+        else:
+            pattern += ".*$"
+    elif ends:
         pattern += ".*" + re.escape(ends) + "$"
     else:
         pattern += ".*$"
