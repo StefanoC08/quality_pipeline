@@ -23,6 +23,16 @@ snapshot: older weeks mostly measure roster drift, not the procedure).
     python utils/falcon_staging_compare.py --weeks 1              # only the latest eval week
     python utils/falcon_staging_compare.py --since 2026-10-01     # explicit start (overrides --weeks)
     python utils/falcon_staging_compare.py --project a01TR00000fzBLhYAM-0 --project ...
+    python utils/falcon_staging_compare.py --market-signal \
+        "a01Hs00001ocUabIAE-0={\"column\": \"source.market\", \"mode\": \"source\"}"
+
+Market signal (DSL `market_signal`, pipeline_lib/market_signal.py): for a project that
+declares it - in its masterfile DSL, or via --market-signal (staging override, wins over
+the DSL) - the per-row signal is not in the eval parquet, so its keys are rebuilt from the
+RAW files of the same weeks by running the project's real transformer in memory (dispatcher
++ module, nothing written); the frozen production market is joined back from the eval on
+(week, rater). Small row-count differences vs the eval are expected (the rater exclusion
+file and min_instances_per_job run in process_file, not here).
 
 Nothing here writes to the eval/QL tables or the production cache.
 """
@@ -38,8 +48,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import duckdb
 import pandas as pd
 
+import json
+import re
+
 import pipeline_lib.config as cfg
+import pipeline_lib.pipeline_utils as pu
+from pipeline_lib import market_signal as ms
 from pipeline_lib.lookups import falcon_staging as fs
+from pipeline_lib.project_transformers.dispatcher import load_source_dataframe, process_dataframe
+
+_SKIP_FILE = re.compile(r"(_report_\d+\.txt$|_po-resolution_\d+\.jsonl$|^_?exclusion[^.]*\.(csv|xlsx)$)", re.I)
 
 
 def load_eval_keys(projects, since, weeks) -> pd.DataFrame:
@@ -84,11 +102,67 @@ def load_eval_keys(projects, since, weeks) -> pd.DataFrame:
     """).df()
 
 
-def resolve(keys: pd.DataFrame) -> pd.DataFrame:
-    markets, rules, roster, roster_active, qmk, qmatch = [], [], [], [], [], []
+def _raw_week(folder_name: str) -> str | None:
+    m = re.search(r"(\d{4})[.\-](\d{2})[.\-](\d{2})", folder_name)
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else None
+
+
+def load_signal_keys(pid: str, metadata: dict, spec: ms.MarketSignalSpec, weeks: list,
+                     eval_keys: pd.DataFrame) -> pd.DataFrame:
+    """Keys of one market_signal project rebuilt from its raw files (real transformer, in memory)."""
+    folders = glob.glob(os.path.join(cfg.RAWDATA_ROOT_PATH, f"{pid}_*"))
+    if not folders:
+        raise SystemExit(f"{pid}: raw folder not found under {cfg.RAWDATA_ROOT_PATH}")
+    pattern = re.compile(pu.extract_file_pattern(metadata["project_config"].get("files_filter", {})) or ".*")
+    parts = []
+    for wdir in sorted(glob.glob(os.path.join(folders[0], "*"))):
+        week = _raw_week(os.path.basename(wdir))
+        if week not in weeks:
+            continue
+        for f in sorted(os.listdir(wdir)):
+            if _SKIP_FILE.search(f) or not pattern.match(f):
+                continue
+            md = json.loads(json.dumps(metadata, default=str))
+            md["project_config"][ms.KEY] = {"column": spec.column, "mode": spec.mode, "aliases": spec.aliases}
+            mc = md["project_config"].setdefault("module_config", {})
+            mc["reporting_week"], mc["raw_file_path"] = week, os.path.join(wdir, f)
+            df = load_source_dataframe(os.path.join(wdir, f), md)
+            out, _ = process_dataframe(df, md)
+            if out is None or out.empty:
+                continue
+            for c in ("rating_queue_id", "rating_queue_name", ms.COLUMN):
+                if c not in out.columns:
+                    out[c] = pd.NA
+            g = (out.assign(rater_id=out["rater_id"].astype("string"))
+                    .groupby(["rater_id", "rating_queue_id", "rating_queue_name", ms.COLUMN], dropna=False)
+                    .size().rename("rows").reset_index())
+            g.insert(0, "week", week)
+            parts.append(g)
+            print(f"  {pid} {week} {f}: {len(out)} rows")
+    if not parts:
+        return pd.DataFrame()
+    keys = pd.concat(parts, ignore_index=True)
+    keys.insert(0, "pipeline_project_id", pid)
+    join = lambda v: "|".join(sorted(set(v.dropna())))
+    cur = (eval_keys[eval_keys["pipeline_project_id"] == pid]
+           .groupby(["week", "rater_id"])
+           .agg(current_market=("current_market", join), current_objective_name=("current_objective_name", join)))
+    keys = keys.merge(cur.reset_index(), on=["week", "rater_id"], how="left")
+    keys["current_market"] = keys["current_market"].replace("", pd.NA)
+    return keys
+
+
+def resolve(keys: pd.DataFrame, specs: dict) -> pd.DataFrame:
+    if ms.COLUMN not in keys.columns:
+        keys[ms.COLUMN] = pd.NA
+    markets, rules, roster, roster_active, qmk, qmatch, sigs = [], [], [], [], [], [], []
     for row in keys.itertuples(index=False):
         res = fs.get_resolver(row.pipeline_project_id)
-        m, rule = res.resolve(row.rater_id, row.rating_queue_id, row.rating_queue_name)
+        spec = specs.get(row.pipeline_project_id)
+        raw_sig = getattr(row, ms.COLUMN)
+        m, rule = res.resolve(row.rater_id, row.rating_queue_id, row.rating_queue_name,
+                              signal=raw_sig, spec=spec)
+        sigs.append(res.normalize_signal(raw_sig, spec) if spec else None)
         markets.append(m)
         rules.append(rule)
         entry = res.rater_detail(row.rater_id)
@@ -99,6 +173,7 @@ def resolve(keys: pd.DataFrame) -> pd.DataFrame:
         qmatch.append(how)
     out = keys.copy()
     out["current_market"] = out["current_market"].map(fs.norm_market).fillna(fs.UNMAPPED)
+    out["market_signal_norm"] = sigs
     out["falcon_market"] = markets
     out["falcon_rule"] = rules
     out["roster_markets"] = roster
@@ -162,6 +237,8 @@ def main():
     ap.add_argument("--since", help="only eval weeks >= YYYY-MM-DD (overrides --weeks)")
     ap.add_argument("--weeks", type=int, default=2, help="latest N eval weeks (default 2)")
     ap.add_argument("--out", help="output folder (default .cache/falcon_staging/compare_<ts>)")
+    ap.add_argument("--market-signal", action="append", default=[], metavar="PID=JSON",
+                    help="staging override of the DSL market_signal for one project (repeatable)")
     args = ap.parse_args()
 
     if args.refresh:
@@ -172,7 +249,28 @@ def main():
     print(f"Falcon staging cache refreshed at {man['refreshed_at']}: {man['rows']}")
 
     keys = load_eval_keys(set(args.project), args.since, max(1, args.weeks))
-    res = resolve(keys)
+
+    # market_signal specs: masterfile DSL, overridden by --market-signal
+    project_list = pu.load_project_info(cfg.PROJECT_INFO_FILE_PATH, active_only=False)
+    overrides = {}
+    for item in args.market_signal:
+        pid, _, js = item.partition("=")
+        overrides[pid.strip()] = ms.parse_spec({ms.KEY: json.loads(js)})
+    specs, metas = {}, {}
+    for pid in sorted(set(keys["pipeline_project_id"]) | set(overrides)):
+        md = pu.get_project_metadata(pid, project_list)
+        spec = overrides.get(pid) or (ms.parse_spec(md["project_config"]) if md else None)
+        if spec is not None:
+            if md is None:
+                raise SystemExit(f"{pid}: market_signal declared but the project is not in the masterfile")
+            specs[pid], metas[pid] = spec, md
+    if specs:
+        weeks = sorted(set(keys["week"].dropna()))
+        print("market_signal projects:", {p: (sp.column, sp.mode) for p, sp in specs.items()}, "- rebuilding keys from raw")
+        rebuilt = [load_signal_keys(p, metas[p], specs[p], weeks, keys) for p in specs]
+        keys = pd.concat([keys[~keys["pipeline_project_id"].isin(specs)]] + [r for r in rebuilt if not r.empty],
+                         ignore_index=True)
+    res = resolve(keys, specs)
     out = Path(args.out) if args.out else fs.CACHE_DIR / f"compare_{datetime.now():%Y%m%d_%H%M%S}"
     out.mkdir(parents=True, exist_ok=True)
 
@@ -181,7 +279,7 @@ def main():
     (res.groupby(["pipeline_project_id", "falcon_rule"])["rows"].sum().unstack(fill_value=0)
         .reset_index().to_csv(out / "rules_by_project.csv", index=False))
     detail_cols = ["pipeline_project_id", "week", "rater_id", "rating_queue_id", "rating_queue_name",
-                   "current_market", "current_objective_name", "falcon_market", "falcon_rule",
+                   ms.COLUMN, "market_signal_norm", "current_market", "current_objective_name", "falcon_market", "falcon_rule",
                    "roster_markets", "roster_active_markets", "queue_markets", "queue_match", "rows"]
     for name, outcome in (("disagreements", "disagree"), ("falcon_unmapped", "falcon_unmapped"),
                           ("falcon_only", "falcon_only")):

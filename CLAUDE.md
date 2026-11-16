@@ -416,7 +416,15 @@ staffing group / name fallback), compared against the frozen eval `market` by
 `utils/falcon_staging_compare.py` (`--refresh` pulls from Mode; output in `.cache/falcon_staging/`).
 It is deliberately NOT wired into the pipeline — do not import it from transform/QL code until it
 has been validated and promoted. It resolves a market only (no project objective): see the README's
-"Known semantic differences".
+"Known semantic differences". **Decision (2026-11): `combined_rosters` is the source of truth, the
+queue only disambiguates.** The roster keeps one row per contributor (not per CP), so a raw column can
+carry the per-row market through the DSL key **`market_signal`** (`pipeline_lib/market_signal.py`,
+modes `disambiguate`/`source`, docs/dsl-reference.md): the dispatcher copies it into a stable
+`market_signal` column before the transformer runs; it is not in `EVAL_DTYPES` yet, so production
+output is unchanged. Uolo declares `{"column": "source.market", "mode": "source"}` until its roster
+is fixed (then `disambiguate`). DSL keys are edited with `utils/masterfile_set_dsl_key.py` (Excel
+COM, backup first); the Mercury tables were snapshotted with `utils/mercury_backup.py` into
+`Pipeline_State/backup/mercury_<ts>/`.
 
 **DSL `objective_targets` fallback (2026-11, FOB-668)**: optional top-level DSL key
 `{"<MARKET>": target, "*": target}` (0–100 or 0–1) filling the target of the objectives that have **no**

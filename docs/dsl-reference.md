@@ -36,6 +36,7 @@ The DSL intentionally has no separate schema file; it lives inline in the projec
 | `objective_scope` | No | `{"name_contains": [...], "name_excludes": [...]}` — restricts the project objectives this **segment's** rows can resolve to (case-insensitive substrings of `project_objective_name`). Default: every objective of the Mercury project. See [`objective_scope`](#objective_scope) |
 | `consensus_rule` | No | `"majority"` (default), `"plurality"`, `"plurality_median"` or `"precomputed"`. `precomputed` (base `ordm` only - any other base fails the QL item): the **transformer** supplies the consensus of each (job, label) in the eval column `auditor_response` and `fact_ordm.sql` uses it as-is (a (job, label) with no value has no consensus); for consensus rules the SQL cannot express, e.g. one computed over every week of the project when `fact_ordm` only sees one reporting week (Melody, 2026-11). Consensus rule of the multi-review fact derivation, read at QL time by `ql_sync` (not frozen into eval). `majority` = strict >50% of the responses; `plurality` = the most frequent response, **only if unique** (a tie for first place leaves that label without consensus, `labels_total = 0`). `plurality_median` = plurality, but a tie for first place is broken by picking the tied response **closest to the median of all the job's responses** (lowest value on equal distance); it needs a numeric label (the ordinal codes) - a non-numeric label such as Yes/No keeps the tie unresolved (no consensus). Honoured by `fact_ordm.sql` only (bases `halo`/`audit`/`multi` ignore it). Any other value fails the QL item. Used by Melody (FOB-571) |
 | `agreement_unit` | No | `"label"` (default) or `"job"`. Base `ordm` only (any other base fails the QL item). `job`: a (job, rater) counts as **one** agreement only when **every** label of the job agrees with its consensus (within tolerance); one disagreeing label makes the whole job a disagreement. A job where any of the rater's labels has no consensus is **not scorable** (`jobs_total = 0`, still counted in `jobs_distinct`). `score`/`accuracy` become `jobs_correct/jobs_total` at levels 2–6 and `stream`; the label ladder (`ql-*-label`) is unaffected (always label-based). Implemented by `fact_ordm.sql` (`job_override_score`) + `fact_job.sql`. Not mirrored in the PREAGGREGATED engine. Used by Melody (FOB-571) |
+| `market_signal` | No | `{"column": "<raw column>", "mode": "disambiguate" \| "source", "aliases": {...}}` — a per-row market read from a raw column, for the **Falcon** market resolution (post-Mercury). **STAGING (2026-11)**: read by the Falcon staging resolver/compare only; no effect on production output yet. See [`market_signal`](#market_signal) |
 | `objective_targets` | No | `{"<MARKET>": <target>, "*": <target>}` — quality targets for the project objectives that have **no** Quality target in Mercury (Mercury always wins). Keys are markets (case-insensitive), `"*"` covers every other objective; values on the 0–100 or 0–1 scale. Read at QL time, never frozen. See [`objective_targets`](#objective_targets) |
 
 ---
@@ -175,6 +176,59 @@ segment the file arrived in can. Without the scope those rows resolve `unmapped_
   renamed objectives), because every row would otherwise go UNMAPPED silently.
 - Not read by the PREAGGREGATED engine or by the reshape modules that call the resolver directly
   (Stonecoal V4, Churchill). They keep the unscoped behaviour.
+
+---
+
+## `market_signal`
+
+**STAGING (2026-11, Mercury deprecation).** A per-row market taken from a raw-data column, used by
+the Falcon contributor → market resolution (`pipeline_lib/lookups/falcon_staging.py`) next to the
+Falcon roster (`combined_rosters`, the source of truth) and the queue. Implemented in
+`pipeline_lib/market_signal.py`.
+
+```json
+"market_signal": {"column": "source.market", "mode": "source", "aliases": {"XX-YY": "LL-CC"}}
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `column` | Yes | Raw column holding the market of each row |
+| `mode` | No | `"disambiguate"` (default) or `"source"`, see below |
+| `aliases` | No | Explicit `value → market` rewrites, applied before normalisation |
+
+**Modes.**
+
+- `disambiguate`: the roster stays the source of truth. The signal is used **only** when the
+  rater's roster rows carry several markets (rule `contributor_signal`) or the rater is not on
+  the roster (`signal`). It is tried **before** the queue, because it is a per-row market while a
+  queue maps to a set of markets. A signal that contradicts a single-market roster is flagged
+  (`contributor_signal_mismatch`) and never applied.
+- `source`: the signal is the market whenever it normalises to a known market (`contributor` when
+  it equals the rater's only roster market, `contributor_signal` when it is one of several,
+  `signal_override` when the roster says otherwise, `signal` when the rater is not on the roster).
+  A blank or unrecognised value falls back to the roster/queue waterfall. Meant for projects whose
+  roster is known to be incomplete.
+
+**Normalisation.** Upper-case, `_` → `-`, aliases, then: a value in the known market vocabulary
+(every market of the Falcon roster and of the max-bill/`markets_db` join) is kept; a reversed
+country-language code (`PH-TL`) is flipped when the flipped code is known; anything else counts
+as **no signal**. Values are never guessed.
+
+**Mechanics.** `dispatcher.process_dataframe()` copies the declared column into a stable
+`market_signal` column **before** the transformer runs, so a module only needs to keep that
+column in its output (ADHOC modules list it in their kept columns; Uolo does). A declared column
+missing from the raw file raises `ValueError` (the item fails, no silent fallback). The production
+eval schema (`cfg.EVAL_DTYPES`) does not carry `market_signal` yet, so the column is dropped at
+reindex and production output is unchanged until the Falcon resolver is promoted.
+`utils/falcon_staging_compare.py` rebuilds the keys of a `market_signal` project from its raw files
+by running the real transformer in memory (`--market-signal PID=JSON` overrides the DSL for a
+staging run).
+
+**Uolo (2026-11).** `{"column": "source.market", "mode": "source"}`. The Uolo roster keeps one row
+per contributor although contributors hold CPs in several markets (ES-MX/ES-CO, TL-PH/EN-PH), so
+the raw `source.market` is the truth for now. Switch to `"disambiguate"` once the roster has one row
+per CP: a DSL change, no code change. Edit DSL keys with `utils/masterfile_set_dsl_key.py`
+(dry-run by default, `--apply` writes via Excel COM after a backup copy).
 
 ---
 

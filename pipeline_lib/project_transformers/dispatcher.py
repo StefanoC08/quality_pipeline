@@ -1,5 +1,6 @@
 import importlib
 import pipeline_lib.pipeline_utils as pu
+from pipeline_lib import market_signal
 from pipeline_lib.project_transformers import mod_cvs, mod_gala, mod_uqd, mod_halo, mod_generic
 from pipeline_lib.project_transformers.transformer_utils import compute_content_week, column_replacer, string_replacer, regex_replacer
 
@@ -116,6 +117,10 @@ def process_dataframe(df, project_metadata):
         df = df[~unmapped].copy()
 
     
+
+    # DSL market_signal: copy the declared raw column into the stable `market_signal`
+    # column before the module runs (no-op without the key; see pipeline_lib/market_signal).
+    market_signal.attach(df, project_metadata.get("project_config", {}), processed_dict)
 
     # Transform
     df_transformed, etl_stats = transform_function(df, project_metadata)

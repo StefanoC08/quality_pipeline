@@ -39,6 +39,19 @@ Procedure (output is a MARKET, not a project objective - Falcon has no objective
   Roster status is only ever a tie-break after the queue, never a filter (same
   philosophy as po_status in production).
 
+  Market signal (DSL `market_signal`, pipeline_lib/market_signal.py): a per-row market from
+  a raw column. mode "disambiguate" - tried before the queue, only when the roster leaves
+  more than one market or the rater is not on it:
+    contributor_signal       several roster markets, the signal picks one of them
+    signal                   rater not on the roster, signal used
+    contributor_signal_mismatch  single roster market, signal says otherwise (roster wins)
+  mode "source" - the signal wins whenever it normalises to a known market:
+    contributor              signal == the rater's only roster market (agreement)
+    contributor_signal       signal is one of the rater's roster markets
+    signal_override          signal not among the rater's roster markets (signal wins)
+    signal                   rater not on the roster
+  A blank / unrecognised signal falls back to the waterfall above in both modes.
+
 Storage. Staging data never goes on the SharePoint tree: the Mode pull is written to
 `.cache/falcon_staging/` (override FALCON_STAGING_CACHE_DIR) as one CSV per query plus
 a manifest; lookups load those CSVs into in-memory dicts (no sqlite - the volumes are
@@ -61,6 +74,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from pipeline_lib import market_signal as ms
 from pipeline_lib.lookups.mode_client import ModeClient
 from pipeline_lib.lookups.objective_cache import _norm_id, _norm_queue
 
@@ -155,6 +169,7 @@ def refresh(specs=SPECS) -> dict:
     manifest = {"refreshed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "rows": counts}
     (CACHE_DIR / MANIFEST_FILE).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     _load_tables.cache = None
+    known_markets.cache = None
     return counts
 
 
@@ -296,8 +311,16 @@ class FalconMarketResolver:
     def rater_detail(self, rater_id) -> _RosterEntry | None:
         return self.roster.get(_norm_id(rater_id))
 
-    def resolve(self, rater_id, queue_id=None, queue_name=None) -> tuple[str, str]:
-        key = (_norm_id(rater_id), _norm_id(queue_id), _norm_queue(queue_name))
+    def normalize_signal(self, value, spec: ms.MarketSignalSpec | None) -> str | None:
+        if spec is None:
+            return None
+        return ms.normalize(value, known_markets() | self.project_markets, spec.aliases)
+
+    def resolve(self, rater_id, queue_id=None, queue_name=None, signal=None,
+                spec: ms.MarketSignalSpec | None = None) -> tuple[str, str]:
+        sig = self.normalize_signal(signal, spec)
+        mode = spec.mode if spec is not None else None
+        key = (_norm_id(rater_id), _norm_id(queue_id), _norm_queue(queue_name), sig, mode)
         hit = self._memo.get(key)
         if hit is None:
             hit = self._memo[key] = self._resolve(*key)
@@ -307,18 +330,32 @@ class FalconMarketResolver:
     def _one(s: set) -> str | None:
         return next(iter(s)) if len(s) == 1 else None
 
-    def _resolve(self, rater, qid, qname) -> tuple[str, str]:
+    def _resolve(self, rater, qid, qname, sig=None, mode=None) -> tuple[str, str]:
         if self.identity is None or self.identity.is_empty:
+            if sig:  # nothing to disambiguate against: the per-row market is all we have
+                return sig, "signal"
             return UNMAPPED, "unmapped_no_falcon_project"
         q_markets, _ = self.queue_markets(qid, qname)
         entry = self.roster.get(rater) if rater else None
+        on_roster = entry is not None and bool(entry.markets)
 
-        if entry is not None and entry.markets:
+        if sig and mode == "source":
+            if not on_roster:
+                return sig, "signal"
+            if sig in entry.markets:
+                return sig, ("contributor" if len(entry.markets) == 1 else "contributor_signal")
+            return sig, "signal_override"
+
+        if on_roster:
             only = self._one(entry.markets)
             if only:
+                if sig and sig != only:
+                    return only, "contributor_signal_mismatch"
                 if q_markets is not None and only not in q_markets:
                     return only, "contributor_queue_mismatch"
                 return only, "contributor"
+            if sig and sig in entry.markets:
+                return sig, "contributor_signal"
             if q_markets is not None:
                 m = self._one(entry.markets & q_markets)
                 if m:
@@ -331,6 +368,8 @@ class FalconMarketResolver:
                 return m, "contributor_active"
             return UNMAPPED, "unmapped_ambiguous"
 
+        if sig:
+            return sig, "signal"
         if q_markets is not None:
             m = self._one(q_markets)
             if m:
@@ -341,6 +380,16 @@ class FalconMarketResolver:
         if m:
             return m, "single_market"
         return UNMAPPED, "unmapped_unknown_rater"
+
+
+def known_markets() -> frozenset:
+    """Market vocabulary for signal normalisation: every market the Falcon roster and the
+    max-bill/markets_db join know about (account-wide, not project-scoped)."""
+    if getattr(known_markets, "cache", None) is None:
+        t = _load_tables()
+        vals = pd.concat([t["roster"]["market"], t["queue_market"]["market"]]).map(norm_market)
+        known_markets.cache = frozenset(v for v in vals.dropna() if v)
+    return known_markets.cache
 
 
 _RESOLVERS: dict = {}

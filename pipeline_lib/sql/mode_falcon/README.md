@@ -37,7 +37,9 @@ Main/Experimental share a staffing group (the segment split is not visible in Fa
 
 ## Resolution waterfall (`FalconMarketResolver`)
 
-Input `(project, rater_id, rating_queue_id, rating_queue_name)`, output `(market, rule)`:
+Input `(project, rater_id, rating_queue_id, rating_queue_name[, market_signal])`, output
+`(market, rule)`. **Decision (2026-11): the Falcon roster is the source of truth, the queue only
+disambiguates.**
 
 1. **contributor** — the rater's roster rows in the project carry one market
    (**contributor_queue_mismatch** when the queue is known and maps elsewhere: still the
@@ -50,6 +52,13 @@ Input `(project, rater_id, rating_queue_id, rating_queue_name)`, output `(market
 6. **UNMAPPED** — `unmapped_no_falcon_project`, `unmapped_ambiguous`,
    `unmapped_ambiguous_queue`, `unmapped_unknown_rater`.
 
+**Market signal** (DSL `market_signal`, see docs/dsl-reference.md): a per-row market from a raw
+column. In mode `disambiguate` it is tried before the queue, only when the roster leaves several
+markets (`contributor_signal`) or the rater is not on it (`signal`); a contradicting single-market
+roster wins and is flagged (`contributor_signal_mismatch`). In mode `source` the signal wins
+whenever valid (`contributor` / `contributor_signal` / `signal_override` / `signal`), with the
+waterfall above as fallback. Uolo runs `source` on `source.market` until its roster is fixed.
+
 ## Known semantic differences vs production (Mercury)
 
 * **The roster is a current snapshot, not history.** Old weeks resolve with today's
@@ -61,3 +70,19 @@ Input `(project, rater_id, rating_queue_id, rating_queue_name)`, output `(market
   per-objective targets and the PO-keyed QL levels need a replacement before promotion.
 * `markets_db` lacks some max-bill language/locations (2026-11: French-Canada,
   Spanish-Chile — Melody) → those queues carry no market.
+* **One roster row per contributor, not per CP** (verified 2026-11-16): of 499 project-contributor
+  pairs holding active Mercury CPs in more than one market, none has all of them on the roster (252
+  have fewer markets, 247 are absent); only 3 of 76k pairs carry more than one roster market. The
+  roster also carries `project_objective_id_for_reports` / `contributor_project_id_for_reports`
+  (Mercury PO/CP ids of the chosen row), usable to keep `project_objective_id` after promotion.
+* `combined_rosters.project_objective_project_objective_name` can be stale (Uolo: the PO now named
+  "English-Philippines" still shows its old "Tagalog-Philippines" name); trust the PO id, not the name.
+
+## Mercury backup
+
+`utils/mercury_backup.py` snapshots, before Mercury goes away, the production objective cache as
+the resolver uses it (`derived/`) and the account-scoped Mercury source tables with all columns
+(`raw/`: project_sl, dim_project_objective, project_objective_sl, every
+dtl_project_objective_target row, project_workstream_sl) into
+`Pipeline_State/backup/mercury_<ts>/` with a sha256/rowcount manifest. Contributor tables are kept
+only in their derived, id-only form. Mode slots 3–6 (slot 0 is left to the `--auto` status sync).

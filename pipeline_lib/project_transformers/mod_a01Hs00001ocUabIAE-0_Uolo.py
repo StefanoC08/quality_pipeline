@@ -111,8 +111,10 @@ def adhoc_transform(df, stats):
         default="TN"
     )
 
+    # market_signal: set by the dispatcher from the DSL `market_signal` key (source.market);
+    # kept so the resolver can use the per-row market (absent when the DSL doesn't declare it).
     keep = BASE_COLS + ["parent_label", "rater_response", "auditor_response",
-                        "is_correct", "is_label_binary", "confusion_type", "weight"]
+                        "is_correct", "is_label_binary", "confusion_type", "weight", "market_signal"]
     df = df[[c for c in keep if c in df.columns]].copy()
 
     stats["rows_final"] = len(df)
