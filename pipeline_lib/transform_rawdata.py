@@ -511,7 +511,9 @@ def apply_objective_mapping(eval_df, project_id, project_config):
     Returns a stats dict for the ingestion report, including a count per resolution
     rule (objective_rule_<rule>). Mutates eval_df in place.
     """
-    resolver = objective_cache.get_resolver(project_id)
+    # Optional segment-level filter on the candidate objectives (DSL `objective_scope`,
+    # see ObjectiveResolver) - an invalid value raises and fails the item.
+    resolver = objective_cache.get_resolver(project_id, (project_config or {}).get("objective_scope"))
 
     rater_series = eval_df["rater_id"] if "rater_id" in eval_df.columns else pd.Series(pd.NA, index=eval_df.index)
     queue_series = eval_df["rating_queue_name"] if "rating_queue_name" in eval_df.columns else pd.Series(pd.NA, index=eval_df.index)

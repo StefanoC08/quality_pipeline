@@ -108,6 +108,16 @@ flowchart TD
 | `single_objective` | No usable signal, but the project has only one PO in the registry. | `project_objective` |
 | `single_live_objective` | Several POs in the registry, but exactly one is Open/Paused/Hidden. | `project_objective` + `po_status` |
 | `unmapped_unknown_rater` / `unmapped_no_data` | No signal left: there is a rater (unknown, or not assigned to the project), or not even that. | |
+| `unmapped_out_of_scope` | Only with a segment `objective_scope`: the rater's assignments were all outside the scope, and nothing else resolved. | |
+
+**Segment scope (`objective_scope`, 2026-11).** A segment's DSL can restrict every candidate set above
+(registry, assignments, queue map) to the objectives whose name matches a filter. See
+[dsl-reference.md — `objective_scope`](dsl-reference.md#objective_scope). Unlike the status tie-break,
+it **does** exclude objectives. It exists for workflows that share a Mercury project and its CTAs
+but are reported as their own segment, such as Waxmallow VSR MOS: there the rater is on both
+"English-United States" and "English-United States(VSR MOS)", and only the segment can choose.
+The resolver cache is keyed by scope as well, so two segments of one project never share a scoped
+resolver.
 
 ## 4. The `po_status` tie-break
 

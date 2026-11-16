@@ -1,8 +1,11 @@
 # Waxmallow (Falcon Whatsapp External Ratings, mercury a01TR000011RENbYAO) — gold-label QA.
 #
-# Shared implementation behind the two segment modules, one per rating platform:
+# Shared implementation behind the segment modules:
 #   mod_a01TR000011RENbYAO-0_Waxmallow.py  -> SRT  ratings (segment "Main")
 #   mod_a01TR000011RENbYAO-1_Waxmallow.py  -> ADAP ratings (segment "QF")
+#   mod_a01TR000011RENbYAO-2_Waxmallow.py  -> SRT  ratings of the VSR MOS workflow (segment
+#                                             "VSR MOS", FOB-628: same Mercury project, own
+#                                             segment and folder; phase "VSR", SRT only)
 # Each segment keeps only its own platform's rows, whatever file lands in its folder, so the QL
 # "workflow" level is the per-platform score and ql-project (recomputed across both segments)
 # is the PM's "Overall" - her overall is the pooled pass rate, i.e. the two platform rates

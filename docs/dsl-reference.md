@@ -33,7 +33,8 @@ The DSL intentionally has no separate schema file; it lives inline in the projec
 | `exclusion_roles` | No | Role values of the weekly rater exclusion file that mean "exclude" (list of strings, case-insensitive). Default `["training", "trainee", "in training"]`. Only used when the file has a role column. See [pipeline.md — Rater exclusion file](pipeline.md#rater-exclusion-file) |
 | `requires_exclusion_file` | No | `true` adds a warning to the ingestion report when a week folder has no rater exclusion file. Default `false` |
 | `min_instances_per_job` | No | Integer ≥ 1. Drops every job rated by fewer than N **distinct raters** from the transformer output (e.g. `2` keeps only jobs with 2+ multireview instances). Default: no filter. See [`min_instances_per_job`](#min_instances_per_job) |
-| `consensus_rule` | No | `"majority"` (default), `"plurality"` or `"plurality_median"`. Consensus rule of the multi-review fact derivation, read at QL time by `ql_sync` (not frozen into eval). `majority` = strict >50% of the responses; `plurality` = the most frequent response, **only if unique** (a tie for first place leaves that label without consensus, `labels_total = 0`). `plurality_median` = plurality, but a tie for first place is broken by picking the tied response **closest to the median of all the job's responses** (lowest value on equal distance); it needs a numeric label (the ordinal codes) - a non-numeric label such as Yes/No keeps the tie unresolved (no consensus). Honoured by `fact_ordm.sql` only (bases `halo`/`audit`/`multi` ignore it). Any other value fails the QL item. Used by Melody (FOB-571) |
+| `objective_scope` | No | `{"name_contains": [...], "name_excludes": [...]}` — restricts the project objectives this **segment's** rows can resolve to (case-insensitive substrings of `project_objective_name`). Default: every objective of the Mercury project. See [`objective_scope`](#objective_scope) |
+| `consensus_rule` | No | `"majority"` (default), `"plurality"`, `"plurality_median"` or `"precomputed"`. `precomputed` (base `ordm` only - any other base fails the QL item): the **transformer** supplies the consensus of each (job, label) in the eval column `auditor_response` and `fact_ordm.sql` uses it as-is (a (job, label) with no value has no consensus); for consensus rules the SQL cannot express, e.g. one computed over every week of the project when `fact_ordm` only sees one reporting week (Melody, 2026-11). Consensus rule of the multi-review fact derivation, read at QL time by `ql_sync` (not frozen into eval). `majority` = strict >50% of the responses; `plurality` = the most frequent response, **only if unique** (a tie for first place leaves that label without consensus, `labels_total = 0`). `plurality_median` = plurality, but a tie for first place is broken by picking the tied response **closest to the median of all the job's responses** (lowest value on equal distance); it needs a numeric label (the ordinal codes) - a non-numeric label such as Yes/No keeps the tie unresolved (no consensus). Honoured by `fact_ordm.sql` only (bases `halo`/`audit`/`multi` ignore it). Any other value fails the QL item. Used by Melody (FOB-571) |
 | `agreement_unit` | No | `"label"` (default) or `"job"`. Base `ordm` only (any other base fails the QL item). `job`: a (job, rater) counts as **one** agreement only when **every** label of the job agrees with its consensus (within tolerance); one disagreeing label makes the whole job a disagreement. A job where any of the rater's labels has no consensus is **not scorable** (`jobs_total = 0`, still counted in `jobs_distinct`). `score`/`accuracy` become `jobs_correct/jobs_total` at levels 2–6 and `stream`; the label ladder (`ql-*-label`) is unaffected (always label-based). Implemented by `fact_ordm.sql` (`job_override_score`) + `fact_job.sql`. Not mirrored in the PREAGGREGATED engine. Used by Melody (FOB-571) |
 | `objective_targets` | No | `{"<MARKET>": <target>, "*": <target>}` — quality targets for the project objectives that have **no** Quality target in Mercury (Mercury always wins). Keys are markets (case-insensitive), `"*"` covers every other objective; values on the 0–100 or 0–1 scale. Read at QL time, never frozen. See [`objective_targets`](#objective_targets) |
 
@@ -125,6 +126,55 @@ to hand-filter the raw export.
 - Note the residual gap: a stale instance that lands in the **same** weekly export as a fresh one makes
   the job pass the threshold and form a consensus. If that becomes a real problem, the right
   discriminant is the job/rating date, not the instance count — this key does not cover it.
+
+---
+
+## `objective_scope`
+
+Optional, top-level (next to `files_filter`, not inside `module_config`). Narrows the candidate project
+objectives of the objective resolver to the ones this pipeline segment can belong to.
+
+```json
+{
+  "files_filter": { "contains": ["SRT_QA_Review_"] },
+  "dataset_type": "ANY",
+  "module": "ADHOC",
+  "objective_scope": { "name_contains": ["(VSR MOS)"] },
+  "module_config": { "tolerance": 1 }
+}
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `name_contains` | string or array of strings | The objective name must contain **at least one** of them |
+| `name_excludes` | string or array of strings | The objective name must contain **none** of them |
+
+Both keys are optional and combine with AND. Matching is a case-insensitive substring match on
+`project_objective_name`.
+
+**Why it exists.** Some Mercury projects host a separate workflow that the pipeline reports as its own
+segment, and its raters' CTAs are assigned to both the main objective and the workflow-specific
+objective of the same market, with the same status. Waxmallow VSR MOS (`a01TR000011RENbYAO-2`,
+FOB-628) is the case: its US raters sit on both "English-United States" and
+"English-United States(VSR MOS)", both Hidden. Nothing in the data can tell them apart. Only the
+segment the file arrived in can. Without the scope those rows resolve `unmapped_ambiguous`.
+
+**Semantics and behaviour:**
+
+- It is a **filter**, not a tie-break. Out-of-scope objectives are removed from every candidate set the
+  resolver uses: the registry, the rater assignments and the queue map. They are never chosen, even
+  when they are the rater's only assignment.
+- A rater whose assignments are all out of scope is treated like a rater with no assignment. The queue
+  and single-objective rules are tried next. If nothing resolves, the row lands on the
+  `unmapped_out_of_scope` rule.
+- Applied at transform time (`transform_rawdata.apply_objective_mapping`) and frozen into eval like any
+  other resolution. Changing the scope affects only newly transformed weeks; older weeks need a
+  re-transform.
+- An invalid value fails the item. This covers a non-object, an unknown key, an empty list or a
+  non-string entry. It also covers a scope that matches **none** of the project's objectives (typo,
+  renamed objectives), because every row would otherwise go UNMAPPED silently.
+- Not read by the PREAGGREGATED engine or by the reshape modules that call the resolver directly
+  (Stonecoal V4, Churchill). They keep the unscoped behaviour.
 
 ---
 

@@ -742,13 +742,27 @@ class ObjectiveResolver:
     excludes an objective: a cache without po_status (older CSVs) ranks everything
     equal and resolves exactly as before.
 
+    Segment scope (2026-11, DSL key `objective_scope`, see normalize_objective_scope()):
+    an optional name filter that restricts EVERY candidate set above (registry, rater
+    assignments, queue map) to the objectives one pipeline segment can belong to. Built
+    for segments that are a separate workflow inside a shared Mercury project whose
+    raters are assigned to both the main and the workflow-specific objective of the
+    same market with the same status (Waxmallow VSR MOS: "English-United States" and
+    "English-United States(VSR MOS)", both Hidden) - no signal in the data can tell
+    them apart, only which segment the file arrived in. Unlike the status tie-break it
+    is a FILTER: out-of-scope objectives are never candidates. A rater whose
+    assignments are all out of scope falls through to queue / single-objective like a
+    rater with no assignment, and lands on "unmapped_out_of_scope" if nothing resolves.
+
     Fast: the three per-project lookup tables are loaded from SQLite once, at
     construction, and every (rater, queue) resolution is memoised. Transparent: the
     returned rule names the step that decided, so callers can count them.
     """
 
-    def __init__(self, pipeline_project_id):
+    def __init__(self, pipeline_project_id, scope=None):
         self.project = _mercury_of(pipeline_project_id)
+        self.scope = normalize_objective_scope(scope)
+        self.raters_out_of_scope: set = set()
         self.available = os.path.exists(DB_PATH)
         self.queue_map: dict = {}
         self.objectives: list = []
@@ -817,6 +831,35 @@ class ObjectiveResolver:
         )
         for obj_id, market in rows:
             self.objective_market.setdefault(obj_id, str(market).strip().upper())
+
+        if self.scope:
+            self._apply_scope(pipeline_project_id)
+
+    def _apply_scope(self, pipeline_project_id) -> None:
+        """Drop every out-of-scope objective from the candidate sets (see class docstring)."""
+        keep = lambda pair: objective_in_scope(pair[1], self.scope)  # noqa: E731
+        before = len(self.objectives)
+        self.objectives = [o for o in self.objectives if keep(o)]
+        if before and not self.objectives:
+            # A scope that leaves the registry empty is a config error (typo, renamed
+            # objectives) - every row would silently go UNMAPPED, so fail the item.
+            raise ValueError(
+                f"objective_scope {self.scope} matches none of the {before} objectives of "
+                f"{pipeline_project_id} ({self.project})"
+            )
+        for rater in list(self.rater_assignments):
+            scoped = {o for o in self.rater_assignments[rater] if keep(o)}
+            if not scoped:
+                self.raters_out_of_scope.add(rater)
+                del self.rater_assignments[rater]
+            else:
+                self.rater_assignments[rater] = scoped
+        for queue in list(self.queue_map):
+            scoped = {o for o in self.queue_map[queue] if keep(o)}
+            if scoped:
+                self.queue_map[queue] = scoped
+            else:
+                del self.queue_map[queue]
 
     def _load_objective_statuses(self) -> None:
         for table in ("project_objective", "cta_objective", "queue_objective"):
@@ -942,6 +985,8 @@ class ObjectiveResolver:
             return (obj_id, obj_name, "single_live_objective")
 
         if rater is not None:
+            if rater in self.raters_out_of_scope:
+                return (UNMAPPED, UNMAPPED, "unmapped_out_of_scope")
             return (UNMAPPED, UNMAPPED, "unmapped_unknown_rater")
 
         return (UNMAPPED, UNMAPPED, "unmapped_no_data")
@@ -1015,17 +1060,65 @@ def build_market_resolution_detail(recording: dict) -> list:
 _RESOLVERS: dict = {}
 
 
-def get_resolver(pipeline_project_id) -> ObjectiveResolver:
+OBJECTIVE_SCOPE_KEYS = ("name_contains", "name_excludes")
+
+
+def normalize_objective_scope(raw) -> tuple | None:
+    """Validate the DSL `objective_scope` value -> hashable ((key, (lowered, ...)), ...)
+    or None when absent/empty. Shape: {"name_contains": [str, ...], "name_excludes":
+    [str, ...]}, both optional, case-insensitive substrings of project_objective_name;
+    an objective is in scope iff it contains at least one name_contains entry (when
+    given) and none of the name_excludes ones. Anything else raises ValueError: a
+    filter the config asks for but can't run must fail the item, never be ignored."""
+    if raw is None:
+        return None
+    if isinstance(raw, tuple):  # already normalised
+        return raw or None
+    if not isinstance(raw, dict):
+        raise ValueError(f"objective_scope must be an object, got {type(raw).__name__}")
+    unknown = sorted(set(raw) - set(OBJECTIVE_SCOPE_KEYS))
+    if unknown:
+        raise ValueError(f"objective_scope has unknown key(s) {unknown} (allowed: {list(OBJECTIVE_SCOPE_KEYS)})")
+    out = []
+    for key in OBJECTIVE_SCOPE_KEYS:
+        values = raw.get(key)
+        if values is None:
+            continue
+        if isinstance(values, str):
+            values = [values]
+        if not isinstance(values, list) or not values or \
+                not all(isinstance(v, str) and v.strip() for v in values):
+            raise ValueError(f"objective_scope.{key} must be a non-empty list of non-empty strings")
+        out.append((key, tuple(sorted({v.strip().lower() for v in values}))))
+    return tuple(out) or None
+
+
+def objective_in_scope(objective_name, scope) -> bool:
+    """True if an objective name passes a normalize_objective_scope() filter."""
+    if not scope:
+        return True
+    name = str(objective_name or "").lower()
+    rules = dict(scope)
+    if "name_contains" in rules and not any(s in name for s in rules["name_contains"]):
+        return False
+    return not any(s in name for s in rules.get("name_excludes", ()))
+
+
+def get_resolver(pipeline_project_id, scope=None) -> ObjectiveResolver:
+    """Cached resolver for a project; `scope` is the segment's DSL objective_scope (raw
+    dict or normalised) - part of the cache key, so two segments of one Mercury project
+    with different scopes never share a resolver."""
+    scope = normalize_objective_scope(scope)
     try:
         stamp = os.path.getmtime(DB_PATH)
     except OSError:
         stamp = None
-    key = (_mercury_of(pipeline_project_id), stamp)
+    key = (_mercury_of(pipeline_project_id), stamp, scope)
     resolver = _RESOLVERS.get(key)
     if resolver is None:
         if len(_RESOLVERS) > 256:
             _RESOLVERS.clear()
-        resolver = _RESOLVERS[key] = ObjectiveResolver(pipeline_project_id)
+        resolver = _RESOLVERS[key] = ObjectiveResolver(pipeline_project_id, scope)
     return resolver
 
 

@@ -370,6 +370,14 @@ assignments (`contributor_market_queue[_status]`), else the contributor branch r
 never fires when the queue confirms an assignment or the row has no queue. Inferring the objective
 from Mercury's live CP instead (CTA inheritance in `cta_objective.sql`) was tried and reverted: the
 live CP does not say where the rater actually works (Ogden Main/Experimental leak, WE 2026-10-02).
+**Segment `objective_scope` (2026-11, FOB-628)**: an optional top-level DSL key
+(`{"name_contains": [...], "name_excludes": [...]}`, case-insensitive on `project_objective_name`)
+FILTERS every candidate set of the resolver to one segment's objectives — for a workflow sharing a
+Mercury project and its CTAs but reported as its own segment (Waxmallow VSR MOS: raters on both
+"English-United States" and "…(VSR MOS)", both Hidden — unresolvable from the data). Resolver cache
+key includes the scope; all-out-of-scope rater → `unmapped_out_of_scope`; invalid scope, or one
+matching no objective, fails the item. Only `apply_objective_mapping` passes it (PREAGGREGATED /
+direct resolver callers stay unscoped).
 **`po_status` is a tie-break,
 never a filter (2026-10)**: the four objective-listing queries carry Mercury's `po_status`, and
 `PO_STATUS_RANK` (Open > Paused > Hidden > Draft > Closed, unknown last) narrows an otherwise
