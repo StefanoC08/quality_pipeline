@@ -451,6 +451,17 @@ edited with `utils/masterfile_set_dsl_key.py` (Excel COM, backup first); the Mer
 snapshotted with `utils/mercury_backup.py` into `Pipeline_State/backup/mercury_<ts>/`. `objective_scope`
 is obsolete (ignored with a warning: Falcon identifies segments by staffing group).
 
+**Open task — project ids for NEW projects (decided 2026-11-16)**: the segment id invariant
+`<18-char alphanumeric id>-<segment>` was always a Mercury/Salesforce project id; existing projects keep
+it as a plain identifier (nothing queries Mercury with it). New projects onboarded after the cutover
+have none: until the new platform **Origin** provides ids, give them a **synthetic id in the same format**
+— `SYN` + 15 alphanumeric characters, incrementing (e.g. `SYN000000000000001-0`); the `SYN` prefix
+cannot collide with Salesforce ids (object prefixes `a01`/`a0A`), and no code/validation change is
+needed. A new project also needs its `falcon_project_map.csv` row (staffing group / name) and
+`_project_name` in the masterfile (the Mercury project_registry cache is frozen). When Origin ids exist,
+decide between migrating SYN ids (folder/file/owner renames) or keeping them with an Origin mapping
+column.
+
 **DSL `objective_targets` (2026-11, FOB-668; market-keyed since the cutover)**: optional top-level DSL
 key `{"<MARKET>": target, "*": target}` (0–100 or 0–1): the target of a market Falcon has no quality
 target for (explicit market first, then `"*"`), before the frozen Mercury backup. QL-time, not frozen;
