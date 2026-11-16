@@ -201,7 +201,8 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
         return pd.DataFrame(columns=CONTRIBUTOR_COLUMNS)
 
     resolver = objective_cache.get_resolver(project_id)
-    targets = objective_cache.lookup_objective_targets(project_id)
+    targets = objective_cache.lookup_objective_targets(
+        project_id, (project_metadata.get("project_config") or {}).get("objective_targets"))
     # Per-objective market lookup (cache B, keyed by objective_id), same pattern as
     # transform_rawdata.apply_objective_mapping on the granular path. An objective that
     # doesn't resolve (UNMAPPED, or simply absent from the map) leaves market as NA

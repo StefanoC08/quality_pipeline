@@ -35,6 +35,7 @@ The DSL intentionally has no separate schema file; it lives inline in the projec
 | `min_instances_per_job` | No | Integer ≥ 1. Drops every job rated by fewer than N **distinct raters** from the transformer output (e.g. `2` keeps only jobs with 2+ multireview instances). Default: no filter. See [`min_instances_per_job`](#min_instances_per_job) |
 | `consensus_rule` | No | `"majority"` (default), `"plurality"` or `"plurality_median"`. Consensus rule of the multi-review fact derivation, read at QL time by `ql_sync` (not frozen into eval). `majority` = strict >50% of the responses; `plurality` = the most frequent response, **only if unique** (a tie for first place leaves that label without consensus, `labels_total = 0`). `plurality_median` = plurality, but a tie for first place is broken by picking the tied response **closest to the median of all the job's responses** (lowest value on equal distance); it needs a numeric label (the ordinal codes) - a non-numeric label such as Yes/No keeps the tie unresolved (no consensus). Honoured by `fact_ordm.sql` only (bases `halo`/`audit`/`multi` ignore it). Any other value fails the QL item. Used by Melody (FOB-571) |
 | `agreement_unit` | No | `"label"` (default) or `"job"`. Base `ordm` only (any other base fails the QL item). `job`: a (job, rater) counts as **one** agreement only when **every** label of the job agrees with its consensus (within tolerance); one disagreeing label makes the whole job a disagreement. A job where any of the rater's labels has no consensus is **not scorable** (`jobs_total = 0`, still counted in `jobs_distinct`). `score`/`accuracy` become `jobs_correct/jobs_total` at levels 2–6 and `stream`; the label ladder (`ql-*-label`) is unaffected (always label-based). Implemented by `fact_ordm.sql` (`job_override_score`) + `fact_job.sql`. Not mirrored in the PREAGGREGATED engine. Used by Melody (FOB-571) |
+| `objective_targets` | No | `{"<MARKET>": <target>, "*": <target>}` — quality targets for the project objectives that have **no** Quality target in Mercury (Mercury always wins). Keys are markets (case-insensitive), `"*"` covers every other objective; values on the 0–100 or 0–1 scale. Read at QL time, never frozen. See [`objective_targets`](#objective_targets) |
 
 ---
 
@@ -124,6 +125,54 @@ to hand-filter the raw export.
 - Note the residual gap: a stale instance that lands in the **same** weekly export as a fresh one makes
   the job pass the threshold and form a consensus. If that becomes a real problem, the right
   discriminant is the job/rating date, not the instance count — this key does not cover it.
+
+---
+
+## `objective_targets`
+
+Optional, top-level (next to `files_filter`, not inside `module_config`). A fallback for the per-objective
+quality **target** used by the QL target panel (`project_objective_target`, `is_above_target`,
+`raters_above_target`, `pct_raters_above_target`), for projects whose objectives have no target of type
+**Quality** in Mercury (2026-11, FOB-668: Amaranth had ADT/Units/Headcount targets but no Quality one).
+
+```json
+{
+  "files_filter": { ... },
+  "dataset_type": "HALO",
+  "module": "HALO",
+  "objective_targets": {"EN-US": 90, "EN-PH": 90},
+  "module_config": { ... }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| a market, e.g. `"EN-US"` | Target for every objective of the project whose market (cache table B, `objective → market`) is this one. Case-insensitive. Two objectives sharing a market both get it |
+| `"*"` | Target for every other objective of the project, including objectives with no market in the cache |
+
+Values are numbers on the 0–100 or the 0–1 scale (`90` and `0.9` are the same target; the same
+normalisation Mercury's own targets get: a value > 1 is a percentage, so `1` means 100%).
+
+**Semantics and behaviour:**
+
+- **Mercury always wins.** The fallback only fills objectives with no cached Mercury Quality target;
+  an objective that has one is never touched, so a target added to Mercury later takes over by itself
+  at the next `--cache-sync` — the DSL entry can then be removed, but leaving it is harmless.
+- Resolved at **QL time** (`objective_cache.target_map_df` for the SQL path,
+  `objective_cache.lookup_objective_targets` for the PREAGGREGATED modules that build their own target
+  panel — Teapot, Churchill, Stonecoal), never frozen into eval: adding or changing it affects the QL
+  tables computed from then on. Already-synced weeks need `TransformationQueueManager.reset_ql_sync`
+  (SQL path) or a re-transform (PREAGGREGATED) to pick it up.
+- Per segment: each segment's own value drives its levels 1–5 and `ql-stream`. `ql-project` (the
+  cross-segment union) uses the union of every same-base segment's `objective_targets`; on a market
+  given different values by two segments the segment whose item is running wins, with a warning — keep
+  the segments aligned.
+- A market that matches no objective of the project is ignored with a warning (typo, or the cache
+  doesn't know the objective yet). The objectives the fallback filled are logged (`objective_targets
+  fallback for ...`).
+- An invalid value (non-object, empty key, non-numeric/boolean value, value ≤ 0 or > 100, two keys that
+  differ only by case) **fails the item**: a target the config asks for but can't apply would silently
+  blank the target panel.
 
 ---
 

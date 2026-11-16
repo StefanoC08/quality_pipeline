@@ -109,13 +109,15 @@ def _create_input_view(con: duckdb.DuckDBPyConnection, read_expr: str) -> None:
     con.execute(f"CREATE OR REPLACE TEMP VIEW eval_input AS SELECT *{padding} FROM {read_expr}")
 
 
-def _register_maps(con: duckdb.DuckDBPyConnection, project_id: str) -> None:
+def _register_maps(con: duckdb.DuckDBPyConnection, project_id: str, objective_targets=None) -> None:
     """Expose the objective cache as DuckDB views. Note: the cache stores normalised ids,
     so this report-time fallback is best-effort for parquet written before the freezing
-    existed - the primary resolution path is the transform-time frozen column."""
+    existed - the primary resolution path is the transform-time frozen column.
+    `objective_targets` (raw DSL value) fills target_map for objectives Mercury has no
+    Quality target for - resolved here, at QL time, never frozen into eval."""
     con.register("obj_map", objective_cache.contributor_map_df(project_id))
     con.register("market_map", objective_cache.market_map_df(project_id))
-    con.register("target_map", objective_cache.target_map_df(project_id))
+    con.register("target_map", objective_cache.target_map_df(project_id, objective_targets))
 
 
 def run_levels(
@@ -127,6 +129,7 @@ def run_levels(
     input_globs=None,
     consensus_rule="majority",
     agreement_unit="label",
+    objective_targets=None,
 ):
     """Compute the QL tables for one (project, week).
 
@@ -190,7 +193,7 @@ def run_levels(
     con = duckdb.connect()
     try:
         _create_input_view(con, read_expr)
-        _register_maps(con, project_id)
+        _register_maps(con, project_id, objective_targets)
 
         fact_sql = render_strict(_load_template(f"fact_{base}.sql"), params, f"fact_{base}.sql")
         con.execute(f"CREATE OR REPLACE TEMP TABLE fact AS {fact_sql}")

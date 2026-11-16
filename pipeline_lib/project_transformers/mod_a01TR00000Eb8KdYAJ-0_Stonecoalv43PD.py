@@ -104,7 +104,8 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
         return pd.DataFrame(columns=CONTRIBUTOR_COLUMNS)
 
     resolver = objective_cache.get_resolver(project_id)
-    targets = objective_cache.lookup_objective_targets(project_id)
+    targets = objective_cache.lookup_objective_targets(
+        project_id, (project_metadata.get("project_config") or {}).get("objective_targets"))
     markets = objective_cache.lookup_market_objectives(project_id)
 
     # Resolve once per distinct (rater, queue) pair - resolve() memoises internally

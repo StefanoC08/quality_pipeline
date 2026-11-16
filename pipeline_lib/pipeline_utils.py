@@ -366,6 +366,23 @@ def get_project_agreement_unit(project_id, project_list):
     return _get_dsl_choice(project_id, project_list, "agreement_unit", AGREEMENT_UNITS, "label")
 
 
+def get_project_objective_targets(project_id, project_list):
+    """Raw DSL `objective_targets` ({market or "*": target}) or None. Validated and applied
+    by objective_cache.normalize_objective_targets / _apply_target_fallback (QL time):
+    fills the objectives Mercury has no Quality target for."""
+    match = project_list[project_list["project_id"] == project_id]
+    if match.empty:
+        return None
+    raw = match.iloc[0].get("project_config")
+    if raw is None or (isinstance(raw, float) and pd.isna(raw)) or str(raw).strip() == "":
+        return None
+    try:
+        config = raw if isinstance(raw, dict) else json.loads(str(raw))
+    except json.JSONDecodeError:
+        return None
+    return config.get("objective_targets") if isinstance(config, dict) else None
+
+
 def load_roster_list(filepath):
     if not os.path.exists(filepath):
         logging.warning(f"Roster file not found: {filepath}")

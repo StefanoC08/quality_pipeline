@@ -236,7 +236,8 @@ def _resolve_target(project_id, objective_id, project_metadata):
     project_target, else NA."""
     import pipeline_lib.lookups.objective_cache as objective_cache
 
-    targets = objective_cache.lookup_objective_targets(project_id)
+    targets = objective_cache.lookup_objective_targets(
+        project_id, (project_metadata.get("project_config") or {}).get("objective_targets"))
     target = targets.get(objective_id)
     if target is None:
         target = project_metadata.get("project_target")

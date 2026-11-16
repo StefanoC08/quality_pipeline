@@ -1159,8 +1159,108 @@ def market_to_objective_map(pipeline_project_id: str) -> dict:
     return result
 
 
-def lookup_objective_targets(pipeline_project_id: str) -> dict:
-    """{objective_id: target} on a 0-1 scale for every objective of the project."""
+OBJECTIVE_TARGETS_DEFAULT_KEY = "*"
+
+
+def normalize_objective_targets(raw) -> dict | None:
+    """Validate the DSL `objective_targets` value -> {MARKET (upper-cased) or "*": target
+    on a 0-1 scale}, or None when absent/empty.
+
+    Shape: {"EN-US": 90, "EN-PH": 0.9, "*": 85} - keys are markets as the cache's
+    objective -> market table spells them (matched case-insensitively), "*" covers every
+    other objective of the project; values are on the 0-100 or the 0-1 scale (same
+    normalisation as Mercury's own targets: > 1 means a percentage). Anything else
+    raises ValueError: a target the config asks for but can't apply must fail the item,
+    never be ignored."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"objective_targets must be an object, got {type(raw).__name__}")
+    out = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"objective_targets has an empty or non-string key: {key!r}")
+        # bool is an int subclass: reject it explicitly (true would read as 1 -> 100%).
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"objective_targets[{key!r}] must be a number, got {value!r}")
+        target = _normalise_target(value)
+        if target is None or not 0 < target <= 1:
+            raise ValueError(
+                f"objective_targets[{key!r}] = {value!r} is out of range "
+                "(expected 0 < target <= 100, or <= 1 on the 0-1 scale)"
+            )
+        norm_key = key.strip().upper()
+        if norm_key in out:
+            raise ValueError(f"objective_targets has duplicate key {key!r} (keys are case-insensitive)")
+        out[norm_key] = target
+    return out or None
+
+
+def _apply_target_fallback(pipeline_project_id: str, mercury_targets: dict, objective_targets) -> dict:
+    """Fill the objectives Mercury gives no Quality target with the DSL `objective_targets`
+    fallback (2026-11, FOB-668). Mercury always wins: an objective that already has a
+    cached target is never touched. The market of each objective comes from cache B
+    (keyed by objective_id, so two objectives sharing a market both get it); an
+    objective with no market in the cache can only take the "*" default.
+
+    Returns a new {objective_id: target} dict; `mercury_targets` is not modified."""
+    fallback = normalize_objective_targets(objective_targets)
+    if not fallback:
+        return dict(mercury_targets)
+    project = _mercury_of(pipeline_project_id)
+    if project is None:
+        return dict(mercury_targets)
+
+    objective_market = {
+        obj_id: (str(market).strip().upper() if market is not None else None)
+        for obj_id, market in lookup_market_objectives(pipeline_project_id).items()
+    }
+    objective_ids = {
+        r[0] for r in _query(
+            "SELECT project_objective_id FROM project_objective WHERE mercury_project_id = ?",
+            (project,),
+        )
+    } | set(objective_market)
+
+    unknown = sorted(
+        k for k in fallback
+        if k != OBJECTIVE_TARGETS_DEFAULT_KEY and k not in set(objective_market.values())
+    )
+    if unknown:
+        logger.warning(
+            "objective_targets for %s: market(s) %s match no objective of project %s "
+            "(cache markets: %s) - ignored",
+            pipeline_project_id, unknown, project,
+            sorted({m for m in objective_market.values() if m}),
+        )
+
+    merged = dict(mercury_targets)
+    filled = {}
+    for obj_id in sorted(objective_ids):
+        if merged.get(obj_id) is not None:
+            continue
+        market = objective_market.get(obj_id)
+        target = fallback.get(market) if market else None
+        if target is None:
+            target = fallback.get(OBJECTIVE_TARGETS_DEFAULT_KEY)
+        if target is not None:
+            merged[obj_id] = target
+            filled[obj_id] = (market, target)
+    if filled:
+        logger.info(
+            "objective_targets fallback for %s: %d objective(s) without a Mercury Quality "
+            "target filled from the DSL: %s",
+            pipeline_project_id, len(filled),
+            ", ".join(f"{oid} ({m or '*'}={t:.2f})" for oid, (m, t) in filled.items()),
+        )
+    return merged
+
+
+def lookup_objective_targets(pipeline_project_id: str, objective_targets=None) -> dict:
+    """{objective_id: target} on a 0-1 scale for every objective of the project.
+
+    `objective_targets` is the segment's raw DSL `objective_targets` value (see
+    normalize_objective_targets): it only fills objectives Mercury has no target for."""
     project = _mercury_of(pipeline_project_id)
     if project is None:
         return {}
@@ -1168,7 +1268,8 @@ def lookup_objective_targets(pipeline_project_id: str) -> dict:
         "SELECT project_objective_id, target FROM objective_target WHERE mercury_project_id = ?",
         (project,),
     )
-    return {r[0]: r[1] for r in rows if r[1] is not None}
+    targets = {r[0]: r[1] for r in rows if r[1] is not None}
+    return _apply_target_fallback(pipeline_project_id, targets, objective_targets)
 
 
 def lookup_project_name(pipeline_project_id: str) -> str | None:
@@ -1225,14 +1326,13 @@ def market_map_df(pipeline_project_id) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=columns).astype("string")
 
 
-def target_map_df(pipeline_project_id) -> pd.DataFrame:
-    """Columns: project_objective_id (string), target (float64, 0-1 scale)."""
+def target_map_df(pipeline_project_id, objective_targets=None) -> pd.DataFrame:
+    """Columns: project_objective_id (string), target (float64, 0-1 scale).
+
+    Same content as lookup_objective_targets(), DSL `objective_targets` fallback
+    included - this view is what every level_*.sql target panel joins."""
     columns = ["project_objective_id", "target"]
-    project = _mercury_of(pipeline_project_id)
-    rows = [] if project is None else _query(
-        "SELECT project_objective_id, target FROM objective_target WHERE mercury_project_id = ?",
-        (project,),
-    )
+    rows = list(lookup_objective_targets(pipeline_project_id, objective_targets).items())
     df = pd.DataFrame(rows, columns=columns)
     df["project_objective_id"] = df["project_objective_id"].astype("string")
     df["target"] = pd.to_numeric(df["target"], errors="coerce")

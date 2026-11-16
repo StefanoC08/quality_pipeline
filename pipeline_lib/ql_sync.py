@@ -177,6 +177,32 @@ def write_ql_table(df: pd.DataFrame, owner_id: str, week_str: str, level: str, d
     pu.save_df_to_filepath(df, os.path.join(csv_dir, filename + ".csv"))
 
 
+def project_grain_objective_targets(project_id: str, segment_ids) -> dict | None:
+    """DSL `objective_targets` for the cross-segment project grain: the union of every
+    segment's fallback (segments share the Mercury project's objectives). On a market
+    defined with different values by two segments, `project_id`'s own value wins, with
+    a warning: ql-project is rewritten by every segment's item, so conflicting segment
+    configs would make its target depend on which item ran last - keep them aligned."""
+    own = objective_cache.normalize_objective_targets(
+        pu.get_project_objective_targets(project_id, project_list_df)) or {}
+    merged = {}
+    for pid in segment_ids:
+        if pid == project_id:
+            continue
+        for key, value in (objective_cache.normalize_objective_targets(
+                pu.get_project_objective_targets(pid, project_list_df)) or {}).items():
+            merged.setdefault(key, value)
+    for key, value in own.items():
+        if key in merged and merged[key] != value:
+            logger.warning(
+                "objective_targets: segments of %s disagree on '%s' (%s here vs %s in a "
+                "sibling) - ql-project uses %s's value",
+                mercury_id_of(project_id), key, value, merged[key], project_id,
+            )
+        merged[key] = value
+    return merged or None
+
+
 def process_ql_item(project_id: str, reporting_week) -> str:
     """Compute and write every level for one queue item.
 
@@ -188,10 +214,12 @@ def process_ql_item(project_id: str, reporting_week) -> str:
     fallback_target = pu.get_project_target(project_id, project_list_df)
     consensus_rule = pu.get_project_consensus_rule(project_id, project_list_df)
     agreement_unit = pu.get_project_agreement_unit(project_id, project_list_df)
+    objective_targets = pu.get_project_objective_targets(project_id, project_list_df)
 
     results = runner.run_levels(
         project_id, week_str, base, fallback_target=fallback_target, levels=PER_ITEM_LEVELS,
         consensus_rule=consensus_rule, agreement_unit=agreement_unit,
+        objective_targets=objective_targets,
     )
     if results is None:
         return "no_parquet"
@@ -226,6 +254,7 @@ def process_ql_item(project_id: str, reporting_week) -> str:
         levels=cfg.QL_PROJECT_GRAIN_LEVELS,
         input_globs=[runner.eval_glob(pid, week_str) for pid in same_base],
         consensus_rule=consensus_rule, agreement_unit=agreement_unit,
+        objective_targets=project_grain_objective_targets(project_id, same_base),
     )
     if project_results is not None:
         owner = mercury_id_of(project_id)

@@ -82,7 +82,8 @@ project-segment** with explicit registry columns: `_mercury_project_id`, `_pipel
 `<18-char alphanumeric mercury id>-<segment>`, always, segment 0 included — malformed rows are
 excluded loudly at load (note: two real mercury ids start with `a0A`, not `a01`; the Salesforce
 prefix varies and is not part of the invariant). `_project_target` no longer exists: targets come
-from the objective cache. Raw data folders are named `<pipeline_project_id>_<clean_name>_<segment_name>`
+from the objective cache (plus the DSL `objective_targets` fallback, see below).
+Raw data folders are named `<pipeline_project_id>_<clean_name>_<segment_name>`
 (the `_raw_folder_name` column, Excel formula `=CONCAT($U2,"_",$AE2,"_",$T2)`); discovery is a plain
 prefix match on `<pipeline_project_id>_`, with a loader warning for non-conforming names.
 Each row's `_project_config` JSON cell (the DSL) tells the transform stage which files to pick up,
@@ -257,7 +258,7 @@ renders them with a **strict** renderer that raises on unknown placeholders, nor
 Score rule: job-based (`job_override_score`) with label fallback for halo/audit; label-based
 (weighted) for multi/ordm — this is the fallback rule `score` uses when `pipeline_metric` is
 blank/unrecognised (see "QL score semantics" below for the primary-metric selection). Targets
-are per-objective (cache C, masterfile `_project_target` fallback); `is_above_target` is
+are per-objective (cache C, DSL `objective_targets` fallback); `is_above_target` is
 inclusive (>=) and NULL — never 0 — when no target resolves.
 
 **Queue tracking**: `transformation_queue.csv` has a `ql_sync` column — `""` (ready once transformed),
@@ -387,6 +388,17 @@ change is needed when dropping in new SQL. DataFrame helpers
 (`contributor_map_df`/`market_map_df`/`target_map_df`) feed the QL runner's DuckDB views;
 `lookup_project_name()` is a plain scalar lookup (no DuckDB view) consumed directly by
 `ql_sync.write_ql_table`.
+
+**DSL `objective_targets` fallback (2026-11, FOB-668)**: optional top-level DSL key
+`{"<MARKET>": target, "*": target}` (0–100 or 0–1) filling the target of the objectives that have **no**
+Quality target in Mercury — Mercury always wins, the fallback never overrides a cached target. Market →
+objective via cache B (keyed by objective, so objectives sharing a market both get it); `"*"` covers the
+rest. Applied inside `lookup_objective_targets()`/`target_map_df()` (the only two target entry points),
+so the SQL QL path (`ql_sync` → `runner.run_levels(objective_targets=...)` → `target_map` view) and the
+PREAGGREGATED modules (pass `project_config["objective_targets"]`) both get it with no template change.
+QL-time, not frozen; `ql-project` uses the union of the same-base segments' values. Invalid value →
+ValueError (item fails); unknown market → warning. Full contract: docs/dsl-reference.md
+"objective_targets".
 
 **Mode Analytics client** (`pipeline_lib/lookups/mode_client.py`): THE single Mode implementation — `queue_lookup.py`,
 `project_lookup.py` and `objective_cache.py` (all three in `pipeline_lib/lookups/`) are thin users (SQL + caching only, zero REST plumbing).
