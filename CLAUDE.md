@@ -389,6 +389,16 @@ change is needed when dropping in new SQL. DataFrame helpers
 `lookup_project_name()` is a plain scalar lookup (no DuckDB view) consumed directly by
 `ql_sync.write_ql_table`.
 
+**Falcon market resolution — STAGING ONLY (2026-11, Mercury deprecation)**: a replacement
+contributor → market procedure on the Falcon tables (`appenlens_prd.falcon.*`: rosters,
+max-bill, queue details, markets) lives in `pipeline_lib/lookups/falcon_staging.py` +
+`pipeline_lib/sql/mode_falcon/` (queries, README, and `falcon_project_map.csv` = pipeline id →
+staffing group / name fallback), compared against the frozen eval `market` by
+`utils/falcon_staging_compare.py` (`--refresh` pulls from Mode; output in `.cache/falcon_staging/`).
+It is deliberately NOT wired into the pipeline — do not import it from transform/QL code until it
+has been validated and promoted. It resolves a market only (no project objective): see the README's
+"Known semantic differences".
+
 **DSL `objective_targets` fallback (2026-11, FOB-668)**: optional top-level DSL key
 `{"<MARKET>": target, "*": target}` (0–100 or 0–1) filling the target of the objectives that have **no**
 Quality target in Mercury — Mercury always wins, the fallback never overrides a cached target. Market →

@@ -16,3 +16,5 @@ sample/
 
 .*
 !.gitignore
+# Falcon staging: the project map is versioned config, not data
+!pipeline_lib/sql/mode_falcon/falcon_project_map.csv

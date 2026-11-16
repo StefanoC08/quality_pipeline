@@ -1,0 +1,42 @@
+pipeline_project_id,codename,staffing_groups,roster_project_names,maxbill_project_names,notes
+a01TR00000MBnn8YAD-0,Allamanda,PDO_FB_ADS_CONTENT_UNDERSTANDING,,,
+a01TR00000NBVZbYAP-0,Baikal,PDO_PROMOTIONAL_ADS_COUPON_ACCURACY,,,
+a01TR00000yKfXaYAK-0,Baneberry,PDO_BACKGROUND_GEN_SAFETY_ADS_ESC,,,
+a01TR00000TFCZeYAP-0,Bay,,Falcon Community Notes (Bay),,no staffing group and no max-bill rows found: roster only (no queue disambiguation)
+a01TR00000MBZKQYA5-1,Calathea,PDO_OBJECTIVE_QUALITY_FOR_THREADS,,,historical segment
+a01TR00000MBZKQYA5-2,Calathea,PDO_OBJECTIVE_QUALITY_FOR_THREADS,,,historical segment
+a01TR00000MBZKQYA5-3,Calathea,PDO_OBJECTIVE_QUALITY_FOR_THREADS,,,
+a01TR00000fzBLhYAM-0,Chive,PDO_AVRP,,,
+a01TR00000fzBLhYAM-1,Chive,PDO_AVRP,,,historical segment
+a01Hs00001q1a2VIAQ-0,Churchill Correctness - Media,PDO_CRAWLING_CORRECTNESS_MEDIA,,,PREAGGREGATED
+a01Hs00001q1a18IAA-0,Churchill IA Media,PDO_CRAWLING_INTERACTIVE_ANNOTATION_MEDIA,,,
+a01Hs00001q1a21IAA-0,Churchill IA Variants,PDO_CRAWLING_INTERACTIVE_ANNOTATION_VARIANTS,,,
+a01Hs00001q1a2uIAA-0,Churchill Price and Availability,PDO_CRAWLING_CATALOG_INTERACTIVE_ANNOTATION,,,PREAGGREGATED
+a01Hs00001q1a2WIAQ-0,Churchill Structured,PDO_CRAWLING_STRUCTURED_DESCRIPTION,,,PREAGGREGATED
+a01Hs00001ocUa8IAE-0,Conness,PDO_IG_OFF_TOPIC_RELEVANCE_ADS_PAE,,,
+a01TR00000wjY4CYAU-0,Evergreen,PDO_PDP_EXTRACTION,,,
+a01TR00000uGiJTYA0-0,Gladiolus,PDO_MRS_ROBOTICS_ANNOTATIONS,,,historical project
+a01TR00000QHbkAYAT-0,Lantana,PDO_LLM_FOR_AD_CLASSIFICATION,,,
+a01TR00000hrnRgYAI-0,Mahogany,PDO_MRS_MEDIA_FOUNDATIONS,,,historical segment
+a01TR00000hrnRgYAI-1,Mahogany,PDO_MRS_MEDIA_FOUNDATIONS,,,
+a01iM0000038A0TQAU-0,Melody,PDO_MF_AUDIO,,,
+a01Hs00001ocUgFIAU-0,Montecito,PDO_MARKETPLACE_ADS,,,historical segment
+a01Hs00001ocUgFIAU-1,Montecito,PDO_MARKETPLACE_ADS,,,
+a01Hs00001ocUZnIAM-1,Murray,PDO_MARKETPLACE_CONTEXTUAL_ADS,,,OldGL/NewGL segments share the staffing group
+a01Hs00001ocUZnIAM-2,Murray,PDO_MARKETPLACE_CONTEXTUAL_ADS,,,OldGL/NewGL segments share the staffing group
+a01Hs00001ocUa3IAE-0,Ogden,PDO_CENTRALIZED_OOPS,,,Main/Experimental segments share the staffing group
+a01Hs00001ocUa3IAE-1,Ogden,PDO_CENTRALIZED_OOPS,,,Main/Experimental segments share the staffing group
+a01Hs00001ocUiNIAU-0,Periwinkle,PDO_TEXT_GUIDED_IMAGE_GENERATION,,,
+a01Hs00001ocUaWIAU-0,Rincon,PDO_IG_BRANDED_CONTENT,,,
+a01Hs00001ocUgEIAU-0,Santiago,PDO_NPNC,,,historical segment
+a01Hs00001ocUgEIAU-1,Santiago,PDO_NPNC,,,
+a01TR00000sIQplYAG-0,Sedum,PDO_SHOP_ADS_SHIPPING_AND_RETURNS_WEBSITE_LABELING,,,
+a01TR00000rdZKPYA2-0,Snapdragon,PDO_TEXT_OVERLAY,Falcon MGenAI - Text Overlay Replacement Training Standalone (Snapdragon),,roster rows carry no staffing group
+a01TR00000Eb8KdYAJ-0,Stonecoal v4 3PD,PDO_RESTRICTED_TOPICS_CLASSIFICATION_V4_3PD,,,
+a01TR00000hKP4qYAG-0,Teapot,,Falcon Page Quality Eval Yukon (Teapot),,PREAGGREGATED; no staffing group and no max-bill rows found
+a01TR00000hKP4qYAG-1,Teapot,,Falcon Page Quality Eval Yukon (Teapot),,PREAGGREGATED; no staffing group and no max-bill rows found
+a01Hs00001ocUabIAE-0,Uolo,,Falcon UCI FB (Uolo) v2|Falcon UCI FB (Uolo v2) - Uolo-A|Falcon UCI_Auditors (Uolo_Auditors),Community Review: URLs / Images / Videos / IG / Ads,no staffing group: name fallback on both tables
+a01TR00000MGcpSYAT-0,Verbena,PDO_MGENAI_VIDEO_EXPANSION,,,
+a01TR000011RENbYAO-0,Waxmallow,PDO_WHATSAPP_EXTERNAL_RATINGS,,,
+a01TR000011RENbYAO-1,Waxmallow,PDO_WHATSAPP_EXTERNAL_RATINGS,,,QF segment
+a01TR000011RENbYAO-2,Waxmallow,PDO_WHATSAPP_VSR_MOS_STUDIES,,,VSR MOS: own staffing group (no objective_scope needed)
