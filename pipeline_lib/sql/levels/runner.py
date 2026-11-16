@@ -40,7 +40,10 @@ KNOWN_BASES = ("halo", "multi", "audit", "ordm")
 
 # Consensus rule of the multi-review fact derivation (DSL key `consensus_rule`). Only
 # fact_ordm.sql honours "plurality"; the other templates ignore the parameter.
-CONSENSUS_RULES = ("majority", "plurality", "plurality_median")
+# "precomputed" (ordm only): the transformer supplies the consensus of each (job, label) in
+# `auditor_response` - for projects whose consensus spans weeks/files (fact_ordm only ever
+# sees one reporting week) or follows a rule the SQL doesn't implement.
+CONSENSUS_RULES = ("majority", "plurality", "plurality_median", "precomputed")
 
 # Unit of agreement (DSL key `agreement_unit`): "label" (default) = label-based scores; "job" =
 # a job agrees only when every label agrees (job_override_score from fact_ordm.sql, score becomes
@@ -139,6 +142,8 @@ def run_levels(
         raise ValueError(f"unknown consensus_rule '{consensus_rule}' (expected one of {CONSENSUS_RULES})")
     if agreement_unit not in AGREEMENT_UNITS:
         raise ValueError(f"unknown agreement_unit '{agreement_unit}' (expected one of {AGREEMENT_UNITS})")
+    if consensus_rule == "precomputed" and base != "ordm":
+        raise ValueError(f"consensus_rule 'precomputed' is only supported for base 'ordm' (got '{base}')")
     if agreement_unit == "job" and base != "ordm":
         raise ValueError(f"agreement_unit 'job' is only supported for base 'ordm' (got '{base}')")
 

@@ -1,12 +1,21 @@
 # Project a01iM0000038A0TQAU — Falcon MF Audio (Melody), FOB-571
 #
-# Multi-review ordinal (base `ordm`), PLURALITY consensus with median tie-break
-# (DSL `consensus_rule: plurality_median`), LABEL-based agreement (DSL `agreement_unit: label`).
+# Multi-review ordinal (base `ordm`), consensus PRECOMPUTED here (DSL `consensus_rule:
+# precomputed`, written in `auditor_response`), LABEL-based agreement (DSL `agreement_unit: label`).
 # Source: HALO/SRT exports, one row per (job, rater) response; the rater's answers sit in a JSON
 # `payload` cell: {"type":"TAGGING","role":"RESULT","payload":[{"values":{<field>: <answer>}}]}.
 #
 # Scoring is aligned with the PM team's own "MF Audio Production Workbook" (How to Use tab,
-# 2026-11-09), which is the reference the WBR numbers are checked against:
+# 2026-11-09, and the agreement rules Amy Sutton shared on 2026-11-12), which is the reference
+# the WBR numbers are checked against:
+#   Voting ratings: audio_reviewable "Yes" (content unavailable / foreign language excluded).
+#   Scored ratings: the voting ones with one_human_speaker "Yes" - no-speaker ratings VOTE in
+#       the consensus but are not scored (the only reading that reproduces the workbook).
+#   Consensus per (job, dimension) over ALL the project's ratings, whatever their week: most
+#       common rating, a tie goes to the rating closest to the job's mean (higher on equal
+#       distance), no minimum number of ratings. fact_ordm only sees one week, hence the
+#       precomputation in the project index below.
+#   Training tabs (clean_train) are scored like production, as the workbook does.
 #   Clean workflows (clean_prod, spk_clean_prod): one scored dimension, `audio_quality`.
 #   Noisy workflows (noisy_prod, video_vion_noisy_prod): three dimensions `nmos`/`smos`/`omos`,
 #       each scored independently; the contributor's noisy agreement is the mean of the three.
@@ -16,9 +25,8 @@
 # score (fact_ordm: weight_correct / weight_total) equals the workbook's combined figure.
 # All dimensions use the 5-point scale Bad/Poor/Fair/Good/Excellent (encoded 1..5, so
 # fact_ordm's TRY_CAST can apply the +/-1 tolerance). `one_human_speaker` is NOT an agreement
-# dimension in the workbook (it is a separate "speaker accuracy" KPI) and is not emitted.
-# `audio_reviewable` only gates eligibility: any value other than "Yes" (content_unavailable,
-# foreign_language) drops that rater's row; the other raters of the job keep theirs.
+# dimension in the workbook (it is a separate "speaker accuracy" KPI) and is not emitted; it
+# only gates eligibility together with `audio_reviewable` (see above).
 #
 # Export shapes handled:
 #   * Old daily exports (until ~2026-10-26): srt_annotator_id/srt_job_id/srt_queue_* plus a `ds`
@@ -28,7 +36,9 @@
 #   * New exports (2026-10-30 on): multi-tab workbooks (one tab per queue, sometimes the same
 #     queue twice - e.g. "Clean" and "Clean 115"), `submitted_pt` = actual rating date (PT),
 #     rater as `srt_user_id` - absent on some tabs, which only carry the HALO `annotator_id`;
-#     those are mapped to the SRT id through the HALO->SRT pairs seen in the project's files.
+#     those are mapped to the SRT id through the HALO->SRT pairs seen in the project's files,
+#     completed by the DSL `module_config.halo_rater_map` ({halo_id: srt_id}) for raters never
+#     exported with their SRT id.
 #     A few rows have a blank srt_job_id: mapped through halo_job_id the same way.
 # Files are cumulative/overlapping and the PM drops the same file in several week folders, so
 # each file keeps only the responses rated in ITS folder's week (reporting_week). Overlapping
@@ -60,6 +70,8 @@ REQUIRED_COLUMNS = [JOB_SRT_COLUMN, "response_id", "payload"]
 
 REVIEWABLE_FIELD = "audio_reviewable"
 REVIEWABLE_OK    = "yes"
+SPEAKER_FIELD    = "one_human_speaker"
+SPEAKER_OK       = "yes"
 
 SCALE = {"bad": "1", "poor": "2", "fair": "3", "good": "4", "excellent": "5"}
 
@@ -78,11 +90,11 @@ RAW_FILE_EXTS   = (".xlsx", ".xls", ".csv")
 # --------------------------------------------------------------------------------------------
 
 def _read_workbook(file_path):
-    """All non-training tabs of a workbook, concatenated (each tab tagged with its name)."""
+    """All tabs of a workbook, concatenated (each tab tagged with its name). Training tabs are
+    included ON PURPOSE: the PM workbook scores them too (WE 10/9 counts 311 clean_train
+    ratings); their queue_name keeps them distinguishable downstream."""
     with pd.ExcelFile(file_path, engine="openpyxl") as workbook:
-        sheets = [s for s in workbook.sheet_names if "train" not in s.casefold()]
-        if not sheets:
-            raise ValueError(f"Melody workbook has only training sheets: {workbook.sheet_names}")
+        sheets = list(workbook.sheet_names)
         frames = []
         for name in sheets:
             frame = pd.read_excel(workbook, sheet_name=name, dtype=str, keep_default_na=False)
@@ -152,12 +164,54 @@ def _pair_map(keys, values):
     return dict(zip(counts["k"], counts["v"]))
 
 
+def _pick_consensus(values):
+    """PM-workbook consensus of one (job, dimension): the most common rating; a tie goes to the
+    tied rating closest to the mean of ALL the job's ratings, the higher one on equal distance
+    (reproduces the workbook on the 10/30 Noisy data, where the lower pick is off by 0.1 pt).
+    No minimum number of ratings: a lone rating is its own consensus."""
+    counts = values.value_counts()
+    top = counts.index[counts == counts.max()]
+    if len(top) == 1:
+        return top[0]
+    mean = values.mean()
+    dist = [(abs(v - mean), -v) for v in top]
+    return top[dist.index(min(dist))]
+
+
+def _consensus_map(frames):
+    """(srt job_id, dimension) -> consensus step ("1".."5") over every voting rating of the
+    project: one per response_id with audio_reviewable "Yes" - WHATEVER the speaker answer.
+    Only that combination (no-speaker ratings vote but are not scored) reproduces every cell of
+    the workbook's Combined Trends from its own Raw Data (checked 2026-11-16, WE 10/2-11/6)."""
+    if not frames:
+        return {}
+    allr = pd.concat(frames, ignore_index=True)
+    allr = allr[(allr["response_id"] != "") & (allr["job_id"] != "")]
+    allr = allr.drop_duplicates(subset="response_id")
+    values = allr["payload"].apply(_parse_payload)
+    ok = values.apply(lambda v: v is not None
+                      and _norm(v.get(REVIEWABLE_FIELD)) == REVIEWABLE_OK).astype(bool)
+    allr, values = allr[ok], values[ok]
+    parts = []
+    for label in {l for labels in WORKFLOW_LABELS.values() for l in labels}:
+        step = values.apply(lambda v: SCALE.get(_norm(v.get(label))))
+        sel = step.notnull()
+        parts.append(pd.DataFrame({"job_id": allr.loc[sel, "job_id"].values, "label": label,
+                                   "x": step[sel].astype(int).values}))
+    ratings = pd.concat(parts, ignore_index=True)
+    if ratings.empty:
+        return {}
+    picked = ratings.groupby(["job_id", "label"])["x"].apply(_pick_consensus)
+    return {k: str(int(v)) for k, v in picked.items()}
+
+
 def _project_index(raw_file_path):
     files = _project_raw_files(raw_file_path)
     key = tuple((f, os.path.getmtime(f), os.path.getsize(f)) for f in files)
     if key in _INDEX_CACHE:
         return _INDEX_CACHE[key]
 
+    loaded = []
     first_ds, rater_keys, rater_vals, job_keys, job_vals = [], [], [], [], []
     for path in files:
         try:
@@ -165,8 +219,10 @@ def _project_index(raw_file_path):
         except Exception as e:  # an unreadable sibling must not block this file
             logger.warning(f"Melody index: skipping unreadable file {path}: {e}")
             continue
-        if df.empty or "response_id" not in df.columns:
+        if df.empty or "response_id" not in df.columns or "payload" not in df.columns:
             continue
+        df.columns = [str(c).strip() for c in df.columns]
+        loaded.append(df)
         if SNAPSHOT_COLUMN in df.columns:
             ds = pd.to_datetime(_text(df[SNAPSHOT_COLUMN]).str[:10], errors="coerce")
             first_ds.append(pd.DataFrame({"response_id": _text(df["response_id"]), "ds": ds}))
@@ -180,11 +236,22 @@ def _project_index(raw_file_path):
         first_seen = all_ds.groupby("response_id")["ds"].min().dt.strftime("%Y-%m-%d").to_dict()
     else:
         first_seen = {}
+    job_map = _pair_map(pd.concat(job_keys), pd.concat(job_vals)) if job_keys else {}
+
+    # Second pass: the cross-week consensus needs the SRT job id of every rating.
+    rating_frames = []
+    for df in loaded:
+        job = _first_value(df, [JOB_SRT_COLUMN])
+        job = job.where(job != "", _first_value(df, [JOB_HALO_COLUMN]).map(job_map).fillna(""))
+        rating_frames.append(pd.DataFrame({"response_id": _text(df["response_id"]),
+                                           "job_id": job, "payload": df["payload"]}))
+
     index = {
         "files": len(files),
         "first_seen": first_seen,
         "rater_halo_to_srt": _pair_map(pd.concat(rater_keys), pd.concat(rater_vals)) if rater_keys else {},
-        "job_halo_to_srt": _pair_map(pd.concat(job_keys), pd.concat(job_vals)) if job_keys else {},
+        "job_halo_to_srt": job_map,
+        "consensus": _consensus_map(rating_frames),
     }
     _INDEX_CACHE.clear()
     _INDEX_CACHE[key] = index
@@ -231,7 +298,7 @@ def adhoc_transform(df, stats, module_config):
 
     raw_file_path = module_config.get("raw_file_path")
     index = _project_index(raw_file_path) if raw_file_path else \
-        {"files": 0, "first_seen": {}, "rater_halo_to_srt": {}, "job_halo_to_srt": {}}
+        {"files": 0, "first_seen": {}, "rater_halo_to_srt": {}, "job_halo_to_srt": {}, "consensus": {}}
     stats["index_files_scanned"] = index["files"]
 
     df = df.copy()
@@ -275,7 +342,12 @@ def adhoc_transform(df, stats, module_config):
     rater = _first_value(df, RATER_SRT_COLUMNS)
     halo_rater = _first_value(df, RATER_HALO_COLUMNS)
     need_map = (rater == "") & (halo_rater != "")
-    rater = rater.where(~need_map, halo_rater.map(index["rater_halo_to_srt"]).fillna(""))
+    # DSL module_config.halo_rater_map {halo_id: srt_id} completes/overrides the pairs seen in
+    # the files (raters who only ever appear with their HALO id in our exports).
+    rater_map = dict(index["rater_halo_to_srt"])
+    rater_map.update({str(k).strip(): str(v).strip()
+                      for k, v in (module_config.get("halo_rater_map") or {}).items()})
+    rater = rater.where(~need_map, halo_rater.map(rater_map).fillna(""))
     stats["rater_id_mapped_from_halo"] = int((need_map & (rater != "")).sum())
     stats["skipped_unmapped_halo_rater"] = int((need_map & (rater == "")).sum())
     df["rater_id"] = rater
@@ -313,6 +385,11 @@ def adhoc_transform(df, stats, module_config):
     stats["skipped_not_reviewable"] = int((~reviewable).sum())
     df, values = df[reviewable].copy(), values[reviewable]
 
+    # Only ratings with a human speaker are scored (and vote in the consensus).
+    speaker = values.apply(lambda v: _norm(v.get(SPEAKER_FIELD)) == SPEAKER_OK).astype(bool)
+    stats["skipped_no_human_speaker"] = int((~speaker).sum())
+    df, values = df[speaker].copy(), values[speaker]
+
     wf = values.apply(_workflow_of).astype(object)
     stats["skipped_no_scored_dimension"] = int(wf.isnull().sum())
     df, values, wf = df[wf.notnull()].copy(), values[wf.notnull()], wf[wf.notnull()]
@@ -337,8 +414,15 @@ def adhoc_transform(df, stats, module_config):
             part["parent_label"] = label
             part["rater_response"] = resp[keep]
             part["weight"] = weight
+            # Cross-week consensus (DSL consensus_rule "precomputed" reads it from here).
+            part["auditor_response"] = [index["consensus"].get((j, label))
+                                        for j in part["job_id"].astype(str)]
             out.append(part)
 
+    missing_consensus = sum(int(p["auditor_response"].isnull().sum()) for p in out)
+    stats["labels_without_consensus"] = missing_consensus
+    if missing_consensus:
+        logger.warning(f"{missing_consensus} Melody label row(s) have no precomputed consensus")
     stats["skipped_blank_label_value"] = blank
     stats["discarded_unknown_label_value"] = int(sum(unknown.values()))
     if unknown:

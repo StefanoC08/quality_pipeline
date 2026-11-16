@@ -13,7 +13,7 @@
 -- 0 otherwise; NULL - the job is not scorable (fact_job gives it jobs_total = 0) - when any of
 -- the rater's labels has no consensus (agreement can then be neither confirmed nor denied).
 --
--- Rendered by runner.py with: {input_path}, {consensus_rule} ('majority' | 'plurality' | 'plurality_median'),
+-- Rendered by runner.py with: {input_path}, {consensus_rule} ('majority' | 'plurality' | 'plurality_median' | 'precomputed'),
 -- {agreement_unit} ('label' | 'job').
 WITH filtered AS (
     SELECT *
@@ -115,7 +115,17 @@ label_final_decision AS (
 label_correct AS (
     SELECT pipeline_project_id, job_id, label, rater_response AS consensus_response
     FROM label_final_decision
-    WHERE is_there_consensus = 1 AND majority = 1
+    WHERE '{consensus_rule}' <> 'precomputed'
+      AND is_there_consensus = 1 AND majority = 1
+    UNION ALL
+    -- precomputed (DSL `consensus_rule: precomputed`): the transformer already resolved the
+    -- consensus of each (job, label) - e.g. over every week of the project, which this query
+    -- cannot see - and wrote it in auditor_response. A (job, label) without it has no consensus.
+    SELECT pipeline_project_id, job_id, label, MAX(NULLIF(auditor_response, '')) AS consensus_response
+    FROM kept
+    WHERE '{consensus_rule}' = 'precomputed'
+    GROUP BY pipeline_project_id, job_id, label
+    HAVING MAX(NULLIF(auditor_response, '')) IS NOT NULL
 ),
 flagged AS (
     SELECT
