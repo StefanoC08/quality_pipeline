@@ -227,7 +227,9 @@ DATASET_HEADER = {
 
     "OOPS_EXPORT": ["jobStatus", "jobTitle", "projectId", "contributor_data_actor_id", "contributor_data_queue_name"],
 
-    "MELODY_EXPORT": ["srt_job_id", "srt_annotator_id", "response_id", "payload", "ds"],
+    # Minimal common core of the old (srt_annotator_id + ds) and new (annotator_id/srt_user_id +
+    # submitted_pt) Melody exports; the module itself checks the rater/date columns.
+    "MELODY_EXPORT": ["srt_job_id", "response_id", "payload"],
 }
 
 

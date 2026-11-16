@@ -1,21 +1,40 @@
 # Project a01iM0000038A0TQAU — Falcon MF Audio (Melody), FOB-571
 #
-# Multi-review ordinal (base `ordm`) with PLURALITY consensus (DSL `consensus_rule: plurality`).
-# Source: a HALO/SRT export, one row per (job, rater) response, the rater's answers sit in a JSON
+# Multi-review ordinal (base `ordm`), PLURALITY consensus with median tie-break
+# (DSL `consensus_rule: plurality_median`), LABEL-based agreement (DSL `agreement_unit: label`).
+# Source: HALO/SRT exports, one row per (job, rater) response; the rater's answers sit in a JSON
 # `payload` cell: {"type":"TAGGING","role":"RESULT","payload":[{"values":{<field>: <answer>}}]}.
 #
-# Scored fields (ticket FOB-571):
-#   audio_quality     Excellent/Good/Fair/Poor — ordinal, agrees when within +/-1 of the consensus.
-#                     Encoded 4/3/2/1 so fact_ordm.sql's TRY_CAST(... AS INTEGER) can apply the +/-1.
-#   one_human_speaker Yes/No — exact match only. Deliberately left as the strings "Yes"/"No":
-#                     encoding it 1/0 would make the opposite answer look "within +/-1".
-# audio_reviewable is NOT a label: it only gates eligibility. A rater who could not review the audio
-# (`content_unavailable`, with the other fields empty) has no scorable answer, so that rater's row is
-# dropped; the other raters of the same job keep their rows.
+# Scoring is aligned with the PM team's own "MF Audio Production Workbook" (How to Use tab,
+# 2026-11-09), which is the reference the WBR numbers are checked against:
+#   Clean workflows (clean_prod, spk_clean_prod): one scored dimension, `audio_quality`.
+#   Noisy workflows (noisy_prod, video_vion_noisy_prod): three dimensions `nmos`/`smos`/`omos`,
+#       each scored independently; the contributor's noisy agreement is the mean of the three.
+#   Combined: weighted by RATINGS count across both workflows.
+# This is reproduced with label weights: a clean rating carries weight 1 on its one label, a
+# noisy rating 1/3 on each of its three labels, so every rating weighs 1 and the weighted label
+# score (fact_ordm: weight_correct / weight_total) equals the workbook's combined figure.
+# All dimensions use the 5-point scale Bad/Poor/Fair/Good/Excellent (encoded 1..5, so
+# fact_ordm's TRY_CAST can apply the +/-1 tolerance). `one_human_speaker` is NOT an agreement
+# dimension in the workbook (it is a separate "speaker accuracy" KPI) and is not emitted.
+# `audio_reviewable` only gates eligibility: any value other than "Yes" (content_unavailable,
+# foreign_language) drops that rater's row; the other raters of the job keep theirs.
 #
-# The export repeats every response once per `ds` partition (same response_id in both days of the
-# week), so rows are deduplicated on response_id before anything else.
+# Export shapes handled:
+#   * Old daily exports (until ~2026-10-26): srt_annotator_id/srt_job_id/srt_queue_* plus a `ds`
+#     column that is a CUMULATIVE SNAPSHOT date, not the rating date: every ds partition repeats
+#     every response seen so far. The rating date is therefore the FIRST ds at which the
+#     response_id appears in ANY of the project's raw files (what the PM workbook does too).
+#   * New exports (2026-10-30 on): multi-tab workbooks (one tab per queue, sometimes the same
+#     queue twice - e.g. "Clean" and "Clean 115"), `submitted_pt` = actual rating date (PT),
+#     rater as `srt_user_id` - absent on some tabs, which only carry the HALO `annotator_id`;
+#     those are mapped to the SRT id through the HALO->SRT pairs seen in the project's files.
+#     A few rows have a blank srt_job_id: mapped through halo_job_id the same way.
+# Files are cumulative/overlapping and the PM drops the same file in several week folders, so
+# each file keeps only the responses rated in ITS folder's week (reporting_week). Overlapping
+# files in one folder collapse in fact_ordm's (job, rater, label) dedup.
 
+import glob
 import json
 import os
 
@@ -27,63 +46,154 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-COLUMN_MAP = {
-    "srt_job_id":        "job_id",
-    "srt_annotator_id":  "rater_id",
-    "srt_queue_id":      "rating_queue_id",
-    "srt_queue_name":    "rating_queue_name",
-}
+RATER_SRT_COLUMNS  = ["srt_annotator_id", "srt_user_id"]     # SRT rater id (old / new export)
+RATER_HALO_COLUMNS = ["halo_annotator_id", "annotator_id"]   # HALO rater id (old / new export)
+JOB_SRT_COLUMN     = "srt_job_id"
+JOB_HALO_COLUMN    = "halo_job_id"
 
-# Rated date: the Nov-2026 export carries `submitted_pt` ("YYYY-MM-DD HH:MM:SS.mmm America/Los_Angeles",
-# the day the job was actually rated, PT); the older export only had the `ds` partition date.
-DATE_COLUMNS = ["submitted_pt", "ds"]
+# Rated date: `submitted_pt` ("YYYY-MM-DD HH:MM:SS.mmm America/Los_Angeles") when present,
+# else the first-seen `ds` snapshot date of the response across the project's files.
+SUBMITTED_COLUMN = "submitted_pt"
+SNAPSHOT_COLUMN  = "ds"
 
-# rater_id is ALWAYS the SRT id. The HALO-only `annotator_id` is deliberately NOT accepted as a
-# fallback: it would silently change every rater's identity versus previous weeks.
-REQUIRED_COLUMNS = ["srt_job_id", "srt_annotator_id", "response_id", "payload"]
+REQUIRED_COLUMNS = [JOB_SRT_COLUMN, "response_id", "payload"]
 
 REVIEWABLE_FIELD = "audio_reviewable"
 REVIEWABLE_OK    = "yes"
 
-AUDIO_QUALITY_SCALE = {"poor": "1", "fair": "2", "good": "3", "excellent": "4"}
-SPEAKER_VALUES      = {"yes": "Yes", "no": "No"}
+SCALE = {"bad": "1", "poor": "2", "fair": "3", "good": "4", "excellent": "5"}
 
-# label name -> normaliser (returns the canonical response, or None when out of vocabulary)
-LABELS = {
-    "audio_quality":     lambda v: AUDIO_QUALITY_SCALE.get(v),
-    "one_human_speaker": lambda v: SPEAKER_VALUES.get(v),
+# workflow -> {label: weight}; a row's workflow is detected from the dimensions in its payload.
+WORKFLOW_LABELS = {
+    "noisy": {"nmos": 1 / 3, "smos": 1 / 3, "omos": 1 / 3},
+    "clean": {"audio_quality": 1.0},
 }
+
+RAW_FILE_PREFIX = "Melody_"
+RAW_FILE_EXTS   = (".xlsx", ".xls", ".csv")
+
+
+# --------------------------------------------------------------------------------------------
+# Loading
+# --------------------------------------------------------------------------------------------
+
+def _read_workbook(file_path):
+    """All non-training tabs of a workbook, concatenated (each tab tagged with its name)."""
+    with pd.ExcelFile(file_path, engine="openpyxl") as workbook:
+        sheets = [s for s in workbook.sheet_names if "train" not in s.casefold()]
+        if not sheets:
+            raise ValueError(f"Melody workbook has only training sheets: {workbook.sheet_names}")
+        frames = []
+        for name in sheets:
+            frame = pd.read_excel(workbook, sheet_name=name, dtype=str, keep_default_na=False)
+            if frame.empty:
+                continue
+            frame.columns = [str(c).strip() for c in frame.columns]
+            # A tab named after its workflow supplies queue_name when the column is absent.
+            if "queue_name" not in frame.columns:
+                frame["queue_name"] = name.strip()
+            frame["_source_sheet"] = name
+            frames.append(frame)
+    logger.info(f"Loaded Melody sheet(s) {sheets} from {os.path.basename(file_path)}")
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
 
 
 def load_source(file_path):
-    """Load Melody exports, selecting the production sheet when a workbook has many tabs."""
-    if os.path.splitext(file_path)[1].lower() not in (".xlsx", ".xls"):
-        return pu.load_df_from_filepath(file_path)
+    """Load a Melody export: every non-training tab of a workbook, or a plain CSV."""
+    if os.path.splitext(file_path)[1].lower() in (".xlsx", ".xls"):
+        return _read_workbook(file_path)
+    return pu.load_df_from_filepath(file_path)
 
-    with pd.ExcelFile(file_path, engine="openpyxl") as workbook:
-        sheets = workbook.sheet_names
-        if len(sheets) == 1:
-            selected = [sheets[0]]
-        else:
-            # One tab per production workflow (e.g. noisy_prod, spk_clean_prod); training tabs
-            # (no "prod" in the name) are ignored. All production tabs are read and concatenated.
-            selected = [name for name in sheets if "prod" in name.casefold()]
-            if not selected:
-                raise ValueError(
-                    "Melody workbook has multiple sheets but none contains 'prod' "
-                    f"(case-insensitive): {sheets}"
-                )
 
-        logger.info(f"Loading Melody source sheet(s) {selected}")
-        frames = []
-        for name in selected:
-            frame = pd.read_excel(workbook, sheet_name=name, dtype=str, keep_default_na=False)
-            # A tab named after its workflow supplies queue_name when the column is absent.
-            if "queue_name" not in frame.columns and len(selected) > 1:
-                frame["queue_name"] = name
-            frames.append(frame)
-        return pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
+# --------------------------------------------------------------------------------------------
+# Project-wide index (first-seen ds per response, HALO -> SRT id maps)
+# --------------------------------------------------------------------------------------------
 
+_INDEX_CACHE = {}
+
+
+def _project_raw_files(raw_file_path):
+    """Every Melody raw export in the project's raw tree (all week folders)."""
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(raw_file_path)))
+    files = []
+    for path in glob.glob(os.path.join(project_root, "*", "*")):
+        name = os.path.basename(path)
+        if name.startswith(RAW_FILE_PREFIX) and name.lower().endswith(RAW_FILE_EXTS) \
+                and not name.startswith("~$"):
+            files.append(path)
+    return sorted(files)
+
+
+def _first_value(df, columns):
+    """Row-wise first non-blank value among `columns` (blank string when none)."""
+    out = pd.Series("", index=df.index, dtype=object)
+    for col in columns:
+        if col in df.columns:
+            out = out.where(out != "", _text(df[col]))
+    return out
+
+
+def _text(series):
+    """Stripped string values, blank for NA (tabs concatenated with different columns leave
+    NaN in the cells of the columns a tab doesn't have - astype(str) alone would give "nan")."""
+    return series.fillna("").astype(str).str.strip()
+
+
+def _pair_map(keys, values):
+    """key -> most frequent non-blank value (ambiguous keys resolve to their dominant value)."""
+    pairs = pd.DataFrame({"k": keys, "v": values})
+    pairs = pairs[(pairs["k"] != "") & (pairs["v"] != "")]
+    if pairs.empty:
+        return {}
+    counts = pairs.groupby(["k", "v"]).size().reset_index(name="n")
+    counts = counts.sort_values(["k", "n"], ascending=[True, False]).drop_duplicates("k")
+    return dict(zip(counts["k"], counts["v"]))
+
+
+def _project_index(raw_file_path):
+    files = _project_raw_files(raw_file_path)
+    key = tuple((f, os.path.getmtime(f), os.path.getsize(f)) for f in files)
+    if key in _INDEX_CACHE:
+        return _INDEX_CACHE[key]
+
+    first_ds, rater_keys, rater_vals, job_keys, job_vals = [], [], [], [], []
+    for path in files:
+        try:
+            df = load_source(path)
+        except Exception as e:  # an unreadable sibling must not block this file
+            logger.warning(f"Melody index: skipping unreadable file {path}: {e}")
+            continue
+        if df.empty or "response_id" not in df.columns:
+            continue
+        if SNAPSHOT_COLUMN in df.columns:
+            ds = pd.to_datetime(_text(df[SNAPSHOT_COLUMN]).str[:10], errors="coerce")
+            first_ds.append(pd.DataFrame({"response_id": _text(df["response_id"]), "ds": ds}))
+        rater_keys.append(_first_value(df, RATER_HALO_COLUMNS))
+        rater_vals.append(_first_value(df, RATER_SRT_COLUMNS))
+        job_keys.append(_first_value(df, [JOB_HALO_COLUMN]))
+        job_vals.append(_first_value(df, [JOB_SRT_COLUMN]))
+
+    if first_ds:
+        all_ds = pd.concat(first_ds).dropna(subset=["ds"])
+        first_seen = all_ds.groupby("response_id")["ds"].min().dt.strftime("%Y-%m-%d").to_dict()
+    else:
+        first_seen = {}
+    index = {
+        "files": len(files),
+        "first_seen": first_seen,
+        "rater_halo_to_srt": _pair_map(pd.concat(rater_keys), pd.concat(rater_vals)) if rater_keys else {},
+        "job_halo_to_srt": _pair_map(pd.concat(job_keys), pd.concat(job_vals)) if job_keys else {},
+    }
+    _INDEX_CACHE.clear()
+    _INDEX_CACHE[key] = index
+    return index
+
+
+# --------------------------------------------------------------------------------------------
+# Transform
+# --------------------------------------------------------------------------------------------
 
 def _parse_payload(raw):
     """Return the `values` dict of a payload cell, or None when it is blank/malformed."""
@@ -101,67 +211,133 @@ def _norm(value):
     return str(value).strip().lower() if value is not None else ""
 
 
-def adhoc_transform(df, stats):
+def _workflow_of(values):
+    for workflow, labels in WORKFLOW_LABELS.items():
+        if any(label in values for label in labels):
+            return workflow
+    return None
+
+
+def adhoc_transform(df, stats, module_config):
+    df.columns = [str(c).strip() for c in df.columns]
     missing = [c for c in REQUIRED_COLUMNS if c not in df.columns]
-    date_col = next((c for c in DATE_COLUMNS if c in df.columns), None)
-    if date_col is None:
-        missing.append(f"one of {DATE_COLUMNS}")
+    if not any(c in df.columns for c in RATER_SRT_COLUMNS + RATER_HALO_COLUMNS):
+        missing.append(f"one of {RATER_SRT_COLUMNS + RATER_HALO_COLUMNS}")
+    if SUBMITTED_COLUMN not in df.columns and SNAPSHOT_COLUMN not in df.columns:
+        missing.append(f"one of {[SUBMITTED_COLUMN, SNAPSHOT_COLUMN]}")
     if missing:
         stats["transform_error"] = f"missing_columns: {missing}"
         return pd.DataFrame()
-    stats["job_date_source_column"] = date_col
 
-    # Same response exported once per ds partition.
-    before = len(df)
-    df = df.drop_duplicates(subset="response_id", keep="first").copy()
-    stats["skipped_duplicate_response"] = before - len(df)
+    raw_file_path = module_config.get("raw_file_path")
+    index = _project_index(raw_file_path) if raw_file_path else \
+        {"files": 0, "first_seen": {}, "rater_halo_to_srt": {}, "job_halo_to_srt": {}}
+    stats["index_files_scanned"] = index["files"]
 
-    df["job_date"] = df[date_col]
-    df.rename(columns=COLUMN_MAP, inplace=True)
-    if "rating_queue_name" not in df.columns:
-        df["rating_queue_name"] = pd.NA
-    if "rating_queue_id" not in df.columns:
-        df["rating_queue_id"] = pd.NA
-    # `queue_name` is the production workflow (noisy_prod, spk_clean_prod, ...): kept as reference.
-    if "queue_name" in df.columns:
-        workflow = df["queue_name"].astype(str).str.strip()
-        df["audit_queue_name"] = workflow.where(workflow != "", "default_workflow")
-    else:
-        df["audit_queue_name"] = "default_workflow"
+    df = df.copy()
+    df["response_id"] = _text(df["response_id"])
 
+    # --- rated date: submitted_pt, else first-seen ds across the project's files ---------------
+    submitted = _text(df[SUBMITTED_COLUMN]).str[:10] \
+        if SUBMITTED_COLUMN in df.columns else pd.Series("", index=df.index)
+    from_ds = df["response_id"].map(index["first_seen"]).fillna("")
+    if SNAPSHOT_COLUMN in df.columns:  # response not indexed (e.g. no raw_file_path): own ds
+        own_ds = _text(df[SNAPSHOT_COLUMN]).str[:10]
+        from_ds = from_ds.where(from_ds != "", own_ds)
+    use_submitted = submitted.str.match(r"^\d{4}-\d{2}-\d{2}$")
+    df["job_date"] = submitted.where(use_submitted, from_ds)
+    stats["job_date_from_submitted_pt"] = int(use_submitted.sum())
+    stats["job_date_from_first_seen_ds"] = int((~use_submitted).sum())
     df["job_date"] = df["job_date"].apply(tu.convert_tricky_date)
     stats["skipped_invalid_datetime"] = int(df["job_date"].isnull().sum())
     df = df[df["job_date"].notnull()].copy()
 
-    df = tu.apply_id_checks(df, stats, ["job_id", "rater_id"])
+    # --- one row per response (cumulative exports / duplicated tabs) -------------------------
+    before = len(df)
+    df = df.sort_values("job_date", kind="stable").drop_duplicates(subset="response_id", keep="first")
+    stats["skipped_duplicate_response"] = before - len(df)
 
-    # Payload -> one dict of answers per row.
+    # --- keep only the folder's week ----------------------------------------------------------
+    reporting_week = module_config.get("reporting_week")
+    if reporting_week:
+        content_week = tu.compute_content_week(df["job_date"])
+        in_week = content_week == reporting_week
+        stats["skipped_outside_reporting_week"] = int((~in_week).sum())
+        if (~in_week).any():
+            stats["rows_outside_reporting_week_by_week"] = \
+                content_week[~in_week].value_counts().sort_index().to_dict()
+        df = df[in_week].copy()
+        if df.empty:
+            stats["transform_error"] = "no_rows_in_reporting_week"
+            return pd.DataFrame()
+
+    # --- ids: SRT rater / SRT job, HALO ids mapped through the project index -------------------
+    rater = _first_value(df, RATER_SRT_COLUMNS)
+    halo_rater = _first_value(df, RATER_HALO_COLUMNS)
+    need_map = (rater == "") & (halo_rater != "")
+    rater = rater.where(~need_map, halo_rater.map(index["rater_halo_to_srt"]).fillna(""))
+    stats["rater_id_mapped_from_halo"] = int((need_map & (rater != "")).sum())
+    stats["skipped_unmapped_halo_rater"] = int((need_map & (rater == "")).sum())
+    df["rater_id"] = rater
+
+    job = _first_value(df, [JOB_SRT_COLUMN])
+    halo_job = _first_value(df, [JOB_HALO_COLUMN])
+    need_job = (job == "") & (halo_job != "")
+    job = job.where(~need_job, halo_job.map(index["job_halo_to_srt"]).fillna(""))
+    stats["job_id_mapped_from_halo"] = int((need_job & (job != "")).sum())
+    df["job_id"] = job
+
+    blank_ids = (df["rater_id"] == "") | (df["job_id"] == "")
+    stats["skipped_missing_srt_id"] = int(blank_ids.sum()) - stats["skipped_unmapped_halo_rater"]
+    df = df[~blank_ids].copy()
+
+    df["rating_queue_id"] = df["srt_queue_id"] if "srt_queue_id" in df.columns else pd.NA
+    df["rating_queue_name"] = df["srt_queue_name"] if "srt_queue_name" in df.columns else pd.NA
+    # `queue_name` is the production workflow (clean_prod, noisy_prod, ...): kept as reference.
+    workflow = _text(df["queue_name"]) if "queue_name" in df.columns \
+        else pd.Series("", index=df.index)
+    df["audit_queue_name"] = workflow.where(workflow != "", "default_workflow")
+
+    df = tu.apply_id_checks(df, stats, ["job_id", "rater_id"])
+    if df.empty:
+        stats["transform_error"] = "df_empty_after_filtering"
+        return pd.DataFrame()
+
+    # --- payload -> answers -------------------------------------------------------------------
     values = df["payload"].apply(_parse_payload)
     no_payload = values.isnull()
     stats["skipped_missing_payload"] = int(no_payload.sum())
     df, values = df[~no_payload].copy(), values[~no_payload]
 
-    # Eligibility gate: audio_reviewable must be "Yes" for the rater's answers to count.
-    reviewable = values.apply(lambda v: _norm(v.get(REVIEWABLE_FIELD)) == REVIEWABLE_OK)
+    reviewable = values.apply(lambda v: _norm(v.get(REVIEWABLE_FIELD)) == REVIEWABLE_OK).astype(bool)
     stats["skipped_not_reviewable"] = int((~reviewable).sum())
     df, values = df[reviewable].copy(), values[reviewable]
 
-    # Unpivot to one row per (job, rater, label).
+    wf = values.apply(_workflow_of).astype(object)
+    stats["skipped_no_scored_dimension"] = int(wf.isnull().sum())
+    df, values, wf = df[wf.notnull()].copy(), values[wf.notnull()], wf[wf.notnull()]
+    stats["ratings_by_workflow"] = {str(k): int(v) for k, v in wf.value_counts().items()}
+
+    # --- unpivot to one row per (job, rater, label) -------------------------------------------
     base_cols = ["audit_queue_name", "rating_queue_id", "rating_queue_name", "job_date", "job_id", "rater_id"]
     out = []
     unknown, blank = {}, 0
-    for label, normalise in LABELS.items():
-        raw = values.apply(lambda v: _norm(v.get(label)))
-        resp = raw.map(normalise)
-        is_blank = raw == ""
-        blank += int(is_blank.sum())
-        bad = resp.isnull() & ~is_blank
-        for v in raw[bad].unique():
-            unknown[f"{label}={v}"] = int((raw[bad] == v).sum())
-        part = df.loc[resp.notnull(), base_cols].copy()
-        part["parent_label"] = label
-        part["rater_response"] = resp[resp.notnull()]
-        out.append(part)
+    for workflow_name, labels in WORKFLOW_LABELS.items():
+        in_wf = wf == workflow_name
+        for label, weight in labels.items():
+            raw = values[in_wf].apply(lambda v: _norm(v.get(label)))
+            resp = raw.map(SCALE)
+            is_blank = raw == ""
+            blank += int(is_blank.sum())
+            bad = resp.isnull() & ~is_blank
+            for v in raw[bad].unique():
+                unknown[f"{label}={v}"] = int((raw[bad] == v).sum())
+            keep = resp.notnull()
+            part = df.loc[keep[keep].index, base_cols].copy()
+            part["parent_label"] = label
+            part["rater_response"] = resp[keep]
+            part["weight"] = weight
+            out.append(part)
 
     stats["skipped_blank_label_value"] = blank
     stats["discarded_unknown_label_value"] = int(sum(unknown.values()))
@@ -174,7 +350,6 @@ def adhoc_transform(df, stats):
         return pd.DataFrame()
 
     df = pd.concat(out, ignore_index=True)
-    df["weight"] = 1.0
     stats["rows_final"] = len(df)
     return df
 
@@ -182,6 +357,7 @@ def adhoc_transform(df, stats):
 def transform(df, project_metadata):
     stats = {"etl_module": "ADHOC-a01iM0000038A0TQAU"}
     stats["rows_before_transformation"] = len(df)
-    df = adhoc_transform(df, stats)
+    module_config = (project_metadata.get("project_config") or {}).get("module_config") or {}
+    df = adhoc_transform(df, stats, module_config)
     stats["rows_after_transformation"] = len(df)
     return df, stats
