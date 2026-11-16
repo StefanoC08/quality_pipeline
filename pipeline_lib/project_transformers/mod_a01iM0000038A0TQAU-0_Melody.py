@@ -31,8 +31,13 @@
 # Export shapes handled:
 #   * Old daily exports (until ~2026-10-26): srt_annotator_id/srt_job_id/srt_queue_* plus a `ds`
 #     column that is a CUMULATIVE SNAPSHOT date, not the rating date: every ds partition repeats
-#     every response seen so far. The rating date is therefore the FIRST ds at which the
-#     response_id appears in ANY of the project's raw files (what the PM workbook does too).
+#     every response seen so far. Rating date priority (the PM workbook's intent - mf_refresh
+#     build.py takes `submitted_pt` when the file has it, `ds` as an "approx" fallback - made
+#     deterministic instead of depending on which file it happens to read first):
+#       1. the row's own `submitted_pt`;
+#       2. the response's `submitted_pt` from ANY other project file (a new-format export that
+#          re-covers old weeks, e.g. the PM's "WA Call Report 10_05-11_2" kept in WE 2026.10.02);
+#       3. the FIRST ds at which the response_id appears in any of the project's raw files.
 #   * New exports (2026-10-30 on): multi-tab workbooks (one tab per queue, sometimes the same
 #     queue twice - e.g. "Clean" and "Clean 115"), `submitted_pt` = actual rating date (PT),
 #     rater as `srt_user_id` - absent on some tabs, which only carry the HALO `annotator_id`;
@@ -166,8 +171,10 @@ def _pair_map(keys, values):
 
 def _pick_consensus(values):
     """PM-workbook consensus of one (job, dimension): the most common rating; a tie goes to the
-    tied rating closest to the mean of ALL the job's ratings, the higher one on equal distance
-    (reproduces the workbook on the 10/30 Noisy data, where the lower pick is off by 0.1 pt).
+    tied rating closest to the mean of ALL the job's ratings, the higher one on equal distance.
+    On equal distance build.py's `min(tied, key=...)` keeps the tied rating met FIRST in its
+    input order (file-name order) - not reproducible from our side; "higher" matched every
+    weekly figure of the workbook (10/30 Noisy: the lower pick is off by 0.1 pt).
     No minimum number of ratings: a lone rating is its own consensus."""
     counts = values.value_counts()
     top = counts.index[counts == counts.max()]
@@ -212,7 +219,7 @@ def _project_index(raw_file_path):
         return _INDEX_CACHE[key]
 
     loaded = []
-    first_ds, rater_keys, rater_vals, job_keys, job_vals = [], [], [], [], []
+    first_ds, first_sub, rater_keys, rater_vals, job_keys, job_vals = [], [], [], [], [], []
     for path in files:
         try:
             df = load_source(path)
@@ -226,16 +233,25 @@ def _project_index(raw_file_path):
         if SNAPSHOT_COLUMN in df.columns:
             ds = pd.to_datetime(_text(df[SNAPSHOT_COLUMN]).str[:10], errors="coerce")
             first_ds.append(pd.DataFrame({"response_id": _text(df["response_id"]), "ds": ds}))
+        if SUBMITTED_COLUMN in df.columns:
+            sub = _text(df[SUBMITTED_COLUMN]).str[:10]
+            sub = pd.to_datetime(sub.where(sub.str.match(r"^\d{4}-\d{2}-\d{2}$")), errors="coerce")
+            first_sub.append(pd.DataFrame({"response_id": _text(df["response_id"]), "ds": sub}))
         rater_keys.append(_first_value(df, RATER_HALO_COLUMNS))
         rater_vals.append(_first_value(df, RATER_SRT_COLUMNS))
         job_keys.append(_first_value(df, [JOB_HALO_COLUMN]))
         job_vals.append(_first_value(df, [JOB_SRT_COLUMN]))
 
-    if first_ds:
-        all_ds = pd.concat(first_ds).dropna(subset=["ds"])
-        first_seen = all_ds.groupby("response_id")["ds"].min().dt.strftime("%Y-%m-%d").to_dict()
-    else:
-        first_seen = {}
+    def _earliest(parts):
+        if not parts:
+            return {}
+        dates = pd.concat(parts).dropna(subset=["ds"])
+        dates = dates[dates["response_id"] != ""]
+        return dates.groupby("response_id")["ds"].min().dt.strftime("%Y-%m-%d").to_dict()
+
+    first_seen = _earliest(first_ds)
+    # A response's submitted_pt is one fixed instant: min() only guards against a malformed copy.
+    submitted = _earliest(first_sub)
     job_map = _pair_map(pd.concat(job_keys), pd.concat(job_vals)) if job_keys else {}
 
     # Second pass: the cross-week consensus needs the SRT job id of every rating.
@@ -249,6 +265,7 @@ def _project_index(raw_file_path):
     index = {
         "files": len(files),
         "first_seen": first_seen,
+        "submitted": submitted,
         "rater_halo_to_srt": _pair_map(pd.concat(rater_keys), pd.concat(rater_vals)) if rater_keys else {},
         "job_halo_to_srt": job_map,
         "consensus": _consensus_map(rating_frames),
@@ -298,23 +315,28 @@ def adhoc_transform(df, stats, module_config):
 
     raw_file_path = module_config.get("raw_file_path")
     index = _project_index(raw_file_path) if raw_file_path else \
-        {"files": 0, "first_seen": {}, "rater_halo_to_srt": {}, "job_halo_to_srt": {}, "consensus": {}}
+        {"files": 0, "first_seen": {}, "submitted": {}, "rater_halo_to_srt": {},
+         "job_halo_to_srt": {}, "consensus": {}}
     stats["index_files_scanned"] = index["files"]
 
     df = df.copy()
     df["response_id"] = _text(df["response_id"])
 
-    # --- rated date: submitted_pt, else first-seen ds across the project's files ---------------
-    submitted = _text(df[SUBMITTED_COLUMN]).str[:10] \
+    # --- rated date: own submitted_pt > submitted_pt from another project file > first-seen ds ---
+    date_re = r"^\d{4}-\d{2}-\d{2}$"
+    own_sub = _text(df[SUBMITTED_COLUMN]).str[:10] \
         if SUBMITTED_COLUMN in df.columns else pd.Series("", index=df.index)
+    use_own = own_sub.str.match(date_re)
+    idx_sub = df["response_id"].map(index["submitted"]).fillna("")
+    use_idx = ~use_own & idx_sub.str.match(date_re)
     from_ds = df["response_id"].map(index["first_seen"]).fillna("")
     if SNAPSHOT_COLUMN in df.columns:  # response not indexed (e.g. no raw_file_path): own ds
         own_ds = _text(df[SNAPSHOT_COLUMN]).str[:10]
         from_ds = from_ds.where(from_ds != "", own_ds)
-    use_submitted = submitted.str.match(r"^\d{4}-\d{2}-\d{2}$")
-    df["job_date"] = submitted.where(use_submitted, from_ds)
-    stats["job_date_from_submitted_pt"] = int(use_submitted.sum())
-    stats["job_date_from_first_seen_ds"] = int((~use_submitted).sum())
+    df["job_date"] = own_sub.where(use_own, idx_sub.where(use_idx, from_ds))
+    stats["job_date_from_submitted_pt"] = int(use_own.sum())
+    stats["job_date_from_indexed_submitted_pt"] = int(use_idx.sum())
+    stats["job_date_from_first_seen_ds"] = int((~use_own & ~use_idx).sum())
     df["job_date"] = df["job_date"].apply(tu.convert_tricky_date)
     stats["skipped_invalid_datetime"] = int(df["job_date"].isnull().sum())
     df = df[df["job_date"].notnull()].copy()
