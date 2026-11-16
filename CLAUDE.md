@@ -425,7 +425,7 @@ exist.
 
 ## Non-obvious invariants and gotchas
 
-**`START_DATE_DEFAULT` gates all processing**: `config.py` hardcodes `"2025-07-01"` as the earliest
+**`START_DATE_DEFAULT` gates all processing**: `config.py` hardcodes `"2026-05-01"` as the earliest
 allowed date, regardless of a project's `project_start_date`.
 
 **Objective freezing is transform-time**: `project_objective_id`/`market` are written once into the
