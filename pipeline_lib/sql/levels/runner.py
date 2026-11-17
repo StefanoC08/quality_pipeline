@@ -114,7 +114,7 @@ TARGET_MAP_DTYPES = {"market": "string", "target": "float64", "target_source": "
 
 
 def _register_maps(con: duckdb.DuckDBPyConnection, project_id: str, objective_targets=None,
-                   target_project_ids=None) -> None:
+                   target_project_ids=None, reporting_week=None) -> None:
     """Expose the lookup views the templates join on.
 
     obj_map / market_map (objective cache, Mercury-era): fallback ONLY for old parquet
@@ -127,13 +127,16 @@ def _register_maps(con: duckdb.DuckDBPyConnection, project_id: str, objective_ta
     are the pipeline segment ids whose targets apply (the cross-segment project grain
     passes every sibling in its union); the markets present in eval_input are passed as
     extra markets so the DSL "*" default reaches markets no other source knows about.
+    `reporting_week` selects the Falcon target valid for that week (start/end interval,
+    else the nearest one), so a reprocessed past week keeps its own target.
     Always registered with its 3 typed columns, even when empty (DuckDB needs the schema)."""
     con.register("obj_map", objective_cache.contributor_map_df(project_id))
     con.register("market_map", objective_cache.market_map_df(project_id))
     markets = [row[0] for row in con.execute(
         "SELECT DISTINCT market FROM eval_input WHERE market IS NOT NULL AND market <> ''").fetchall()]
     targets = market_resolution.target_map_df(
-        list(target_project_ids) if target_project_ids else [project_id], objective_targets, markets=markets)
+        list(target_project_ids) if target_project_ids else [project_id], objective_targets, markets=markets,
+        as_of=pd.to_datetime(reporting_week, errors="coerce") if reporting_week else None)
     targets = targets.reindex(columns=list(TARGET_MAP_DTYPES)).astype(TARGET_MAP_DTYPES)
     con.register("target_map", targets)
 
@@ -214,7 +217,7 @@ def run_levels(
     con = duckdb.connect()
     try:
         _create_input_view(con, read_expr)
-        _register_maps(con, project_id, objective_targets, target_project_ids)
+        _register_maps(con, project_id, objective_targets, target_project_ids, reporting_week)
 
         fact_sql = render_strict(_load_template(f"fact_{base}.sql"), params, f"fact_{base}.sql")
         con.execute(f"CREATE OR REPLACE TEMP TABLE fact AS {fact_sql}")

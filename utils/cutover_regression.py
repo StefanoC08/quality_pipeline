@@ -34,7 +34,7 @@ def prepare_root(root: Path) -> None:
             shutil.copy2(f, root / "Pipeline_State" / "cache" / f.name)
 
 
-def run(root: Path, since: str) -> list:
+def run(root: Path, since: str, include_deprecated: bool = False) -> list:
     import pandas as pd
     import pipeline_lib.config as cfg
     import pipeline_lib.pipeline_utils as pu
@@ -46,6 +46,13 @@ def run(root: Path, since: str) -> list:
     from pipeline_lib.lookups import objective_cache
 
     assert Path(cfg.PIPELINE_ROOT_PATH).resolve() == root.resolve(), "not running on the regression root"
+    if include_deprecated:
+        # Reprocess weeks of segments deprecated since (their masterfile row, DSL included,
+        # is kept as-is): swap the module-level lists both stages read metadata from.
+        full = pu.load_project_info(cfg.PROJECT_INFO_FILE_PATH, active_only=False, include_deprecated=True)
+        tr.project_list_df = full
+        qs.project_list_df = full
+        print("including Deprecated masterfile rows:", int((full["project_status"] == "Deprecated").sum()))
     print("market cache:", market_resolution.ensure_local_cache(), market_resolution.cache_refreshed_at())
     print("objective cache (static, project names):", objective_cache.ensure_local_cache())
     q = pd.read_csv(PROD_ROOT / "Pipeline_State" / "queues" / "transformation_queue.csv", dtype=str)
@@ -156,6 +163,8 @@ def main():
     ap.add_argument("--since", required=True, help="first reporting week (YYYY-MM-DD)")
     ap.add_argument("--root", default=str(REPO / ".cache" / "cutover_regression" / "root"))
     ap.add_argument("--compare-only", action="store_true")
+    ap.add_argument("--include-deprecated", action="store_true",
+                    help="also reprocess segments whose masterfile row is Deprecated")
     args = ap.parse_args()
     root = Path(args.root)
     if not args.compare_only:
@@ -168,7 +177,7 @@ def main():
     os.environ["FALCON_CACHE_DIR"] = str(root / ".local_falcon")
     os.environ["CACHE_DB_PATH"] = str(root / ".local_objective_cache.sqlite")
     sys.path.insert(0, str(REPO))
-    results = [] if args.compare_only else run(root, args.since)
+    results = [] if args.compare_only else run(root, args.since, args.include_deprecated)
     compare(root, args.since, results)
 
 

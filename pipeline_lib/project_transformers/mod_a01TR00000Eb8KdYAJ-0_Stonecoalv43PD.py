@@ -121,7 +121,8 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
     ]
     targets, _sources = market_resolution.lookup_market_targets(
         [project_id], (project_metadata.get("project_config") or {}).get("objective_targets"),
-        markets=set(df["_market"]))
+        markets=set(df["_market"]),
+        as_of=pd.to_datetime(weekdatestr, errors="coerce"))
 
     identity = _identity_columns(weekdatestr, project_metadata)
 

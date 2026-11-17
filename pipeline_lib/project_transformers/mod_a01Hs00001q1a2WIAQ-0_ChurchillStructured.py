@@ -276,7 +276,8 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
     markets = {resolver.resolve(str(x).strip())[0] for x in annotators[AUDIT_ANNOTATOR_ID_COLUMN]}
     targets, _sources = market_resolution.lookup_market_targets(
         [project_id], (project_metadata.get("project_config") or {}).get("objective_targets"),
-        markets=markets)
+        markets=markets,
+        as_of=pd.to_datetime(weekdatestr, errors="coerce"))
 
     rows = []
     for _, r in annotators.iterrows():

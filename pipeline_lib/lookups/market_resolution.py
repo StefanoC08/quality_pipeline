@@ -161,7 +161,7 @@ SPEC_PROGRAM = FalconSpec(
 SPEC_TARGETS = FalconSpec(
     "targets", "falcon_targets.sql",
     ("max_bill_id", "target_level", "target_type", "target_value", "is_active",
-     "target_week_starting_date", "target_week_ending_date", "created_date_utc"), 3,
+     "target_week_starting_date", "target_week_ending_date", "created_date_utc", "sub_project"), 3,
 )
 SPECS = (SPEC_ROSTER, SPEC_QUEUE_MARKET, SPEC_PROGRAM, SPEC_TARGETS)
 
@@ -525,9 +525,21 @@ def normalize_objective_targets(raw) -> dict | None:
 
 
 def falcon_market_targets(pipeline_project_ids, tables: dict | None = None, as_of=None) -> dict:
-    """{market: target} from falcon_targets for the projects' max-bills: metric_type quality
-    (the query filters it), Placeholder rows dropped, market-level before agent-level,
-    active before inactive, then the most recent week starting on/before `as_of` (today)."""
+    """{market: target} from falcon_targets for the projects' max-bills, as of `as_of` (the
+    reporting week; today when None). metric_type quality (the query filters it),
+    Placeholder rows dropped. Each target row is valid over
+    [target_week_starting_date, target_week_ending_date] (a blank bound is open).
+
+    Per market, by target level (market-level first; agent-level only when the market has
+    no market-level row at all), then GENERIC rows (blank `sub_project`) before
+    sub-project-specific ones (e.g. a max-bill's "Community Notes" row: same week, same
+    created date, different value - it targets that sub-project, not the whole market;
+    no pipeline segment is mapped to a Falcon sub_project yet):
+      1. a row whose interval COVERS `as_of` - the latest-starting one when several overlap,
+         then active before inactive, then the most recently created;
+      2. otherwise the row whose interval is NEAREST to `as_of` (distance in days to the
+         interval's closer bound, either side), then active, then most recently created -
+         the table lags and has gaps, and a target close in time beats none."""
     t = tables or load_tables()
     targets, qm = t["targets"], t["queue_market"]
     if targets.empty or qm.empty:
@@ -550,16 +562,25 @@ def falcon_market_targets(pipeline_project_ids, tables: dict | None = None, as_o
     df = df[df["target_type"].fillna("").str.strip().str.lower() != "placeholder"].copy()
     df["value"] = df["target_value"].map(normalise_target)
     df = df[df["value"].notna() & (df["value"] > 0)]
-    as_of = pd.Timestamp(as_of or datetime.now().date())
-    df["week"] = pd.to_datetime(df["target_week_starting_date"], errors="coerce")
-    df = df[df["week"].isna() | (df["week"] <= as_of)]
     if df.empty:
         return {}
+    as_of = pd.Timestamp(as_of if as_of is not None else datetime.now().date()).normalize()
+    start = pd.to_datetime(df["target_week_starting_date"], errors="coerce")
+    end = pd.to_datetime(df["target_week_ending_date"], errors="coerce")
+    df["start"] = start
+    # Days from as_of to the interval (0 = covered); a blank bound is open on that side.
+    before = (start - as_of).dt.days.where(start.notna() & (start > as_of), 0)
+    after = (as_of - end).dt.days.where(end.notna() & (end < as_of), 0)
+    df["distance"] = before + after
     df["level_rank"] = df["target_level"].fillna("").str.strip().str.lower().map(_TARGET_LEVEL_RANK).fillna(9)
+    # Old cache CSVs predate the column: every row then counts as generic.
+    sub_project = df["sub_project"] if "sub_project" in df.columns else pd.Series(pd.NA, index=df.index)
+    df["sub_rank"] = sub_project.fillna("").astype(str).str.strip().ne("").astype(int)
     df["active_rank"] = (df["is_active"].fillna("").str.strip().str.lower() != "true").astype(int)
     df["created"] = pd.to_datetime(df["created_date_utc"], errors="coerce")
-    df = df.sort_values(["market", "level_rank", "active_rank", "week", "created"],
-                        ascending=[True, True, True, False, False], na_position="last")
+    # Last key (value) only makes a residual exact tie deterministic.
+    df = df.sort_values(["market", "level_rank", "sub_rank", "distance", "start", "active_rank", "created", "value"],
+                        ascending=[True, True, True, True, False, True, False, True], na_position="last")
     return dict(df.groupby("market")["value"].first())
 
 
@@ -577,14 +598,18 @@ def mercury_backup_targets(pipeline_project_ids, tables: dict | None = None) -> 
     return out
 
 
-def lookup_market_targets(pipeline_project_ids, objective_targets=None, markets=(), tables=None) -> tuple:
+def lookup_market_targets(pipeline_project_ids, objective_targets=None, markets=(), tables=None,
+                          as_of=None) -> tuple:
     """Per-market quality targets: Falcon -> DSL `objective_targets` (explicit market, then
     "*") -> frozen Mercury backup. Returns ({market: target}, {market: source}).
+    `as_of` is the reporting week the Falcon target must be valid for (see
+    falcon_market_targets; today when None) - pass it, or a reprocessed past week gets
+    today's target.
     `markets` are extra markets to cover (e.g. those present in the data), so the DSL "*"
     default reaches markets no other source knows about."""
     if isinstance(pipeline_project_ids, str):
         pipeline_project_ids = [pipeline_project_ids]
-    falcon = falcon_market_targets(pipeline_project_ids, tables)
+    falcon = falcon_market_targets(pipeline_project_ids, tables, as_of=as_of)
     dsl = normalize_objective_targets(objective_targets) or {}
     mercury = mercury_backup_targets(pipeline_project_ids, tables)
     universe = {m for m in (set(falcon) | set(mercury) | {k for k in dsl if k != OBJECTIVE_TARGETS_DEFAULT_KEY}
@@ -602,9 +627,10 @@ def lookup_market_targets(pipeline_project_ids, objective_targets=None, markets=
     return targets, sources
 
 
-def target_map_df(pipeline_project_ids, objective_targets=None, markets=()) -> pd.DataFrame:
-    """DuckDB `target_map` view for the QL runner: (market, target, target_source)."""
-    targets, sources = lookup_market_targets(pipeline_project_ids, objective_targets, markets)
+def target_map_df(pipeline_project_ids, objective_targets=None, markets=(), as_of=None) -> pd.DataFrame:
+    """DuckDB `target_map` view for the QL runner: (market, target, target_source), as of
+    the reporting week `as_of`."""
+    targets, sources = lookup_market_targets(pipeline_project_ids, objective_targets, markets, as_of=as_of)
     return pd.DataFrame({"market": list(targets), "target": [targets[m] for m in targets],
                          "target_source": [sources[m] for m in targets]},
                         columns=["market", "target", "target_source"]).astype(

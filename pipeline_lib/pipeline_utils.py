@@ -33,7 +33,10 @@ KNOWN_PROJECT_METRICS = {
 
 # --- Load Project Masterfile DF
 
-def load_project_info(filepath, sheet_name="Project List", active_only=False):
+def load_project_info(filepath, sheet_name="Project List", active_only=False, include_deprecated=False):
+    # include_deprecated: keep Deprecated rows too (historical reprocessing of a segment
+    # deprecated after the week, e.g. utils/cutover_regression.py --include-deprecated).
+    # Hidden rows stay excluded. The live pipeline never sets it.
     logger.debug(f"Loading Project Masterfile (active_only parameter:{active_only})")
     try:
         df = pd.read_excel(filepath, sheet_name=sheet_name, engine='openpyxl')
@@ -117,7 +120,8 @@ def load_project_info(filepath, sheet_name="Project List", active_only=False):
         # Targets moved to the objective cache (Mode); no masterfile fallback available.
         df["project_target"] = pd.NA
 
-    df = df[~df["project_status"].isin(["Hidden", "Deprecated"])] # Do not include Hidden or Deprecated projects
+    excluded = ["Hidden"] if include_deprecated else ["Hidden", "Deprecated"]
+    df = df[~df["project_status"].isin(excluded)] # Do not include Hidden or Deprecated projects
 
     if active_only:
         df = df[df["project_status"] == "Active"]  # Use only active projects

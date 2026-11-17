@@ -277,7 +277,10 @@ vs `_ql-contributor-label\.csv$`, `_ql-project\.csv$` vs `_ql-project-label\.csv
 
 **SQL templates** (`pipeline_lib/sql/levels/`): 4 per-base fact derivations (`fact_halo/multi/audit/
 ordm.sql` — consensus, dedup and scoring live HERE, once) + `fact_job.sql` (job grain; `jobs_total`
-counts *scorable* jobs) + 6 shared base-agnostic level projections (`level_<level>.sql`). `runner.py`
+counts *scorable* jobs) + 6 shared base-agnostic level projections (`level_<level>.sql`). The
+(job, rater, label) dedup is **deterministic** (2026-11-17): `ROW_NUMBER()` orders by most recent
+`job_date`/`content_week`, then every column the fact reads — before that fix it had no `ORDER BY` and
+the counters of projects with conflicting duplicates changed run to run on the same parquet. `runner.py`
 renders them with a **strict** renderer that raises on unknown placeholders, normalises the input schema
 (pre-freezing parquet lacks the objective columns), and registers the objective cache as DuckDB views.
 Score rule: job-based (`job_override_score`) with label fallback for halo/audit; label-based
@@ -438,15 +441,23 @@ column before the transformer runs, a module must keep that column). Uolo declar
 `{"column": "source.market", "mode": "source"}` until its roster is fixed (then `disambiguate`).
 Informational PO: `roster_objective()` (the roster row's `project_objective_id_for_reports`, blank when
 the market has several POs — Chive V3/V4). **Targets** (`lookup_market_targets`/`target_map_df`): Falcon
-`falcon_targets` (metric quality, Placeholder dropped, market-level before agent-level, active first,
-latest week ≤ today — the table lags, a last-known target beats none; values > 1 are percentages) →
+`falcon_targets` (metric quality, Placeholder dropped, market-level before agent-level, then generic
+rows (blank `sub_project`) before sub-project-specific ones — e.g. a max-bill's "Community Notes" row,
+not a target of the whole market; **as of the
+reporting week** (2026-11-17): the row whose `[target_week_starting_date, target_week_ending_date]`
+interval covers the week (blank bound = open; latest start wins on overlap, then active, then newest),
+else the row whose interval is nearest to the week — the table lags and has gaps, a close target beats
+none; every caller passes the week as `as_of`, `None` = today; values > 1 are percentages) →
 DSL `objective_targets` (explicit market, then `"*"`) → `mercury_market_targets_frozen.csv` (built once
 by `build_mercury_target_backup()` from the `utils/mercury_backup.py` snapshot). **Cache**: durable
 `falcon_<table>.csv` + `falcon_cache_manifest.json` (+ the frozen Mercury targets) under
 `STATE_CACHE_DIR_PATH`, local verified copy in `.cache/falcon` (override `FALCON_CACHE_DIR`); Mode slots
 0–3. Staging tools kept: `falcon_staging.py` (reuses the production resolver on its own
 `.cache/falcon_staging` tables) + `utils/falcon_staging_compare.py`; `utils/cutover_regression.py`
-re-runs transform+QL for recent weeks into an isolated root and compares with production. DSL keys are
+re-runs transform+QL for recent weeks into an isolated root and compares with production. **Falcon
+market backfill (2026-11-17, weeks ≥ 2026-10-09)**: regenerated there (`--include-deprecated` also
+reprocesses segments Deprecated since), then `utils/market_backfill_promote.py` `backup` (verified sha256
+manifest, `C:\quality_backup\`) → `promote` (dry run, `--apply`) → `restore` if needed. DSL keys are
 edited with `utils/masterfile_set_dsl_key.py` (Excel COM, backup first); the Mercury tables were
 snapshotted with `utils/mercury_backup.py` into `Pipeline_State/backup/mercury_<ts>/`. `objective_scope`
 is obsolete (ignored with a warning: Falcon identifies segments by staffing group).

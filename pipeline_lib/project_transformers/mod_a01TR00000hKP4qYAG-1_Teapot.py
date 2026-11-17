@@ -243,13 +243,14 @@ def _informational_po(project_id, rater_ids, market):
     return po_id, next(iter(po_names)) if len(po_names) == 1 else pd.NA
 
 
-def _resolve_target(project_id, market, project_metadata):
+def _resolve_target(project_id, market, project_metadata, weekdatestr=None):
     """Market target (0-1) via market_resolution.lookup_market_targets (Falcon -> DSL
-    objective_targets -> Mercury backup), falling back to the masterfile's
-    project_target, else NA."""
+    objective_targets -> Mercury backup), as of the reporting week, falling back to the
+    masterfile's project_target, else NA."""
     targets, _sources = market_resolution.lookup_market_targets(
         [project_id], (project_metadata.get("project_config") or {}).get("objective_targets"),
-        markets=[market])
+        markets=[market],
+        as_of=pd.to_datetime(weekdatestr, errors="coerce") if weekdatestr else None)
     target = targets.get(market_resolution.norm_market(market))
     if target is None:
         target = project_metadata.get("project_target")
@@ -327,7 +328,7 @@ def _generate_contributor(weekdatestr, project_metadata):
 
     rows = []
     for path, market in _iter_market_files(weekdatestr, project_metadata, "contributor"):
-        target = _resolve_target(project_id, market, project_metadata)
+        target = _resolve_target(project_id, market, project_metadata, weekdatestr)
 
         rater_rows = _rater_grouped_stats(path, project_id, target)
         if rater_rows is None:
@@ -400,7 +401,7 @@ def _generate_objective(weekdatestr, project_metadata):
             print(f"[WARN] {project_id}: nessuna riga facebook in {os.path.basename(path)}")
             continue
 
-        target = _resolve_target(project_id, market, project_metadata)
+        target = _resolve_target(project_id, market, project_metadata, weekdatestr)
         score = stats["pass_rate"]
 
         # raters_above_target/raters_evaluated/pct_raters_above_target: no contributor

@@ -29,8 +29,19 @@ WITH filtered AS (
 ),
 dedup AS (
     SELECT *,
+           -- Deterministic dedup (2026-11-17): without ORDER BY the surviving duplicate
+           -- was arbitrary and the counters changed run to run on the same parquet. Keep
+           -- the most recent audit (job_date, then content_week), then a total order on
+           -- every column the fact reads, so identical input always gives identical output.
            ROW_NUMBER() OVER (
                PARTITION BY pipeline_project_id, job_id, rater_id, label
+               ORDER BY job_date DESC NULLS LAST, content_week DESC NULLS LAST,
+                        auditor_id NULLS LAST, auditor_response NULLS LAST,
+                        rater_response NULLS LAST, is_label_correct NULLS LAST,
+                        confusion_type NULLS LAST, weight NULLS LAST, rubric_credit NULLS LAST,
+                        job_override_score NULLS LAST, rating_queue_id NULLS LAST,
+                        rating_queue_name NULLS LAST, audit_queue_name NULLS LAST,
+                        market NULLS LAST, project_objective_id NULLS LAST
            ) AS row_num
     FROM filtered
 ),

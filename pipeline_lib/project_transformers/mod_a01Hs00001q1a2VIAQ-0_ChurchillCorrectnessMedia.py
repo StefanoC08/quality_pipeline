@@ -225,7 +225,8 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
     markets = {resolver.resolve(str(x))[0] for x in rater_stats_agg["reviewer_id"]}
     targets, _sources = market_resolution.lookup_market_targets(
         [project_id], (project_metadata.get("project_config") or {}).get("objective_targets"),
-        markets=markets)
+        markets=markets,
+        as_of=pd.to_datetime(weekdatestr, errors="coerce"))
 
     rows = []
     for _, r in rater_stats_agg.iterrows():
