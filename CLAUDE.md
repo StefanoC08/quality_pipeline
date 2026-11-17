@@ -576,6 +576,12 @@ Invalid value / missing `job_id`-`rater_id` columns / all jobs below threshold f
 (`invalid_min_instances_per_job` / `min_instances_columns_missing` / `all_jobs_below_min_instances`).
 Full contract: docs/dsl-reference.md "min_instances_per_job".
 
+**UQD keeps the most recent submission per (rater, job) (2026-11-17)**: `mod_uqd` stable-sorts by the
+export's `review_ts (<timezone>)` column before `drop_duplicates(keep="last")` — file order alone kept an
+older resubmission in half the cases. Counter `skipped_duplicate_submission`, `dedup_order` in the stats
+(file order when the export has no `review_ts` column). Applied forward only: weeks transformed before
+were NOT re-transformed (decision 2026-11-17).
+
 **`id_format_check()` rejects Excel-auto-formatted IDs**: any job/rater/auditor ID containing `e`/`E`
 (scientific notation) is discarded. Check raw exports if rows silently drop. All transformer modules
 run it through the shared `transformer_utils.apply_id_checks()`, which splits the drop into two

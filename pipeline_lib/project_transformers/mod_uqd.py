@@ -484,14 +484,29 @@ def uqd_transform(df, stats, mod_config):
     df = df[~combined_mask].copy()
 
     
+    # Several submissions of the same rater on the same job (resubmits seconds apart):
+    # keep the MOST RECENT one. The export's "review_ts (<timezone>)" column orders them;
+    # file order alone does not (2026-11-17: 6 of 12 such pairs in a Marketplace Search Ads
+    # week had an older submission last in the file). Stable sort, so exact-time ties and
+    # exports without a review_ts column keep the file order; unparseable timestamps sort
+    # first (a timed submission wins over an untimed one).
+    ts_col = next((c for c in df.columns if str(c).strip().lower().startswith("review_ts")), None)
+    if ts_col is not None:
+        review_ts = pd.to_datetime(df[ts_col], errors="coerce", format="mixed")
+        df = df.assign(_review_ts=review_ts).sort_values(
+            "_review_ts", kind="stable", na_position="first").drop(columns="_review_ts")
+    stats["dedup_order"] = f"latest {ts_col}" if ts_col is not None else "file order (no review_ts column)"
+
     # Keep only relevant columns (UQD queues are RATING queues; no audit queue here)
     cols = ["job_date", "rating_queue_name", "rating_queue_id", "job_id", "job_override_score", "rater_id", "rater_labels"]
     if needs_auditor:
         cols += ["auditor_id", "auditor_labels"]
     df = df[cols]
 
-    # Drop duplicates
-    df.drop_duplicates(subset=["rater_id", "job_id"], keep="last", inplace=True)
+    # Drop duplicates (the last row per (rater, job) = the most recent submission)
+    rows_before_dedup = len(df)
+    df = df.drop_duplicates(subset=["rater_id", "job_id"], keep="last")
+    stats["skipped_duplicate_submission"] = rows_before_dedup - len(df)
 
 
     # At this point, check if the dataframe is empty (after removing invalid rows)
