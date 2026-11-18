@@ -16,8 +16,14 @@ bottom of each function):
     one row of project-wide totals with the same 9 question_*_agreement columns plus
     total_reviews/double_reviews.
 
-The "objective"/"workflow" QL levels are never declared source grains here - they are
-derived in cascade from the "contributor" grain. This module opts into the engine's
+The "objective"/"workflow" QL levels (and their label twins, and stream) take their
+MEASURES from the weekly overall_stats file, not from the raters: single-market project
+(EN-PH expected), so PROJECT_MEASURES_VERBATIM below overlays the declared "project" /
+"project_label" figures onto them; only identity, contributors_active and the target
+panel come from the rater rollup. If a week has >1 market (or UNMAPPED raters) the
+overlay is skipped with a warning and the rollup below stays - an anomaly, not the
+intended state. That rollup is still built first: they are never declared source grains
+here, they are derived in cascade from the "contributor" grain. This module opts into the engine's
 CASCADE_LEVELS_HANDLED protocol for both (see the constant below): the derivation is
 still the engine's own rollup, but through
 `preaggregated_engine.rollup_with_job_fallback()`, because this project's base is
