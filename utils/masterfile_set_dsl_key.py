@@ -1,14 +1,20 @@
-"""Set a top-level key of the `_project_config` JSON (DSL) of one or more masterfile rows.
+"""Set a key of the `_project_config` JSON (DSL) of one or more masterfile rows.
 
     python utils/masterfile_set_dsl_key.py --project a01Hs00001ocUabIAE-0 \\
         --key market_signal --value '{"column": "source.market", "mode": "source"}'          # dry run
     python utils/masterfile_set_dsl_key.py ... --apply
     python utils/masterfile_set_dsl_key.py --project <id> --key market_signal --delete --apply
+    python utils/masterfile_set_dsl_key.py --project <id> \
+        --key module_config.project_measures_verbatim --value '["objective", "workflow"]'
+
+A dotted --key addresses a nested key (every parent must already exist and be an object -
+nothing is created along the path, so a typo'd parent fails instead of adding junk).
 
 The value is JSON (an object, string, number...). An existing key is replaced and the old
 value printed. The cell keeps its formatting (indented if it was, see
 masterfile_format_config.py). A key with a validator is checked before writing
-(market_signal -> pipeline_lib.market_signal.parse_spec).
+(market_signal -> pipeline_lib.market_signal.parse_spec; module_config.project_measures_verbatim
+-> preaggregated_engine.parse_project_measures_verbatim, against the row's own config).
 
 Two passes, same recipe as pipeline_lib/lookups/project_lookup.py: openpyxl (data_only,
 read-only) to find and parse, then Excel COM (pywin32) to write and save - openpyxl's save
@@ -37,6 +43,24 @@ EXCEL_CELL_LIMIT = 32767
 VALIDATORS = {market_signal.KEY: lambda v: market_signal.parse_spec({market_signal.KEY: v})}
 
 
+def _validate_row(key, config, pid):
+    """Validators that need the whole (already updated) row config."""
+    if key == "module_config.project_measures_verbatim":
+        from pipeline_lib import preaggregated_engine  # lazy: heavy import, only when needed
+        preaggregated_engine.parse_project_measures_verbatim(config.get("module_config") or {}, pid)
+
+
+def _parent(config, key):
+    """(container dict, leaf name) for a dotted key; None if a parent is missing / not a dict."""
+    *parents, leaf = key.split(".")
+    node = config
+    for part in parents:
+        node = node.get(part) if isinstance(node, dict) else None
+        if not isinstance(node, dict):
+            return None, leaf
+    return node, leaf
+
+
 def _indent_of(text: str):
     """Indentation used by an existing cell (None = compact one-liner)."""
     for line in text.splitlines()[1:]:
@@ -49,7 +73,7 @@ def _indent_of(text: str):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--project", action="append", required=True, help="pipeline full segment id (repeatable)")
-    ap.add_argument("--key", required=True, help="top-level DSL key")
+    ap.add_argument("--key", required=True, help="DSL key; dotted for a nested one (module_config.x)")
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--value", help="JSON value")
     g.add_argument("--delete", action="store_true", help="remove the key")
@@ -82,17 +106,22 @@ def main():
         except json.JSONDecodeError as e:
             print(f"  SKIP {pid}: _project_config is not valid JSON ({e})")
             continue
-        old = config.get(args.key, "<absent>")
+        node, leaf = _parent(config, args.key)
+        if node is None:
+            print(f"  SKIP {pid}: parent of '{args.key}' missing or not an object")
+            continue
+        old = node.get(leaf, "<absent>")
         if args.delete:
-            if args.key not in config:
+            if leaf not in node:
                 print(f"  {pid}: key '{args.key}' absent, nothing to delete")
                 continue
-            del config[args.key]
+            del node[leaf]
         else:
-            if config.get(args.key) == value:
+            if node.get(leaf) == value:
                 print(f"  {pid}: '{args.key}' already set to that value")
                 continue
-            config[args.key] = value
+            node[leaf] = value
+            _validate_row(args.key, config, pid)  # raises on an invalid declaration
         text = json.dumps(config, ensure_ascii=False, indent=_indent_of(raw))
         if json.loads(text) != config or len(text) > EXCEL_CELL_LIMIT:
             print(f"  SKIP {pid}: re-serialisation check failed or text too long")

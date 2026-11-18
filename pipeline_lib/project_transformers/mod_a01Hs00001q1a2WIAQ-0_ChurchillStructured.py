@@ -49,7 +49,7 @@ SCORES (base "audit", so the shared rule is COALESCE(score_job, score_label)):
     correct" VERBATIM - the same Effectiveness Score metric the project level reports.
     "Count: with audit" is carried as jobs_distinct (distinct audited jobs).
   - ql-objective / ql-workflow (+ their label twins): the engine's generic rollup of
-    the contributor rows, then (2026-11, PROJECT_MEASURES_VERBATIM below) their
+    the contributor rows, then (2026-11, DSL module_config.project_measures_verbatim) their
     measures are replaced by the declared ql-project / ql-project-label figures, i.e.
     the "all" row VERBATIM - single market, so the project-wide client numbers ARE the
     market's and the segment's. The pooled per-rater rollup alone differed by a few
@@ -99,10 +99,10 @@ def _informational_po(resolver, rater_id, market):
         return market_resolution.UNMAPPED, market_resolution.UNMAPPED
     return po_id, po_name if po_name else pd.NA
 
-# Engine opt-in (preaggregated_engine._overlay_project_measures): after the cascade, the
-# measures of these levels are the declared project / project_label figures - the
-# file's "all" row - instead of the per-rater rollup. Single-market project.
-PROJECT_MEASURES_VERBATIM = frozenset({"objective", "workflow", "objective_label", "workflow_label"})
+# Since 2026-11-18 the "project figures verbatim" overlay is declared in the DSL
+# (module_config.project_measures_verbatim, preaggregated_engine._overlay_project_measures):
+# objective/workflow (+ label twins) take the declared project / project_label figures -
+# the file's "all" row - instead of the per-rater rollup. Single-market project.
 
 AUDIT_ANNOTATOR_ID_COLUMN = "Annotator ID"
 AUDIT_ALL_ROW_ID = "all"
@@ -534,5 +534,5 @@ def generate_report(level, combined_df, weekdatestr, project_metadata):
         f"{project_metadata.get('project_id')}; only 'contributor'/'project' and their "
         "label twins 'contributor_label'/'project_label' are source grains here - "
         "'objective'/'workflow' and their label twins are the engine's rollup, with the "
-        "'all' row's measures overlaid (PROJECT_MEASURES_VERBATIM)."
+        "'all' row's measures overlaid (DSL project_measures_verbatim)."
     )

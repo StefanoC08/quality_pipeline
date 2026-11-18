@@ -18,7 +18,7 @@ bottom of each function):
 
 The "objective"/"workflow" QL levels (and their label twins, and stream) take their
 MEASURES from the weekly overall_stats file, not from the raters: single-market project
-(EN-PH expected), so PROJECT_MEASURES_VERBATIM below overlays the declared "project" /
+(EN-PH expected), so the DSL key module_config.project_measures_verbatim overlays the declared "project" /
 "project_label" figures onto them; only identity, contributors_active and the target
 panel come from the rater rollup. If a week has >1 market (or UNMAPPED raters) the
 overlay is skipped with a warning and the rollup below stays - an anomaly, not the
@@ -77,14 +77,14 @@ def _informational_po(resolver, rater_id, market):
 # already-produced ladder DataFrame for these levels, not raw source data.
 CASCADE_LEVELS_HANDLED = frozenset({"objective", "workflow"})
 
-# Engine opt-in (preaggregated_engine._overlay_project_measures, 2026-11): after the
-# cascade, the measures of these levels are the declared project / project_label figures
-# - the client's WEEKLY overall_stats total - instead of the rollup of the daily per-rater
-# rows, which never reproduces it (double-review instances counted per rater, rates
-# reconstructed into integer counters). Single-market project, so the project total IS
-# the market's and the segment's; identity, contributors_active and the target panel
-# stay from the rollup, and an objective grain spanning >1 objective keeps the rollup.
-PROJECT_MEASURES_VERBATIM = frozenset({"objective", "workflow", "objective_label", "workflow_label"})
+# Since 2026-11-18 the "project figures verbatim" overlay is declared in the DSL, not
+# here: module_config.project_measures_verbatim = ["objective", "workflow",
+# "objective_label", "workflow_label"] (preaggregated_engine._overlay_project_measures).
+# After the cascade, those levels' measures are the declared project / project_label
+# figures - the client's WEEKLY overall_stats total - instead of the rollup of the daily
+# per-rater rows, which never reproduces it. Single-market project, so the project total
+# IS the market's and the segment's; identity, contributors_active and the target panel
+# stay from the rollup, and a week spanning >1 market keeps the rollup (warning).
 
 # Shared between overall_stats (project grain) and rater_stats (contributor grain).
 # The source files still carry the two "by URL" questions; they are excluded on client

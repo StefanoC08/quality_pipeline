@@ -90,13 +90,14 @@ Churchill modules (mod_a01Hs00001q1a2{uIAA,VIAQ,WIAQ}-0_*) claim "objective"/"wo
 and delegate straight to `rollup_with_job_fallback()` below - see that function's
 docstring for why base-"multi" projects with job-grain-only sources need it.
 
-PROJECT_MEASURES_VERBATIM protocol (2026-11): a module MAY also expose a module-level
-``PROJECT_MEASURES_VERBATIM`` set (among objective/workflow/objective_label/
-workflow_label). After the cascade, those levels keep the rollup's identity,
-contributors_active and target panel, but their measures are replaced by the module's
-declared project / project_label figures - for single-market sources whose project-wide
-number is the client's own and the per-rater rollup can't reproduce it. See
-_overlay_project_measures(). Current opt-ins: the three Churchill modules.
+`project_measures_verbatim` DSL key (2026-11; a module attribute until 2026-11-18): the
+DSL MAY list, in ``module_config.project_measures_verbatim``, levels among objective/
+workflow/objective_label/workflow_label. After the cascade, those levels keep the
+rollup's identity, contributors_active and target panel, but their measures are replaced
+by the declared project / project_label figures - for single-market sources whose
+project-wide number is the client's own and the per-rater rollup can't reproduce it.
+Validated by parse_project_measures_verbatim() (invalid -> ValueError, item fails), applied
+by _overlay_project_measures(). Current users: the three Churchill projects.
 
 `_rollup()` mirrors the shared shape of pipeline_lib/sql/levels/level_contributor.sql /
 level_objective.sql / level_workflow.sql / level_project.sql in Python: additive
@@ -147,10 +148,14 @@ logger = logging.getLogger(__name__)
 # Name of the opt-in module attribute described in the module docstring above.
 CASCADE_LEVELS_HANDLED_ATTR = "CASCADE_LEVELS_HANDLED"
 
-# PROJECT_MEASURES_VERBATIM opt-in (2026-11, see _overlay_project_measures): a module-level
-# set of levels (among objective/workflow/objective_label/workflow_label) whose measures
-# are replaced by the declared project/project_label figures after the cascade.
-PROJECT_MEASURES_VERBATIM_ATTR = "PROJECT_MEASURES_VERBATIM"
+# DSL module_config.project_measures_verbatim (2026-11, see _overlay_project_measures): the
+# levels whose measures are replaced by the declared project/project_label figures after
+# the cascade. Was a module attribute (PROJECT_MEASURES_VERBATIM) until 2026-11-18 - moved
+# to the DSL so the masterfile shows which levels come from the project-grain source; a
+# module still exposing the attribute is ignored with a warning.
+PROJECT_MEASURES_VERBATIM_KEY = "project_measures_verbatim"
+PROJECT_MEASURES_VERBATIM_LEGACY_ATTR = "PROJECT_MEASURES_VERBATIM"
+PROJECT_MEASURES_VERBATIM_LEVELS = ("objective", "workflow", "objective_label", "workflow_label")
 VERBATIM_MEASURE_COLUMNS = (
     "jobs_distinct", "labels_total", "labels_correct", "tp", "fp", "tn", "fn",
     "labels_exact", "labels_relative", "weight_total", "weight_correct",
@@ -600,6 +605,10 @@ def compute_preaggregated_ladder(item, project_metadata):
             f"{unknown_levels} (expected among {cfg.ALL_QL_LEVELS})"
         )
 
+    # Validated before any file is read (same contract as unknown_levels above);
+    # build_ladder() re-reads it, it's a pure parse.
+    parse_project_measures_verbatim(module_config, project_id)
+
     project_base = project_metadata.get("project_base", None)
     if not project_base:
         logger.error(f"Project base not defined for project {project_id}")
@@ -788,6 +797,33 @@ def compute_preaggregated_ladder(item, project_metadata):
     return True, process_item_dict, ladder, origins
 
 
+def parse_project_measures_verbatim(module_config, project_id):
+    """frozenset of levels from DSL module_config.project_measures_verbatim (empty when
+    absent). Loud by design, like an unknown source_grains level: anything but a list of
+    levels among PROJECT_MEASURES_VERBATIM_LEVELS, or a level whose source grain
+    (project / project_label) is not declared in source_grains, raises ValueError."""
+    raw = (module_config or {}).get(PROJECT_MEASURES_VERBATIM_KEY)
+    if raw is None:
+        return frozenset()
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ValueError(
+            f"Project {project_id}: module_config.{PROJECT_MEASURES_VERBATIM_KEY} must be a "
+            f"list of level names, got {raw!r}")
+    unknown = [x for x in raw if x not in PROJECT_MEASURES_VERBATIM_LEVELS]
+    if unknown:
+        raise ValueError(
+            f"Project {project_id}: module_config.{PROJECT_MEASURES_VERBATIM_KEY} has invalid "
+            f"level(s) {unknown} (expected among {list(PROJECT_MEASURES_VERBATIM_LEVELS)})")
+    grains = module_config.get("source_grains") or module_config.get("aggregation_levels") or {}
+    missing = sorted({"project_label" if x in cfg.QL_LABEL_LEVELS else "project" for x in raw}
+                     - set(grains))
+    if missing:
+        raise ValueError(
+            f"Project {project_id}: module_config.{PROJECT_MEASURES_VERBATIM_KEY} needs "
+            f"source_grains {missing} declared (the figures it copies)")
+    return frozenset(raw)
+
+
 def build_ladder(declared, project_id, data_week_str, project_metadata, report_module):
     """Cascade `declared` (the reshape module's own output, keyed by QL level) up the
     full ladder. See the module docstring for the full algorithm. Pure function - no
@@ -930,7 +966,13 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
     # Opt-in "project measures verbatim" overlay (2026-11) - BEFORE the stream
     # derivation below, so ql-stream/ql-stream-label (verbatim copies of objective/
     # objective_label) inherit it. See _overlay_project_measures().
-    verbatim_levels = getattr(report_module, PROJECT_MEASURES_VERBATIM_ATTR, frozenset())
+    module_config = (project_metadata.get("project_config") or {}).get("module_config") or {}
+    verbatim_levels = parse_project_measures_verbatim(module_config, project_id)
+    if getattr(report_module, PROJECT_MEASURES_VERBATIM_LEGACY_ATTR, None):
+        logger.warning(
+            "Project %s: module attribute %s is ignored since 2026-11-18 - declare "
+            "module_config.%s in the DSL instead", project_id,
+            PROJECT_MEASURES_VERBATIM_LEGACY_ATTR, PROJECT_MEASURES_VERBATIM_KEY)
     if verbatim_levels:
         _overlay_project_measures(ladder, origins, declared, verbatim_levels, project_id, data_week_str)
 
@@ -1001,7 +1043,7 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
 
 
 def _overlay_project_measures(ladder, origins, declared, levels, project_id, data_week_str):
-    """PROJECT_MEASURES_VERBATIM opt-in (2026-11): copy the measures (counters + metric
+    """DSL module_config.project_measures_verbatim (2026-11): copy the measures (counters + metric
     panel, VERBATIM_MEASURE_COLUMNS) of the module's DECLARED "project" / "project_label"
     row(s) onto the already-built objective / workflow (label twins: per label) rows.
 
@@ -1023,7 +1065,7 @@ def _overlay_project_measures(ladder, origins, declared, levels, project_id, dat
         logger.warning(
             "Project %s week %s: %s set but the project has sibling segments - the "
             "project row spans all of them, overlay skipped", project_id, data_week_str,
-            PROJECT_MEASURES_VERBATIM_ATTR,
+            PROJECT_MEASURES_VERBATIM_KEY,
         )
         return
 

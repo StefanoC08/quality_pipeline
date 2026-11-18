@@ -207,15 +207,18 @@ grains from the single latest audit `*rater_stats_last_7_days_*` file (base `aud
 counters use the IMPLIED denominator `round(Count/Fraction)` — the file's `Fraction:` columns are NOT
 `Count/with_audit`, each label has its own smaller evaluated denominator — and the label tables carry
 an extra PM-facing `label="all"` row (the job summary, excluded from the non-label grains'
-`labels_*`/score, where it feeds `jobs_*` instead). **`PROJECT_MEASURES_VERBATIM` (2026-11)**: a
-module-level opt-in set (among `objective`/`workflow`/`objective_label`/`workflow_label`) — after the
+`labels_*`/score, where it feeds `jobs_*` instead). **DSL `module_config.project_measures_verbatim`
+(2026-11; a module attribute `PROJECT_MEASURES_VERBATIM` until 2026-11-18, now ignored with a warning)**:
+a list of levels (among `objective`/`workflow`/`objective_label`/`workflow_label`, validated by
+`parse_project_measures_verbatim()` — invalid value or undeclared `project`/`project_label` grain
+fails the item; edit it with `utils/masterfile_set_dsl_key.py --key module_config.project_measures_verbatim`) — after the
 cascade, `build_ladder()` (`_overlay_project_measures()`) replaces those levels' measures
 (`VERBATIM_MEASURE_COLUMNS`: counters + metric panel; label levels matched by label, `jobs_*` kept
 NULL) with the DECLARED `project`/`project_label` figures, keeping identity, `contributors_active` and
 the target panel from the rollup; overlaid levels get `data_origin="preaggregated"`. Done before the
 stream derivation, so `ql-stream`/`ql-stream-label` follow. Skipped when the project has sibling
-segments; an objective grain spanning >1 objective keeps its rollup (warning). All three Churchill
-modules opt in (single market each): the client's project-wide figure is the truth, and the
+segments; an objective grain spanning >1 market keeps its rollup (warning). All three Churchill
+DSLs declare all four levels (single market each): the client's project-wide figure is the truth, and the
 per-rater rollup never reproduces it (Structured: `round(Count/Fraction)` is only approximate, the
 client's Fraction isn't always Count/denominator; Media / Price and Availability: daily per-rater
 rows vs the weekly overall_stats total). **`ql-stream-label`** (`stream_label`, in
