@@ -9,7 +9,8 @@ bottom of each function):
 
   - "contributor": media_appen_rater_stats_prod_daily_*.csv - one row per (day,
     reviewer_id), with total_jobs_reviewed/double_reviews and 9
-    "question_<name>_agreement" columns (a 0-1 double-review agreement rate per question).
+    "question_<name>_agreement" columns (a 0-1 double-review agreement rate per question;
+    the two "by_url" ones are excluded since 2026-11-18, see EXCLUDED_QUESTION_COLUMNS).
   - "project": media_appen_overall_stats_prod_weekly_*.csv (WEEKLY, not daily - the
     weekly file is already the correctly reviews-weighted total for the closed week) -
     one row of project-wide totals with the same 9 question_*_agreement columns plus
@@ -80,13 +81,18 @@ CASCADE_LEVELS_HANDLED = frozenset({"objective", "workflow"})
 PROJECT_MEASURES_VERBATIM = frozenset({"objective", "workflow", "objective_label", "workflow_label"})
 
 # Shared between overall_stats (project grain) and rater_stats (contributor grain).
+# The source files still carry the two "by URL" questions; they are excluded on client
+# request (2026-11-18) and read nowhere: no label row, and out of score/accuracy,
+# jobs_correct and labels_* (the unweighted question mean runs over the 7 below).
+EXCLUDED_QUESTION_COLUMNS = frozenset({
+    "question_main_image_by_url_agreement",
+    "question_media_by_url_agreement",
+})
 QUESTION_AGREEMENT_COLUMNS = [
     "question_right_product_page_agreement",
     "question_main_image_by_content_agreement",
-    "question_main_image_by_url_agreement",
     "question_media_count_agreement",
     "question_media_by_content_agreement",
-    "question_media_by_url_agreement",
     "question_images_by_content_agreement",
     "question_videos_when_present_agreement",
     "question_has_main_agreement",
