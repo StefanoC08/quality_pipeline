@@ -19,13 +19,6 @@
 -- already, so it covers every segment), since target is per-objective and objective is
 -- no longer a key at this grain.
 --
--- Re-keyed on MARKET (2026-11, Mercury deprecated): every "objective" in the notes above
--- now reads "market" - the per-rater rollup is per (scope, market), target_map is keyed on
--- market (market, target, target_source - pipeline_lib/lookups/market_resolution.
--- target_map_df: Falcon -> DSL objective_targets -> frozen Mercury backup),
--- project_objective_target = MAX of the per-market targets, rater counts = SUM of the
--- per-market counts. objectives_distinct keeps its name but counts DISTINCT market.
---
 -- Reads temp tables `fact` and `fact_job`. Placeholders: {base}, {fallback_target}
 --
 -- Cross-reference: the PREAGGREGATED DSL path (pipeline_lib/preaggregated_engine.py) mirrors
@@ -42,9 +35,7 @@ WITH label_side AS (
         COUNT(DISTINCT auditor_id) AS auditors_distinct,
         COUNT(DISTINCT audit_queue_name) AS audit_queues_distinct,
         COUNT(DISTINCT rating_queue_name) AS rating_queues_distinct,
-        -- objectives_distinct: name kept for Power BI, but objective = market since 2026-11:
-        -- it counts DISTINCT market (project_objective_id is informational only).
-        COUNT(DISTINCT market) AS objectives_distinct,
+        COUNT(DISTINCT project_objective_id) AS objectives_distinct,
 
         SUM(labels_total) AS labels_total,
         SUM(labels_correct) AS labels_correct,
@@ -78,7 +69,7 @@ job_side AS (
 -- from ql-objective or ql-workflow.
 rater_label_side AS (
     SELECT
-        mercury_project_id, reporting_week, market, rater_id,
+        mercury_project_id, reporting_week, project_objective_id, rater_id,
         SUM(weight_total) AS weight_total,
         SUM(weight_correct) AS weight_correct,
         SUM(tp) AS tp,
@@ -90,15 +81,15 @@ rater_label_side AS (
         SUM(labels_relative) AS labels_relative,
         ANY_VALUE(pipeline_metric) AS pipeline_metric
     FROM fact
-    GROUP BY mercury_project_id, reporting_week, market, rater_id
+    GROUP BY mercury_project_id, reporting_week, project_objective_id, rater_id
 ),
 rater_job_side AS (
     SELECT
-        mercury_project_id, reporting_week, market, rater_id,
+        mercury_project_id, reporting_week, project_objective_id, rater_id,
         SUM(jobs_total) AS jobs_total,
         SUM(jobs_correct) AS jobs_correct
     FROM fact_job
-    GROUP BY mercury_project_id, reporting_week, market, rater_id
+    GROUP BY mercury_project_id, reporting_week, project_objective_id, rater_id
 ),
 -- rater_score follows the same primary-metric selection as `score` below (pipeline_metric
 -- per rater, case-insensitive) - who counts as "above target" must be judged on the same
@@ -107,7 +98,7 @@ rater_scores AS (
     SELECT
         l.mercury_project_id,
         l.reporting_week,
-        l.market,
+        l.project_objective_id,
         l.rater_id,
         CASE LOWER(TRIM(l.pipeline_metric))
             WHEN 'f1' THEN CASE WHEN 2 * l.tp + l.fp + l.fn = 0 THEN NULL ELSE 2 * l.tp / (2 * l.tp + l.fp + l.fn) END
@@ -130,7 +121,7 @@ rater_scores AS (
         END AS rater_score
     FROM rater_label_side l
     LEFT JOIN rater_job_side j
-      USING (mercury_project_id, reporting_week, market, rater_id)
+      USING (mercury_project_id, reporting_week, project_objective_id, rater_id)
 ),
 -- per-objective rater counts, exactly level_objective.sql's rater_counts: raters_evaluated
 -- and raters_above_target computed at (project, week, objective) grain first, because the
@@ -139,7 +130,7 @@ rater_counts AS (
     SELECT
         rs.mercury_project_id,
         rs.reporting_week,
-        rs.market,
+        rs.project_objective_id,
         ANY_VALUE(COALESCE(tm.target, {fallback_target})) AS objective_target,
         COUNT(DISTINCT rs.rater_id) AS raters_evaluated,
         SUM(
@@ -151,8 +142,8 @@ rater_counts AS (
         ) AS raters_above_target
     FROM rater_scores rs
     LEFT JOIN target_map tm
-      ON rs.market = tm.market
-    GROUP BY rs.mercury_project_id, rs.reporting_week, rs.market
+      ON rs.project_objective_id = tm.project_objective_id
+    GROUP BY rs.mercury_project_id, rs.reporting_week, rs.project_objective_id
 ),
 -- project-grain rollup: SUM the per-objective counts above (see the header comment on
 -- additivity). SUM() skips NULL raters_above_target rows (objectives with no resolved

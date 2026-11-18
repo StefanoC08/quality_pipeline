@@ -7,8 +7,6 @@
 --   * score is label-based for every base (score_job has no input); accuracy == score_label.
 --   * No target panel (targets are per-objective, not per-label).
 --
--- objectives_distinct counts DISTINCT market since 2026-11 (objective = market).
---
 -- Reads temp table `fact` only. Placeholders: {base}
 --
 -- Cross-reference: preaggregated_engine.py mirrors this level (LEVEL_COLUMN_ORDER
@@ -26,9 +24,7 @@ WITH label_side AS (
         COUNT(DISTINCT auditor_id) AS auditors_distinct,
         COUNT(DISTINCT audit_queue_name) AS audit_queues_distinct,
         COUNT(DISTINCT rating_queue_name) AS rating_queues_distinct,
-        -- objectives_distinct: name kept for Power BI, but objective = market since 2026-11:
-        -- it counts DISTINCT market (project_objective_id is informational only).
-        COUNT(DISTINCT market) AS objectives_distinct,
+        COUNT(DISTINCT project_objective_id) AS objectives_distinct,
 
         SUM(labels_total) AS labels_total,
         SUM(labels_correct) AS labels_correct,

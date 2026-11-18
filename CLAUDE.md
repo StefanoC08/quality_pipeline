@@ -10,6 +10,19 @@ the canonical **eval table** (parquet; formerly "Universal Quality V2"/UQv2), de
 weekly tables at decreasing granularity, dual parquet+CSV output) via DuckDB, and triggers a Power BI
 refresh. There is no historical backfill — only incremental forward processing.
 
+**TEMPORARY MERCURY ROLLBACK (2026-11-18, branch `rollback/mercury-we1120`) — read this before
+the cutover paragraph below.** On stakeholder request the Falcon cutover (commit `8d405fb`) is
+reverted for ALL projects, for reporting weeks from 2026-10-02 through WE 2026-11-20: contributor →
+project objective on the FROZEN Mercury objective cache (2026-11-16 snapshot, never refreshed from
+Mode — `--cache-sync` refreshes only the Falcon cache and the queue lookup), QL objective/stream
+levels keyed by project objective again, per-objective Mercury targets (+ DSL `objective_targets`
+fallback). Kept from after the cutover: deterministic fact dedup, UQD latest submission, Churchill
+Media fixes, DSL `project_measures_verbatim`, `include_deprecated`, stage 0 still disabled. The
+Falcon tooling (`market_resolution.py`, staging, `cutover_regression.py`,
+`market_backfill_promote.py`) stays in the tree but is NOT on the transform/QL path. Wherever the
+text below describes Falcon market resolution as live, this paragraph wins. Return to Falcon =
+revert the rollback commit, then regenerate + promote the affected weeks.
+
 **Mercury cutover (2026-11-16) — read this first.** Mercury is deprecated. Contributor resolution is
 now **SRT id → market** on the Falcon tables (`pipeline_lib/lookups/market_resolution.py`), never →
 project objective: the Falcon roster (`combined_rosters`) is the source of truth, the rating queue and

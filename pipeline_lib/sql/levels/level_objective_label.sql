@@ -1,8 +1,6 @@
 -- QL label ladder, 'objective_label' (ql-objective-label): one row per
--- (project, week, market, label). The label-keyed twin of level_objective.sql: since
--- 2026-11 the objective grain is the MARKET (Mercury deprecated); project_objective_id/
--- _name are INFORMATIONAL only (single distinct non-UNMAPPED PO of the group, else NULL).
--- UNMAPPED stays a first-class market bucket here too.
+-- (project, week, project_objective_id, label). The label-keyed twin of
+-- level_objective.sql. UNMAPPED stays a first-class objective bucket here too.
 --
 -- Rules of the label ladder (2026-09 - full rationale in level_contributor_label.sql):
 --   * jobs_total / jobs_correct ALWAYS NULL (a job spans several labels).
@@ -21,16 +19,10 @@ WITH label_side AS (
         ANY_VALUE(segment) AS segment,
         pipeline_project_id,
         reporting_week,
-        market,
+        project_objective_id,
         label,
-        -- project_objective_id/_name: INFORMATIONAL only (market is the key): the group's
-        -- single distinct non-'UNMAPPED' PO, else NULL; the name comes from the same rows.
-        CASE WHEN COUNT(DISTINCT NULLIF(project_objective_id, 'UNMAPPED')) = 1
-             THEN MAX(NULLIF(project_objective_id, 'UNMAPPED')) END AS project_objective_id,
-        CASE WHEN COUNT(DISTINCT NULLIF(project_objective_id, 'UNMAPPED')) = 1
-             THEN MAX(CASE WHEN NULLIF(project_objective_id, 'UNMAPPED') IS NOT NULL
-                           THEN NULLIF(project_objective_name, 'UNMAPPED') END)
-        END AS project_objective_name,
+        MAX(project_objective_name) AS project_objective_name,
+        MAX(market) AS market,
         BOOL_OR(market_overridden) AS market_overridden,
 
         COUNT(DISTINCT rater_id) AS contributors_active,
@@ -53,7 +45,7 @@ WITH label_side AS (
         ANY_VALUE(pipeline_base) AS pipeline_base,
         ANY_VALUE(pipeline_metric) AS pipeline_metric
     FROM fact
-    GROUP BY pipeline_project_id, reporting_week, market, label
+    GROUP BY pipeline_project_id, reporting_week, project_objective_id, label
 ),
 scored AS (
     SELECT
@@ -111,4 +103,4 @@ SELECT
     pipeline_base,
     pipeline_metric
 FROM scored
-ORDER BY pipeline_project_id, reporting_week, market, label
+ORDER BY pipeline_project_id, reporting_week, project_objective_id, label

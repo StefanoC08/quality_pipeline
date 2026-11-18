@@ -74,11 +74,9 @@ SCORES (base "audit", so the shared rule is COALESCE(score_job, score_label)):
 Other inherent limits of this source: no job ids (jobs_distinct at label grain stays
 NA), no confusion matrix (tp/fp/tn/fn, labels_exact/labels_relative, precision/recall/
 f1/exact_agreement/relative_agreement stay NA), no queue signal
-(market resolved per rater on the Falcon roster via market_resolution - the objective
-grain is keyed by market since 2026-11; project_objective_id/name are INFORMATIONAL only,
-the PO of the rater's roster row, 'UNMAPPED' when absent/ambiguous; targets per market
-via market_resolution.lookup_market_targets; the "all" row has no rater identity either,
-so the project grain keeps no market breakdown).
+(project_objective_id/name resolved per rater via objective_cache's waterfall with
+rating_queue_name=None; market from the resolved objective via cache B; the "all" row
+has no rater identity either, so the project grain keeps no objective breakdown).
 Annotator rows with "Count: with audit" 0/blank carry no audit information and are
 skipped entirely.
 """
@@ -86,18 +84,8 @@ skipped entirely.
 import numpy as np
 import pandas as pd
 
-import pipeline_lib.lookups.market_resolution as market_resolution
+import pipeline_lib.lookups.objective_cache as objective_cache
 import pipeline_lib.preaggregated_engine as preaggregated_engine
-
-
-def _informational_po(resolver, rater_id, market):
-    """INFORMATIONAL (project_objective_id, project_objective_name) of a rater: the PO of
-    their Falcon roster row in `market`; 'UNMAPPED' when absent or ambiguous. Never a key
-    - the objective grain is keyed by market (2026-11)."""
-    po_id, po_name = resolver.roster_objective(rater_id, market)
-    if not po_id:
-        return market_resolution.UNMAPPED, market_resolution.UNMAPPED
-    return po_id, po_name if po_name else pd.NA
 
 # Since 2026-11-18 the "project figures verbatim" overlay is declared in the DSL
 # (module_config.project_measures_verbatim, preaggregated_engine._overlay_project_measures):
@@ -270,14 +258,14 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
     if annotators.empty:
         return pd.DataFrame(columns=CONTRIBUTOR_COLUMNS)
 
-    # rater -> market on the Falcon roster (no queue/market signal in this source);
-    # targets per market, for the markets actually present.
-    resolver = market_resolution.get_resolver(project_id)
-    markets = {resolver.resolve(str(x).strip())[0] for x in annotators[AUDIT_ANNOTATOR_ID_COLUMN]}
-    targets, _sources = market_resolution.lookup_market_targets(
-        [project_id], (project_metadata.get("project_config") or {}).get("objective_targets"),
-        markets=markets,
-        as_of=pd.to_datetime(weekdatestr, errors="coerce"))
+    resolver = objective_cache.get_resolver(project_id)
+    targets = objective_cache.lookup_objective_targets(
+        project_id, (project_metadata.get("project_config") or {}).get("objective_targets"))
+    # Per-objective market lookup (cache B, keyed by objective_id), same pattern as
+    # transform_rawdata.apply_objective_mapping on the granular path. An objective that
+    # doesn't resolve (UNMAPPED, or simply absent from the map) leaves market as NA -
+    # never the literal "UNMAPPED" string, matching what the granular path writes.
+    objective_to_market = objective_cache.lookup_market_objectives(project_id)
 
     rows = []
     for _, r in annotators.iterrows():
@@ -291,10 +279,11 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
         # only when the "all" pair is blank - the exact base-"audit" COALESCE rule.
         score = _score_with_label_fallback(all_fraction, labels_correct, labels_total)
 
-        # No queue/market signal in this source - the rater's roster rows decide.
-        market, _rule = resolver.resolve(rater_id)
-        obj_id, obj_name = _informational_po(resolver, rater_id, market)
-        target = targets.get(market)
+        # No queue signal in this source - rating_queue_name=None routes the waterfall
+        # straight to the project's single_objective shortcut or the rater's
+        # CTA-assignment ("contributor") rule.
+        obj_id, obj_name, _rule = resolver.resolve(rater_id, rating_queue_name=None)
+        target = targets.get(obj_id)
         is_above_target = (
             score >= target if target is not None and pd.notna(score) else pd.NA
         )
@@ -304,7 +293,7 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
             "rater_id": rater_id,
             "project_objective_id": obj_id,
             "project_objective_name": obj_name,
-            "market": market,
+            "market": objective_to_market.get(obj_id, pd.NA),
             "market_overridden": False,
             # "Count: with audit" IS a distinct-jobs count within the 7-day window
             # (one audit per job), unlike the old double-review source.
@@ -354,14 +343,14 @@ def _generate_contributor_label(combined_df, weekdatestr, project_metadata):
     if annotators.empty:
         return pd.DataFrame(columns=columns)
 
-    resolver = market_resolution.get_resolver(project_id)
+    resolver = objective_cache.get_resolver(project_id)
+    objective_to_market = objective_cache.lookup_market_objectives(project_id)
 
     rows = []
     for _, r in annotators.iterrows():
         rater_id = str(r[AUDIT_ANNOTATOR_ID_COLUMN]).strip()
         audited = _num(r.get(AUDIT_AUDITED_JOBS_COLUMN))
-        market, _rule = resolver.resolve(rater_id)
-        obj_id, obj_name = _informational_po(resolver, rater_id, market)
+        obj_id, obj_name, _rule = resolver.resolve(rater_id, rating_queue_name=None)
 
         label_rows = []
         for label, (correct, denominator, fraction) in _label_stats(r, audited).items():
@@ -378,7 +367,7 @@ def _generate_contributor_label(combined_df, weekdatestr, project_metadata):
                 "label": label,
                 "project_objective_id": obj_id,
                 "project_objective_name": obj_name,
-                "market": market,
+                "market": objective_to_market.get(obj_id, pd.NA),
                 "market_overridden": False,
                 "jobs_distinct": pd.NA,
                 "auditors_distinct": pd.NA,

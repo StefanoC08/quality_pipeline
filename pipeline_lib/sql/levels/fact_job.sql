@@ -6,12 +6,6 @@
 -- instead of an all-or-nothing gate. Audit rows with NO override are a third case -
 -- see the jobs_total/jobs_correct CASEs below for why they get their own branch.
 --
--- Market (2026-11, Mercury deprecated): `market` is the objective-grain KEY downstream
--- (SRT id -> market via the Falcon roster, frozen at transform time) and is never NULL
--- here: blank/NULL (old parquet with no frozen market and no market_map hit) becomes
--- 'UNMAPPED'. project_objective_id/_name are INFORMATIONAL only (the Mercury PO of the
--- rater's roster row), never a key.
---
 -- Reads the temp table `fact` created by runner.py. Placeholder: {agreement_unit} ('label' | 'job';
 -- 'job' only ever reaches this template for base ordm, see fact_ordm.sql): in job mode a job
 -- without an override score (a label with no consensus) is NOT scorable: jobs_total = 0.
@@ -26,7 +20,7 @@ SELECT
     rater_id,
     MAX(project_objective_id) AS project_objective_id,
     MAX(project_objective_name) AS project_objective_name,
-    COALESCE(NULLIF(MAX(market), ''), 'UNMAPPED') AS market,
+    MAX(market) AS market,
     BOOL_OR(market_overridden) AS market_overridden,
     COUNT(DISTINCT auditor_id) AS auditors_distinct,
 

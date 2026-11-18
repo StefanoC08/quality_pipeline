@@ -7,8 +7,7 @@ import glob
 
 import pipeline_lib.pipeline_utils as pu
 import pipeline_lib.config as cfg
-import pipeline_lib.lookups.market_resolution as market_resolution
-from pipeline_lib import market_signal
+import pipeline_lib.lookups.objective_cache as objective_cache
 import pipeline_lib.rater_exclusion as rater_exclusion
 from pipeline_lib.project_transformers.dispatcher import load_source_dataframe, process_dataframe
 from pipeline_lib.queues import TransformationQueueManager
@@ -547,89 +546,94 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
     return text
 
 
-# --- Market freezing (Mercury cutover 2026-11-16; was objective freezing, project-objective-plan.md §3.1)
+# --- Objective freezing (project-objective-plan.md §3.1 / §4.3)
 def apply_objective_mapping(eval_df, project_id, project_config):
-    """Freeze the contributor's MARKET into the eval rows at transform time.
+    """Freeze the project-objective mapping into the eval rows at transform time.
 
-    Resolution is SRT id -> market on the Falcon roster (pipeline_lib/lookups/
-    market_resolution.py): the roster is the source of truth, the rating queue and the
-    DSL `market_signal` (raw per-row market, column `market_signal`) disambiguate - or,
-    with market_signal mode "source", the signal wins. Unresolved rows get 'UNMAPPED'
-    (never dropped). `project_objective_id`/`project_objective_name` are INFORMATIONAL
-    only: the Mercury PO of the rater's roster row in the resolved market, 'UNMAPPED'
-    when absent/ambiguous - the objective grain of the QL ladder is keyed on market.
-    `market_rule` records the deciding rule per row; `market_overridden` flags rows whose
-    market did not come from the roster (signal, or a workflow_map roster CSV).
+    Resolution goes through the ObjectiveResolver black box - input (project, rater,
+    queue name), waterfall queue -> single-objective -> contributor -> UNMAPPED - so a
+    row's queue_name participates when present. Unresolved rows land in the first-class
+    UNMAPPED bucket, never dropped. `market` is derived from the frozen objective via
+    the per-objective market mapping (cache B), keyed by project_objective_id. With no
+    cache on disk every row gets UNMAPPED - the coverage gap stays measurable downstream.
 
-    The function keeps its historical name (callers, report keys). Returns a stats dict for
-    the ingestion report (market_rule_<rule> counters + traceability detail). Mutates
-    eval_df in place. The DSL `objective_scope` is obsolete (Falcon identifies segments by
-    staffing group) and ignored with a warning.
+    Returns a stats dict for the ingestion report, including a count per resolution
+    rule (objective_rule_<rule>). Mutates eval_df in place.
     """
-    project_config = project_config or {}
-    if project_config.get("objective_scope"):
-        logger.warning("Project %s: DSL objective_scope is ignored since the Falcon market "
-                       "resolution (segments are identified by staffing group)", project_id)
-    spec = market_signal.parse_spec(project_config)  # invalid declaration -> raises, item fails
-    resolver = market_resolution.get_resolver(project_id)
+    # Optional segment-level filter on the candidate objectives (DSL `objective_scope`,
+    # see ObjectiveResolver) - an invalid value raises and fails the item.
+    resolver = objective_cache.get_resolver(project_id, (project_config or {}).get("objective_scope"))
 
-    def col(name):
-        return eval_df[name] if name in eval_df.columns else pd.Series(pd.NA, index=eval_df.index)
+    rater_series = eval_df["rater_id"] if "rater_id" in eval_df.columns else pd.Series(pd.NA, index=eval_df.index)
+    queue_series = eval_df["rating_queue_name"] if "rating_queue_name" in eval_df.columns else pd.Series(pd.NA, index=eval_df.index)
 
-    keys = list(zip(col("rater_id").tolist(), col("rating_queue_id").tolist(),
-                    col("rating_queue_name").tolist(), col("market_signal").tolist()))
-    resolved = {key: resolver.resolve(*key, spec=spec) for key in set(keys)}
-    markets, rules = zip(*(resolved[key] for key in keys)) if keys else ((), ())
-    eval_df["market"] = pd.array(markets, dtype="string")
-    eval_df["market_rule"] = pd.array(rules, dtype="string")
+    keys = list(zip(rater_series.tolist(), queue_series.tolist()))
+    resolved = {key: resolver.resolve(*key) for key in set(keys)}
 
-    # Informational PO of the roster row (never a key).
-    po_cache = {}
-    po_ids, po_names = [], []
-    for rater, market in zip(col("rater_id").tolist(), markets):
-        k = (rater, market)
-        if k not in po_cache:
-            po_cache[k] = resolver.roster_objective(rater, market)
-        po_id, po_name = po_cache[k]
-        po_ids.append(po_id or market_resolution.UNMAPPED)
-        po_names.append(po_name or market_resolution.UNMAPPED)
-    eval_df["project_objective_id"] = pd.array(po_ids, dtype="string")
-    eval_df["project_objective_name"] = pd.array(po_names, dtype="string")
+    ids, names, rules = zip(*(resolved[key] for key in keys)) if keys else ((), (), ())
+    eval_df["project_objective_id"] = pd.array(ids, dtype="string")
+    eval_df["project_objective_name"] = pd.array(names, dtype="string")
 
-    eval_df["market_overridden"] = pd.array([r in ("signal", "signal_override") for r in rules], dtype="boolean")
+    objective_to_market = objective_cache.lookup_market_objectives(project_id)  # {obj_id: market}
+    eval_df["market"] = eval_df["project_objective_id"].map(objective_to_market).astype("string")
 
     # Roster override: workflow_map projects ship a per-rater market with the raw data
     # (the dispatcher writes it into audit_queue_name). That value is ground truth and
-    # OVERRIDES the resolved market; market_overridden flags where it happened.
-    module_config = project_config.get("module_config", {}) or {}
+    # OVERRIDES the cache-derived market; market_overridden flags where it happened.
+    module_config = (project_config or {}).get("module_config", {}) or {}
+    eval_df["market_overridden"] = False
     if module_config.get("workflow_map") and "audit_queue_name" in eval_df.columns:
         roster_market = eval_df["audit_queue_name"].astype("string").str.strip().str.upper()
-        overridden = (roster_market.notna() & (roster_market != "") & (roster_market != "UNMAPPED")).fillna(False)
+        overridden = roster_market.notna() & (roster_market != "") & (roster_market != "UNMAPPED")
         eval_df.loc[overridden, "market"] = roster_market[overridden]
-        eval_df.loc[overridden, "market_rule"] = "workflow_map"
-        eval_df["market_overridden"] = (eval_df["market_overridden"].fillna(False) | overridden).astype("boolean")
+        eval_df["market_overridden"] = overridden.fillna(False)
+    eval_df["market_overridden"] = eval_df["market_overridden"].astype("boolean")
 
-    unmapped = int((eval_df["market"] == market_resolution.UNMAPPED).sum())
+    unmapped = int((eval_df["project_objective_id"] == objective_cache.UNMAPPED).sum())
     stats = {
-        "market_mapped_rows": int(len(eval_df) - unmapped),
-        "market_unmapped_rows": unmapped,
-        "market_resolution": "falcon",
-        "market_cache_refreshed_at": market_resolution.cache_refreshed_at(),
+        "objective_mapped_rows": int(len(eval_df) - unmapped),
+        "objective_unmapped_rows": unmapped,
     }
-    if spec is not None:
-        stats["market_signal"] = {"column": spec.column, "mode": spec.mode,
-                                  "rows_with_signal": int(col("market_signal").fillna("").astype(str).str.strip().ne("").sum())}
-    for rule, count in eval_df["market_rule"].value_counts().items():
-        stats[f"market_rule_{rule}"] = int(count)
-    overridden_rows = int(eval_df["market_overridden"].fillna(False).sum())
+    # Transparency: how many rows each waterfall rule decided.
+    rule_counts = pd.Series(rules).value_counts() if rules else pd.Series(dtype=int)
+    for rule, count in rule_counts.items():
+        stats[f"objective_rule_{rule}"] = int(count)
+
+    # Traceability: one entry per distinct (rater, queue) combination actually resolved
+    # in this run - not per row, since resolved is already deduplicated on that key.
+    # Shared with the PREAGGREGATED path (preaggregated_engine.py, via
+    # ObjectiveResolver.start_recording()/stop_recording()) so both paths produce the
+    # exact same *_po-resolution_<ts>.jsonl shape - see objective_cache.build_resolution_detail.
+    resolution_detail = objective_cache.build_resolution_detail(resolver, resolved)
+    if resolution_detail:
+        stats["objective_resolution_detail"] = resolution_detail
+
+    overridden_rows = int(eval_df["market_overridden"].sum())
     if overridden_rows:
         stats["market_overridden_rows"] = overridden_rows
 
-    # Traceability: one entry per distinct (rater, queue, signal) resolved in this run,
-    # written next to the raw file as *_po-resolution_<ts>.jsonl (historical name).
-    detail = market_resolution.resolution_detail(resolver, resolved)
-    if detail:
-        stats["objective_resolution_detail"] = detail
+    # §4.1 cross-consistency check (log-only): for workflow_map projects the dispatcher
+    # wrote the market into the workflow column (now audit_queue_name in the eval
+    # schema), so resolution via contributor and via B (market -> objective) can
+    # disagree - the kind of error that otherwise surfaces as wrong dashboard numbers
+    # weeks later.
+    module_config = (project_config or {}).get("module_config", {}) or {}
+    market_to_objective = objective_cache.market_to_objective_map(project_id)
+    if market_to_objective and module_config.get("workflow_map"):
+        wf_objective = (
+            eval_df["audit_queue_name"].astype("string").str.strip().str.upper()
+            .map(market_to_objective)
+        )
+        comparable = wf_objective.notna() & (eval_df["project_objective_id"] != objective_cache.UNMAPPED)
+        conflicts = int((comparable & (wf_objective != eval_df["project_objective_id"])).sum())
+        if conflicts:
+            logger.warning(
+                "Objective mapping conflict for project %s: %d/%d rows resolve to a different "
+                "objective via contributor (cache A) than via market (cache B)",
+                project_id, conflicts, int(comparable.sum()),
+            )
+            stats["objective_ab_conflict_rows"] = conflicts
+
     return stats
 
 

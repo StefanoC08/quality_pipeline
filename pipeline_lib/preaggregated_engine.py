@@ -39,29 +39,17 @@ grains (e.g. Teapot: a job-grain qa-report -> "contributor", an Overview tab ->
   - A cfg.QL_SQL_ONLY_LEVELS member (e.g. "stream") sits outside the coarsening chain:
     if the module's own source_grains produces it, it is written as-is exactly like a
     standard declared level, and it is never used as a rollup source for the standard
-    chain, because market<->rating_queue is many-to-many, not a coarsening (see
+    chain, because PO<->rating_queue is many-to-many, not a coarsening (see
     level_stream.sql). When it is NOT declared, "stream" is filled in as the
-    *degenerate* queue-less cut of the produced "objective" rows (one row per market,
+    *degenerate* queue-less cut of the produced "objective" rows (one row per PO,
     rating_queue_id/rating_queue_name NULL, every measure copied verbatim -
     `derive_stream_from_objective()`, data_origin="preaggregated_rollup"). This is
     exactly what level_stream.sql yields for an eval project whose transformer emits no
-    rating queue at all (its GROUP BY collapses the NULL queue into one group per market),
+    rating queue at all (its GROUP BY collapses the NULL queue into one group per PO),
     so every project - SQL or PREAGGREGATED - carries a ql-stream table with the same
     shape; a PREAGGREGATED source that DOES know its queues must declare "stream"
     itself to get the real per-queue split (2026-09, replacing the earlier
     "stays silently absent" rule).
-
-Objective grain = MARKET (2026-11, Mercury deprecated)
-------------------------------------------------------
-Contributors resolve SRT id -> market on the Falcon roster
-(pipeline_lib/lookups/market_resolution.py), never -> project objective. The "objective"
-grain (and objective_label / stream / stream_label) is therefore keyed by `market`: one
-row per market. project_objective_id/project_objective_name keep their columns but are
-INFORMATIONAL only - at a market-keyed grain they carry the single PO of the group when
-it is unambiguous, NA otherwise (_single_or_na); project_objective_target is the
-market's target (market_resolution.lookup_market_targets, set by the reshape module at
-its declared grain and carried up). objectives_distinct at workflow/project counts
-distinct markets.
 
 Label ladder (cfg.QL_LABEL_LEVELS - contributor_label / objective_label / workflow_label /
 project_label, 2026-09): a second, independent coarsening chain with `label` in every
@@ -138,7 +126,7 @@ import pandas as pd
 import pipeline_lib.config as cfg
 import pipeline_lib.pipeline_utils as pu
 import pipeline_lib.rater_exclusion as rater_exclusion
-from pipeline_lib.lookups import market_resolution
+from pipeline_lib.lookups import objective_cache
 
 RAWDATA_BASE_DIR = cfg.RAWDATA_ROOT_PATH
 
@@ -186,15 +174,14 @@ SUMMABLE_DISTINCT_COUNTERS = (
 # the matching level_<level>.sql). Empty tuple = single row (no group-by key at all).
 ROLLUP_IDENTITY_COLUMNS = {
     "contributor": ("rater_id",),
-    # Objective grain = market (2026-11): project_objective_id is informational only.
-    "objective": ("market",),
+    "objective": ("project_objective_id",),
     "workflow": (),
     "project": (),
     # Label ladder (cfg.QL_LABEL_LEVELS): same keys as the twin plus `label`. A NULL
     # label (degenerate rows, or a source row with no label) is a group of its own -
     # groupby(dropna=False) below keeps it, mirroring DuckDB's GROUP BY on NULL.
     "contributor_label": ("rater_id", "label"),
-    "objective_label": ("market", "label"),
+    "objective_label": ("project_objective_id", "label"),
     "workflow_label": ("label",),
     "project_label": ("label",),
 }
@@ -207,20 +194,15 @@ LABEL_LADDER_NULL_COLUMNS = ("jobs_total", "jobs_correct")
 # the Python mirror of the SQL ANY_VALUE()/MAX() used for the same columns), keyed by
 # target level. market_overridden is boolean and uses "any" instead (mirrors BOOL_OR).
 # "contributor" carries project_objective_id/name/market too (level_contributor.sql picks
-# them with MAX(), NOT as a group-by key - a rater resolves to one market in practice,
-# but the SQL doesn't group on it, so neither does this). At the market-keyed "objective"
-# grain the target is the market's own (uniform within the group); the informational
-# project_objective_id/name are handled by ROLLUP_INFORMATIONAL_PO_LEVELS instead.
+# them with MAX(), NOT as a group-by key - a rater can only belong to one objective in
+# practice, but the SQL doesn't group on it, so neither does this).
 ROLLUP_CARRY_COLUMNS = {
     "contributor": ("project_objective_id", "project_objective_name", "market", "project_objective_target"),
-    "objective": ("project_objective_target",),
-    # label ladder: no target panel at all (targets are per-market, not per-label)
+    "objective": ("project_objective_name", "market", "project_objective_target"),
+    # label ladder: no target panel at all (targets are per-objective, not per-label)
     "contributor_label": ("project_objective_id", "project_objective_name", "market"),
+    "objective_label": ("project_objective_name", "market"),
 }
-
-# Market-keyed grains whose project_objective_id/name are INFORMATIONAL (2026-11): the
-# single PO of the group when unambiguous, NA otherwise - see _single_or_na().
-ROLLUP_INFORMATIONAL_PO_LEVELS = ("objective", "objective_label")
 ROLLUP_BOOL_OR_COLUMNS = {
     "contributor": ("market_overridden",),
     "objective": ("market_overridden",),
@@ -229,9 +211,9 @@ ROLLUP_BOOL_OR_COLUMNS = {
 }
 
 # project_objective_target at "workflow"/"project" grain: a workflow (segment) or a
-# whole project spans multiple markets with potentially different targets, so
+# whole project spans multiple objectives with potentially different targets, so
 # "first non-null" (_first_notna, used by ROLLUP_CARRY_COLUMNS above at the
-# "objective" grain, where the group IS a single market) would be an arbitrary pick
+# "objective" grain, where the group IS a single objective) would be an arbitrary pick
 # here. MAX() is the chosen rule instead (explicit user requirement) and must stay
 # mirrored in level_workflow.sql / level_project.sql's own MAX(project_objective_target).
 ROLLUP_MAX_COLUMNS = {
@@ -355,7 +337,7 @@ LEVEL_COLUMN_ORDER = {
         "score", "accuracy", "precision", "recall", "f1", "exact_agreement", "relative_agreement",
         "pipeline_base", "pipeline_metric",
     ),
-    # level_stream_label.sql final SELECT: stream's label twin - `label` after the PO column,
+    # level_stream_label.sql final SELECT: stream's label twin - `label` after the PO key,
     # no target panel, jobs_* always NULL (LABEL_LADDER_NULL_COLUMNS).
     "stream_label": (
         "mercury_project_id", "segment", "pipeline_project_id", "reporting_week",
@@ -369,7 +351,7 @@ LEVEL_COLUMN_ORDER = {
     ),
     # level_stream.sql final SELECT: the "objective" panel keyed additionally by rating
     # queue. Note it has NO rating_queues_distinct (the queue IS the key) and NO
-    # objectives_distinct (market is a key too) - see derive_stream_from_objective().
+    # objectives_distinct (PO is a key too) - see derive_stream_from_objective().
     "stream": (
         "mercury_project_id", "segment", "pipeline_project_id", "reporting_week",
         "rating_queue_id", "rating_queue_name",
@@ -399,73 +381,24 @@ _METRIC_ALIASES = {
 }
 
 
-class _ResolutionRecorder:
-    """Records every market_resolution resolve() call a reshape module makes on the
-    project's resolver while active, keyed (rater, queue_id, queue_name, signal) ->
-    (market, rule) - the exact `resolved` shape market_resolution.resolution_detail()
-    takes. market_resolution.get_resolver() returns one cached instance per project, so
-    shadowing `resolve` on that instance observes the module's calls without the module
-    doing anything differently. stop() always restores the class method."""
-
-    def __init__(self, resolver):
-        self.resolver = resolver
-        self.resolved = {}
-
-    def start(self):
-        resolver, resolved = self.resolver, self.resolved
-        original = type(resolver).resolve
-
-        def recording_resolve(rater_id, queue_id=None, queue_name=None, signal=None, spec=None):
-            result = original(resolver, rater_id, queue_id, queue_name, signal, spec)
-            resolved[(rater_id, queue_id, queue_name, signal)] = result
-            return result
-
-        resolver.resolve = recording_resolve
-        return self
-
-    def stop(self):
-        self.resolver.__dict__.pop("resolve", None)
-        return self.resolved
-
-
-def _source_market_detail(declared, resolver, resolved):
-    """Traceability entries for raters whose market came straight from the source (e.g.
-    Teapot: market from the workbook filename, no resolver call): one entry per distinct
-    (rater, market) pair of the declared levels, for raters the resolver never saw. Same
-    keys as market_resolution.resolution_detail(), rule "source_market"."""
-    seen = {market_resolution.norm_id(key[0]) for key in resolved}
-    pairs = set()
-    for level_df in declared.values():
-        if "rater_id" not in level_df.columns or "market" not in level_df.columns:
-            continue
-        for rater, market in zip(level_df["rater_id"], level_df["market"]):
-            rater = market_resolution.norm_id(rater)
-            if rater and rater not in seen:
-                pairs.add((rater, None if pd.isna(market) else str(market)))
-    out = []
-    for rater, market in sorted(pairs, key=lambda p: (p[0], p[1] or "")):
-        entry = resolver.rater_detail(rater)
-        out.append({
-            "rater_id": rater, "rating_queue_id": None, "rating_queue_name": None,
-            "market_signal": market, "market": market, "rule": "source_market",
-            "roster_markets": sorted(entry.markets) if entry else [],
-        })
-    return out
-
-
-def _attach_resolution_detail(transform_info, resolver, resolved, declared=None):
-    """Fold the market resolutions recorded during the item (_ResolutionRecorder) into
-    transform_info's own "etl" sub-dict under "objective_resolution_detail" - the key
-    transform_rawdata.generate_report() writes out as the *_po-resolution_<ts>.jsonl
-    traceability file (historical name; since 2026-11 each entry is a rater -> MARKET
-    resolution, market_resolution.resolution_detail() shape). Raters whose market came
-    from the source itself (no resolver call) are added with rule "source_market" (see
-    _source_market_detail). No-op when there is nothing to report."""
+def _attach_resolution_detail(transform_info, resolver, resolution, market_resolution):
+    """Fold an ObjectiveResolver.stop_recording() capture AND/OR an
+    objective_cache.stop_market_recording() capture into transform_info's own "etl"
+    sub-dict, in the exact shape transform_rawdata.generate_report() already knows how
+    to write out as the *_po-resolution_<ts>.jsonl traceability file (see
+    transform_rawdata.apply_objective_mapping on the granular/eval path and
+    objective_cache.build_resolution_detail/build_market_resolution_detail for the two
+    entry shapes - "resolution_kind" tells them apart in the same file). Generalises
+    that file to every PREAGGREGATED reshape module without requiring any of them to
+    change: whichever resolution mechanism a module actually calls while recording is
+    active - the rater/queue waterfall (the three Churchill modules and the Stonecoal
+    /Restricted Topics module), the market-only lookup (Teapot), both, or neither -
+    gets captured transparently. No-op when nothing was resolved either way."""
     detail = []
-    if resolved:
-        detail.extend(market_resolution.resolution_detail(resolver, resolved))
-    if declared:
-        detail.extend(_source_market_detail(declared, resolver, resolved or {}))
+    if resolution:
+        detail.extend(objective_cache.build_resolution_detail(resolver, resolution))
+    if market_resolution:
+        detail.extend(objective_cache.build_market_resolution_detail(market_resolution))
     if detail:
         transform_info.setdefault("etl", {})["objective_resolution_detail"] = detail
 
@@ -523,51 +456,7 @@ def process_preaggregated_item(item, project_metadata):
     "PREAGGREGATED" (canonicalised from the legacy "AGGREGATE" value upstream).
 
     See the module docstring for the full source_grains / cascade / rollup contract.
-    Builds the ladder with compute_preaggregated_ladder() (no writes), then writes every
-    produced level through ql_sync.write_ql_table.
     """
-    project_id = item["project_id"]
-    ok, process_item_dict, ladder, origins = compute_preaggregated_ladder(item, project_metadata)
-    if not ok:
-        return False, process_item_dict
-    data_week_str = process_item_dict["content_weeks"][0]
-
-    # Lazy import: keeps ql_sync (and its own imports) out of the PREAGGREGATED import
-    # path until a project actually produces a real QL-ladder table.
-    from pipeline_lib.ql_sync import write_ql_table, sibling_project_ids, mercury_id_of, ql_table_basename
-
-    output_filenames = []
-    for level, level_df in ladder.items():
-        if level in cfg.QL_PROJECT_GRAIN_LEVELS:
-            siblings = [s for s in sibling_project_ids(project_id) if s != project_id]
-            if siblings:
-                logger.warning(
-                    "Skipping ql-%s for %s: sibling segment(s) %s present - the SQL "
-                    "path (ql_sync.process_ql_item) recomputes this level from every "
-                    "segment on its own schedule; writing it here would race that shared "
-                    "file.", level, project_id, siblings,
-                )
-                continue
-            owner_id = mercury_id_of(project_id)
-        else:
-            owner_id = project_id
-
-        write_ql_table(level_df, owner_id, data_week_str, level, data_origin=origins[level])
-        output_filenames.append(ql_table_basename(owner_id, data_week_str, level))
-
-    process_item_dict["output_filenames"] = output_filenames
-    return True, process_item_dict
-
-
-def compute_preaggregated_ladder(item, project_metadata):
-    """Everything process_preaggregated_item() does EXCEPT writing: re-glob the declared
-    source grains, run the reshape module, apply the rater exclusion file, cascade the
-    ladder (build_ladder) and record the market resolutions. No file is written - usable
-    in memory (verification, dry runs).
-
-    Returns (ok, process_item_dict, ladder, origins); ladder/origins are None when ok is
-    False. On success process_item_dict carries transform_info and content_weeks (the
-    caller adds output_filenames)."""
     project_id = item["project_id"]
     data_week = pd.to_datetime(item["data_week"], errors="coerce")
     data_week_str = data_week.strftime("%Y-%m-%d")
@@ -591,7 +480,7 @@ def compute_preaggregated_ladder(item, project_metadata):
     if not source_grains:
         logger.error(f"No source_grains declared for PREAGGREGATED project {project_id}")
         process_item_dict["transform_info"] = {"transform_error": "source_grains_missing_in_declaration"}
-        return False, process_item_dict, None, None
+        return False, process_item_dict
 
     unknown_levels = [level for level in source_grains if level not in cfg.ALL_QL_LEVELS]
     if unknown_levels:
@@ -613,14 +502,14 @@ def compute_preaggregated_ladder(item, project_metadata):
     if not project_base:
         logger.error(f"Project base not defined for project {project_id}")
         process_item_dict["transform_info"] = {"transform_error": "project_base_not_defined"}
-        return False, process_item_dict, None, None
+        return False, process_item_dict
 
     week_folder_info = pu.get_week_folder(data_week, project_id, RAWDATA_BASE_DIR)
     week_folder = week_folder_info["path"]
     if not week_folder or not os.path.isdir(week_folder):
         logger.error(f"Week folder not found for project {project_id} - week {data_week_str}")
         process_item_dict["transform_info"] = {"transform_error": "week_folder_not_found"}
-        return False, process_item_dict, None, None
+        return False, process_item_dict
 
     try:
         # All per-project modules live in project_transformers (one folder, two
@@ -631,8 +520,20 @@ def compute_preaggregated_ladder(item, project_metadata):
     except ImportError as e:
         logger.error(f"Failed to load preaggregated transformer for project '{project_id}': {e}")
         process_item_dict["transform_info"] = {"transform_error": f"preaggregated_module_not_found: {e}"}
-        return False, process_item_dict, None, None
+        return False, process_item_dict
 
+    # Recording starts before the module runs at all and is harvested once, after the
+    # whole ladder (declared + cascaded levels) is built - same per-item scope as
+    # apply_objective_mapping's `resolved` dict on the granular path. get_resolver()
+    # returns the identical cached instance the reshape module's own
+    # objective_cache.get_resolver(project_id) call will get (keyed by
+    # (mercury_id, cache-file mtime)), so this observes its resolve() calls without
+    # the module doing anything differently. Two independent resolution mechanisms
+    # exist across current reshape modules - the rater/queue waterfall (resolve()) and
+    # the market-only lookup (lookup_objective_for_market(), e.g. Teapot, which never
+    # touches the resolver at all) - so both are recorded; a module that uses neither,
+    # one, or the other leaves the corresponding capture empty - see
+    # _attach_resolution_detail.
     # Weekly rater exclusion file (FOB-551): loaded before the module runs so a broken
     # file fails the item before anything is written.
     try:
@@ -640,18 +541,11 @@ def compute_preaggregated_ladder(item, project_metadata):
     except rater_exclusion.ExclusionFileError as e:
         logger.error(f"Invalid rater exclusion file for project {project_id} - week {data_week_str}: {e.message}")
         process_item_dict["transform_info"] = {"transform_error": e.code, "rater_exclusion": {"error": e.message}}
-        return False, process_item_dict, None, None
+        return False, process_item_dict
 
-    # Market-resolution recording starts before the module runs at all and is harvested
-    # once, after the whole ladder (declared + cascaded levels) is built - same per-item
-    # scope as the granular path's `resolved` dict. market_resolution.get_resolver()
-    # returns the identical cached instance the reshape module's own get_resolver()
-    # call gets, so _ResolutionRecorder observes its resolve() calls transparently.
-    # Modules whose market comes from the source itself (Teapot) never call the
-    # resolver: their raters are reported with rule "source_market" instead - see
-    # _attach_resolution_detail.
-    resolver = market_resolution.get_resolver(project_id)
-    recorder = _ResolutionRecorder(resolver).start()
+    resolver = objective_cache.get_resolver(project_id)
+    resolver.start_recording()
+    objective_cache.start_market_recording()
 
     combined_by_pattern = {}
 
@@ -743,19 +637,21 @@ def compute_preaggregated_ladder(item, project_metadata):
         if "level" in locals() and level in grain_stats:
             grain_stats[level]["result"] = "transformer_error"
             grain_stats[level]["error"] = str(e)
-        recorder.stop()
+        resolver.stop_recording()
+        objective_cache.stop_market_recording()
         logger.error(f"Error generating preaggregated reports for project {project_id}: {e}")
         process_item_dict["transform_info"] = {
             "transform_error": f"{e}",
             "etl": {"preaggregated_grains": grain_stats},
         }
-        return False, process_item_dict, None, None
+        return False, process_item_dict
 
     # Always recorded, so the report states whether an exclusion file was provided.
     declared, exclusion_report = _apply_exclusions_to_declared(declared, exclusions, project_id, data_week_str)
 
     if not declared:
-        resolved = recorder.stop()
+        resolution = resolver.stop_recording()
+        market_resolution = objective_cache.stop_market_recording()
         logger.error(f"No preaggregated reports produced for project {project_id} - week {data_week_str}")
         process_item_dict["transform_info"] = {
             "transform_error": "no_preaggregated_output",
@@ -763,24 +659,49 @@ def compute_preaggregated_ladder(item, project_metadata):
             "project_name": project_metadata.get("project_name"),
             "etl": {"preaggregated_grains": grain_stats},
         }
-        _attach_resolution_detail(process_item_dict["transform_info"], resolver, resolved)
+        _attach_resolution_detail(process_item_dict["transform_info"], resolver, resolution, market_resolution)
         if exclusion_report:
             process_item_dict["transform_info"]["rater_exclusion"] = exclusion_report
         process_item_dict["content_weeks"] = [data_week_str]
         process_item_dict["output_filenames"] = []
-        return False, process_item_dict, None, None
+        return False, process_item_dict
 
     try:
         ladder, origins = build_ladder(declared, project_id, data_week_str, project_metadata, report_module)
     except Exception as e:
-        recorder.stop()
+        resolver.stop_recording()
+        objective_cache.stop_market_recording()
         logger.error(f"Error building QL ladder for project {project_id}: {e}")
         process_item_dict["transform_info"] = {"transform_error": f"ladder_build_failed: {e}"}
-        return False, process_item_dict, None, None
+        return False, process_item_dict
 
     # Harvested once the whole ladder is built (declared + cascaded levels) - see the
-    # recorder start above.
-    resolved = recorder.stop()
+    # start_recording() call above.
+    resolution = resolver.stop_recording()
+    market_resolution = objective_cache.stop_market_recording()
+
+    # Lazy import: keeps ql_sync (and its own imports) out of the PREAGGREGATED import
+    # path until a project actually produces a real QL-ladder table.
+    from pipeline_lib.ql_sync import write_ql_table, sibling_project_ids, mercury_id_of, ql_table_basename
+
+    output_filenames = []
+    for level, level_df in ladder.items():
+        if level in cfg.QL_PROJECT_GRAIN_LEVELS:
+            siblings = [s for s in sibling_project_ids(project_id) if s != project_id]
+            if siblings:
+                logger.warning(
+                    "Skipping ql-%s for %s: sibling segment(s) %s present - the SQL "
+                    "path (ql_sync.process_ql_item) recomputes this level from every "
+                    "segment on its own schedule; writing it here would race that shared "
+                    "file.", level, project_id, siblings,
+                )
+                continue
+            owner_id = mercury_id_of(project_id)
+        else:
+            owner_id = project_id
+
+        write_ql_table(level_df, owner_id, data_week_str, level, data_origin=origins[level])
+        output_filenames.append(ql_table_basename(owner_id, data_week_str, level))
 
     process_item_dict["transform_info"] = {
         "project_id": project_id,
@@ -789,12 +710,13 @@ def compute_preaggregated_ladder(item, project_metadata):
         # report always names the source files each grain actually read.
         "etl": {"preaggregated_grains": grain_stats},
     }
-    _attach_resolution_detail(process_item_dict["transform_info"], resolver, resolved, declared)
+    _attach_resolution_detail(process_item_dict["transform_info"], resolver, resolution, market_resolution)
     if exclusion_report:
         process_item_dict["transform_info"]["rater_exclusion"] = exclusion_report
     process_item_dict["content_weeks"] = [data_week_str]
+    process_item_dict["output_filenames"] = output_filenames
 
-    return True, process_item_dict, ladder, origins
+    return True, process_item_dict
 
 
 def parse_project_measures_verbatim(module_config, project_id):
@@ -854,7 +776,7 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
             origins[level] = "preaggregated"
             # Only the standard chain (cfg.QL_LEVELS) feeds the rollup cursor - a
             # declare-only level (e.g. "stream", cfg.QL_SQL_ONLY_LEVELS) sits outside the
-            # finest-to-coarsest chain (market<->rating_queue is many-to-many, not a
+            # finest-to-coarsest chain (PO<->rating_queue is many-to-many, not a
             # coarsening - see level_stream.sql), so it must never become the base a
             # standard level rolls up from, even when a module happens to provide it.
             if level in cfg.QL_LEVELS:
@@ -979,10 +901,10 @@ def build_ladder(declared, project_id, data_week_str, project_metadata, report_m
     # Degenerate "stream" (2026-09): every project carries a ql-stream table. A module
     # that knows its rating queues declares "stream" itself (handled in the loop above);
     # otherwise the table is the queue-less cut of the produced "objective" rows - one
-    # row per market with rating_queue_id/rating_queue_name NULL and every measure copied
+    # row per PO with rating_queue_id/rating_queue_name NULL and every measure copied
     # verbatim. This is NOT a rollup (nothing is summed or recomputed): it is the exact
     # output level_stream.sql produces for an eval project whose transformer emits no
-    # rating queue (its GROUP BY collapses the NULL queue into a single group per market),
+    # rating queue (its GROUP BY collapses the NULL queue into a single group per PO),
     # reproduced here so the SQL and PREAGGREGATED paths give consumers the same table
     # set. It needs "objective" - declared or rolled up - to exist for this item.
     if "stream" not in ladder and "objective" in ladder:
@@ -1057,7 +979,7 @@ def _overlay_project_measures(ladder, origins, declared, levels, project_id, dat
 
     Applied only where the copy is the same population as the project row: never when
     the project has sibling segments (the project row would span all of them); an
-    objective grain only when it has exactly one market (otherwise that level keeps
+    objective grain only when it has exactly one objective (otherwise that level keeps
     its rollup, logged). Mutates ladder/origins in place; overlaid levels get
     data_origin "preaggregated" (their measures are source figures, not a rollup)."""
     from pipeline_lib.ql_sync import sibling_project_ids  # lazy: keep ql_sync off the import path
@@ -1080,13 +1002,12 @@ def _overlay_project_measures(ladder, origins, declared, levels, project_id, dat
             continue
         target = ladder[level].copy()
         if level.startswith("objective"):
-            # Objective grain = market (2026-11): one market <=> the project population.
-            markets = target["market"].unique()
-            if len(markets) != 1:
+            objectives = target["project_objective_id"].unique()
+            if len(objectives) != 1:
                 logger.warning(
-                    "Project %s week %s: '%s' spans %d markets %s - the project figures "
+                    "Project %s week %s: '%s' spans %d objectives %s - the project figures "
                     "can't be attributed to one, keeping the rollup", project_id,
-                    data_week_str, level, len(markets), list(markets),
+                    data_week_str, level, len(objectives), list(objectives),
                 )
                 continue
         columns = [c for c in VERBATIM_MEASURE_COLUMNS if c in target.columns and c in source.columns]
@@ -1120,23 +1041,6 @@ def _first_notna(series):
     return notna.iloc[0] if len(notna) else pd.NA
 
 
-def _single_or_na(series):
-    """The single distinct non-null value of `series`, NA when there is none or several -
-    the rule for INFORMATIONAL columns at a market-keyed grain (2026-11)."""
-    values = series.dropna().unique()
-    return values[0] if len(values) == 1 else pd.NA
-
-
-def _single_po(group):
-    """(project_objective_id, project_objective_name) of a market-keyed group: the single
-    PO when unambiguous (its name: the single name seen for that id, else NA), else
-    (NA, NA). Informational only - never a key."""
-    po_id = _single_or_na(group["project_objective_id"])
-    if pd.isna(po_id) or "project_objective_name" not in group.columns:
-        return po_id, pd.NA
-    return po_id, _single_or_na(group.loc[group["project_objective_id"] == po_id, "project_objective_name"])
-
-
 def derive_label_level_from_twin(twin_df, level):
     """The degenerate label-ladder table for a PREAGGREGATED project whose source has no
     label dimension: one row per row of the standard twin level (cfg.QL_LABEL_TWIN), with
@@ -1159,12 +1063,12 @@ def derive_label_level_from_twin(twin_df, level):
 
 def derive_stream_from_objective(objective_df, level="stream"):
     """The degenerate, queue-less ql-stream table for an "objective" table whose source
-    has no rating-queue signal: one row per objective (= market) row, `rating_queue_id` /
+    has no rating-queue signal: one row per objective row, `rating_queue_id` /
     `rating_queue_name` NULL, every other column copied as-is, projected onto
     level_stream.sql's exact column set and order (drops "objective"-only columns such
     as `rating_queues_distinct`; any stream column the objective frame lacks lands as an
-    explicit NA). No measure is recomputed - with a single NULL queue per market the
-    (queue, market) group IS the market group, so this equals what level_stream.sql returns for an eval
+    explicit NA). No measure is recomputed - with a single NULL queue per PO the (queue,
+    PO) group IS the PO group, so this equals what level_stream.sql returns for an eval
     project with no queue data. `level="stream_label"` does the same from an
     "objective_label" table (label kept in the key) onto level_stream_label.sql's columns.
     Pure function; also used by utils/ql_backfill_stream.py / ql_backfill_label_ladder.py
@@ -1279,7 +1183,8 @@ def _rollup(df, from_level, to_level, project_metadata):
         raise ValueError(f"_rollup: unsupported target level '{to_level}'")
 
     df = df.copy()
-    # Real identity columns for the target grain (e.g. market for "objective"); empty for workflow/project, which collapse to a single row. A
+    # Real identity columns for the target grain (e.g. project_objective_id for
+    # "objective"); empty for workflow/project, which collapse to a single row. A
     # synthetic constant column stands in as the group-by key in that case but is never
     # written to `out` - workflow/project rows carry no extra identity column.
     key_cols = [c for c in ROLLUP_IDENTITY_COLUMNS[to_level] if c in df.columns]
@@ -1306,12 +1211,6 @@ def _rollup(df, from_level, to_level, project_metadata):
     for col in ROLLUP_CARRY_COLUMNS.get(to_level, ()):
         if col in df.columns:
             out[col] = grouped[col].agg(_first_notna)
-
-    # --- informational PO at a market-keyed grain: the group's single PO, else NA ---
-    if to_level in ROLLUP_INFORMATIONAL_PO_LEVELS and "project_objective_id" in df.columns:
-        po = grouped.apply(_single_po, include_groups=False)
-        out["project_objective_id"] = [p[0] for p in po]
-        out["project_objective_name"] = [p[1] for p in po]
 
     # --- project_objective_target at workflow/project grain: MAX(), not first-non-null -
     #     see ROLLUP_MAX_COLUMNS above for why (multiple objectives, multiple targets,
@@ -1340,9 +1239,8 @@ def _rollup(df, from_level, to_level, project_metadata):
         elif "contributors_active" in df.columns:
             out["contributors_active"] = grouped["contributors_active"].agg(lambda s: s.sum(min_count=1))
 
-    # objectives_distinct counts objective-grain groups, i.e. distinct MARKETS (2026-11).
-    if to_level in ("workflow", "project", "workflow_label", "project_label") and "market" in df.columns:
-        out["objectives_distinct"] = grouped["market"].nunique()
+    if to_level in ("workflow", "project", "workflow_label", "project_label") and "project_objective_id" in df.columns:
+        out["objectives_distinct"] = grouped["project_objective_id"].nunique()
     elif "objectives_distinct" in df.columns:
         out["objectives_distinct"] = grouped["objectives_distinct"].agg(lambda s: s.sum(min_count=1))
 

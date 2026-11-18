@@ -22,7 +22,6 @@ import duckdb
 import pandas as pd
 
 import pipeline_lib.config as cfg
-import pipeline_lib.lookups.market_resolution as market_resolution
 import pipeline_lib.lookups.objective_cache as objective_cache
 
 logger = logging.getLogger(__name__)
@@ -110,35 +109,15 @@ def _create_input_view(con: duckdb.DuckDBPyConnection, read_expr: str) -> None:
     con.execute(f"CREATE OR REPLACE TEMP VIEW eval_input AS SELECT *{padding} FROM {read_expr}")
 
 
-TARGET_MAP_DTYPES = {"market": "string", "target": "float64", "target_source": "string"}
-
-
-def _register_maps(con: duckdb.DuckDBPyConnection, project_id: str, objective_targets=None,
-                   target_project_ids=None, reporting_week=None) -> None:
-    """Expose the lookup views the templates join on.
-
-    obj_map / market_map (objective cache, Mercury-era): fallback ONLY for old parquet
-    written before the objective/market columns were frozen - the primary path is the
-    transform-time frozen column.
-
-    target_map (market, target, target_source): per-(project, market) quality targets
-    from market_resolution.target_map_df (Falcon -> DSL `objective_targets` -> frozen
-    Mercury backup), resolved at QL time, never frozen into eval. `target_project_ids`
-    are the pipeline segment ids whose targets apply (the cross-segment project grain
-    passes every sibling in its union); the markets present in eval_input are passed as
-    extra markets so the DSL "*" default reaches markets no other source knows about.
-    `reporting_week` selects the Falcon target valid for that week (start/end interval,
-    else the nearest one), so a reprocessed past week keeps its own target.
-    Always registered with its 3 typed columns, even when empty (DuckDB needs the schema)."""
+def _register_maps(con: duckdb.DuckDBPyConnection, project_id: str, objective_targets=None) -> None:
+    """Expose the objective cache as DuckDB views. Note: the cache stores normalised ids,
+    so this report-time fallback is best-effort for parquet written before the freezing
+    existed - the primary resolution path is the transform-time frozen column.
+    `objective_targets` (raw DSL value) fills target_map for objectives Mercury has no
+    Quality target for - resolved here, at QL time, never frozen into eval."""
     con.register("obj_map", objective_cache.contributor_map_df(project_id))
     con.register("market_map", objective_cache.market_map_df(project_id))
-    markets = [row[0] for row in con.execute(
-        "SELECT DISTINCT market FROM eval_input WHERE market IS NOT NULL AND market <> ''").fetchall()]
-    targets = market_resolution.target_map_df(
-        list(target_project_ids) if target_project_ids else [project_id], objective_targets, markets=markets,
-        as_of=pd.to_datetime(reporting_week, errors="coerce") if reporting_week else None)
-    targets = targets.reindex(columns=list(TARGET_MAP_DTYPES)).astype(TARGET_MAP_DTYPES)
-    con.register("target_map", targets)
+    con.register("target_map", objective_cache.target_map_df(project_id, objective_targets))
 
 
 def run_levels(
@@ -151,16 +130,13 @@ def run_levels(
     consensus_rule="majority",
     agreement_unit="label",
     objective_targets=None,
-    target_project_ids=None,
 ):
     """Compute the QL tables for one (project, week).
 
     Returns {level: DataFrame}, or None when no eval parquet matches the glob (the
     caller decides how to mark that - e.g. AGGREGATE projects have no parquet at all).
     `input_globs` overrides the default single-project glob (used by the cross-segment
-    project level, which unions sibling segments). `target_project_ids` (default
-    [project_id]) are the segment ids whose per-market targets apply - the cross-segment
-    project grain passes every sibling of its union.
+    project level, which unions sibling segments).
     Raises on template/SQL errors - a failed level must fail the item, not vanish.
     """
     if base not in KNOWN_BASES:
@@ -217,7 +193,7 @@ def run_levels(
     con = duckdb.connect()
     try:
         _create_input_view(con, read_expr)
-        _register_maps(con, project_id, objective_targets, target_project_ids, reporting_week)
+        _register_maps(con, project_id, objective_targets)
 
         fact_sql = render_strict(_load_template(f"fact_{base}.sql"), params, f"fact_{base}.sql")
         con.execute(f"CREATE OR REPLACE TEMP TABLE fact AS {fact_sql}")

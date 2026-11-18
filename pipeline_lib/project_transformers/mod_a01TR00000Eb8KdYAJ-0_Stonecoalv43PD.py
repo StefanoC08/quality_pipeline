@@ -32,25 +32,21 @@ override the reporting week assigned to the output.
 
 Contributor grain (this module's only output) is ONE ROW PER RATER, matching
 level_contributor.sql exactly: its GROUP BY is (pipeline_project_id, reporting_week,
-rater_id) only - market is not part of the key, it is a MAX()'d attribute.
-`queue_name` is this source's real rating queue, so the Falcon market resolver
-(market_resolution, 2026-11 - Mercury deprecated) runs per (rater_id, queue_name) row:
-the rater's roster rows decide, the queue disambiguates. A rater who worked multiple
-queues that resolve to different markets is not split into multiple contributor rows:
-their confusion counts are summed across all of their rows regardless of market, and the
-reported market is the MAX() of the per-row resolved markets - preferring resolved ones
-over 'UNMAPPED' (which would otherwise win the string MAX). The objective grain
-downstream is keyed by that market; project_objective_id/name are INFORMATIONAL only (the
-PO of the rater's roster row in that market, 'UNMAPPED' when absent/ambiguous), and the
-target is the market's (market_resolution.lookup_market_targets).
+rater_id) only - project_objective_id is not part of the key, it is a MAX()'d attribute.
+`queue_name` is this source's real rating queue, so the objective resolver runs per
+(rater_id, queue_name) row with the "queue" rule as its most specific signal. A rater who
+worked multiple queues that resolve to different objectives is not split into multiple
+contributor rows: their confusion counts are summed across all of their rows regardless
+of objective, and the reported objective is the MAX() of the per-row resolved ids - the
+exact same collapsing rule the SQL level applies, arbitrary tie-break included.
 """
 
 import numpy as np
 import pandas as pd
 
-import pipeline_lib.lookups.market_resolution as market_resolution
+import pipeline_lib.lookups.objective_cache as objective_cache
 
-WORKFLOW_COLUMN = "queue_name"  # this source's real rating queue - the market resolver's signal
+WORKFLOW_COLUMN = "queue_name"  # this source's real rating queue - the resolver's signal
 RATER_COLUMN = "contrib_id"
 AUDITOR_COLUMN = "auditor_id"
 TP_COLUMN, FP_COLUMN, TN_COLUMN, FN_COLUMN = "mTP", "mFP", "mTN", "mFN"
@@ -107,22 +103,24 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
     if df.empty:
         return pd.DataFrame(columns=CONTRIBUTOR_COLUMNS)
 
-    resolver = market_resolution.get_resolver(project_id)
+    resolver = objective_cache.get_resolver(project_id)
+    targets = objective_cache.lookup_objective_targets(
+        project_id, (project_metadata.get("project_config") or {}).get("objective_targets"))
+    markets = objective_cache.lookup_market_objectives(project_id)
 
     # Resolve once per distinct (rater, queue) pair - resolve() memoises internally
     # anyway, but this keeps the row-wise assignment below a plain dict lookup.
     pairs = df[[RATER_COLUMN, WORKFLOW_COLUMN]].drop_duplicates()
     resolved = {
-        (rater, queue): resolver.resolve(rater, queue_name=queue)
+        (rater, queue): resolver.resolve(rater, rating_queue_name=queue)[:2]
         for rater, queue in pairs.itertuples(index=False, name=None)
     }
-    df["_market"] = [
+    df["_objective_id"] = [
         resolved[(r, q)][0] for r, q in zip(df[RATER_COLUMN], df[WORKFLOW_COLUMN])
     ]
-    targets, _sources = market_resolution.lookup_market_targets(
-        [project_id], (project_metadata.get("project_config") or {}).get("objective_targets"),
-        markets=set(df["_market"]),
-        as_of=pd.to_datetime(weekdatestr, errors="coerce"))
+    df["_objective_name"] = [
+        resolved[(r, q)][1] for r, q in zip(df[RATER_COLUMN], df[WORKFLOW_COLUMN])
+    ]
 
     identity = _identity_columns(weekdatestr, project_metadata)
 
@@ -145,16 +143,13 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
         f1, precision, recall = _f1_precision_recall(tp, fp, fn)
 
         # Contributor grain is one row per rater (see level_contributor.sql: GROUP BY is
-        # pipeline_project_id/reporting_week/rater_id only - market is MAX()'d in, not
-        # part of the key). Sum confusion counts across all of the rater's rows
-        # regardless of resolved market, and report the MAX() of the per-row resolved
-        # markets (resolved ones before 'UNMAPPED') as the row's market.
-        resolved_markets = g.loc[g["_market"] != market_resolution.UNMAPPED, "_market"]
-        market = resolved_markets.max() if len(resolved_markets) else market_resolution.UNMAPPED
-        po_id, po_name = resolver.roster_objective(rater_id, market)
-        obj_id = po_id or market_resolution.UNMAPPED
-        obj_name = (po_name or pd.NA) if po_id else market_resolution.UNMAPPED
-        target = targets.get(market)
+        # pipeline_project_id/reporting_week/rater_id only - objective is MAX()'d in,
+        # not part of the key). Mirror that exactly: sum confusion counts across all of
+        # the rater's rows regardless of resolved objective, and report the MAX() of the
+        # per-row resolved ids as the row's objective.
+        obj_id = g["_objective_id"].max()
+        obj_name = g.loc[g["_objective_id"] == obj_id, "_objective_name"].iloc[0]
+        target = targets.get(obj_id)
         score = accuracy
         is_above_target = (
             score >= target if target is not None and pd.notna(score) else pd.NA
@@ -165,9 +160,9 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
             "rater_id": str(rater_id),
             "project_objective_id": obj_id,
             "project_objective_name": obj_name,
-            # No market column in this source: resolved on the Falcon roster above.
-            # project_objective_id/name are informational only.
-            "market": market,
+            # No market column in this source (objective is resolved via queue, not
+            # market) - but once obj_id is known, market is looked up from it.
+            "market": markets.get(obj_id, pd.NA),
             "market_overridden": False,
             "jobs_distinct": jobs_distinct_count,
             "auditors_distinct": g[AUDITOR_COLUMN].nunique(),

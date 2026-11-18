@@ -1,13 +1,6 @@
--- QL level 4 'objective' (= MARKET since 2026-11): one row per (project, week, market).
--- Mercury is deprecated: contributors resolve SRT id -> market (Falcon roster), so the
--- objective grain is keyed on `market`. project_objective_id/_name are INFORMATIONAL only
--- (the single distinct non-UNMAPPED Mercury PO of the group, else NULL) - never a key.
--- UNMAPPED is a first-class market bucket: the workflow/segment level stays the exact sum
--- of its markets and the coverage gap is measurable.
---
--- Targets are per (project, market): target_map (market, target, target_source) is built
--- by pipeline_lib/lookups/market_resolution.target_map_df (Falcon -> DSL objective_targets
--- -> frozen Mercury backup); {fallback_target} (masterfile) remains the last fallback.
+-- QL level 4 'objective' (= market, 1:1): one row per (project, week, project_objective_id).
+-- UNMAPPED is a first-class bucket: the workflow/segment level stays the exact sum of its
+-- objectives and the coverage gap is measurable.
 --
 -- raters_above_target (§7.2): computed from contributor-grain rows, inclusive (>=).
 -- raters_evaluated counts every rater with data in the objective/week - no minimum-volume
@@ -25,15 +18,9 @@ WITH label_side AS (
         ANY_VALUE(segment) AS segment,
         pipeline_project_id,
         reporting_week,
-        -- project_objective_id/_name: INFORMATIONAL only (market is the key): the group's
-        -- single distinct non-'UNMAPPED' PO, else NULL; the name comes from the same rows.
-        CASE WHEN COUNT(DISTINCT NULLIF(project_objective_id, 'UNMAPPED')) = 1
-             THEN MAX(NULLIF(project_objective_id, 'UNMAPPED')) END AS project_objective_id,
-        CASE WHEN COUNT(DISTINCT NULLIF(project_objective_id, 'UNMAPPED')) = 1
-             THEN MAX(CASE WHEN NULLIF(project_objective_id, 'UNMAPPED') IS NOT NULL
-                           THEN NULLIF(project_objective_name, 'UNMAPPED') END)
-        END AS project_objective_name,
-        market,
+        project_objective_id,
+        MAX(project_objective_name) AS project_objective_name,
+        MAX(market) AS market,
         BOOL_OR(market_overridden) AS market_overridden,
 
         COUNT(DISTINCT rater_id) AS contributors_active,
@@ -56,23 +43,23 @@ WITH label_side AS (
         ANY_VALUE(pipeline_base) AS pipeline_base,
         ANY_VALUE(pipeline_metric) AS pipeline_metric
     FROM fact
-    GROUP BY pipeline_project_id, reporting_week, market
+    GROUP BY pipeline_project_id, reporting_week, project_objective_id
 ),
 job_side AS (
     SELECT
         pipeline_project_id,
         reporting_week,
-        market,
+        project_objective_id,
         SUM(jobs_total) AS jobs_total,
         SUM(jobs_correct) AS jobs_correct
     FROM fact_job
-    GROUP BY pipeline_project_id, reporting_week, market
+    GROUP BY pipeline_project_id, reporting_week, project_objective_id
 ),
 -- contributor-grain scores, recomputed here from the fact (a level is never derived from
 -- another level): the base's score rule decides who is above target.
 rater_label_side AS (
     SELECT
-        pipeline_project_id, reporting_week, market, rater_id,
+        pipeline_project_id, reporting_week, project_objective_id, rater_id,
         SUM(weight_total) AS weight_total,
         SUM(weight_correct) AS weight_correct,
         SUM(tp) AS tp,
@@ -84,15 +71,15 @@ rater_label_side AS (
         SUM(labels_relative) AS labels_relative,
         ANY_VALUE(pipeline_metric) AS pipeline_metric
     FROM fact
-    GROUP BY pipeline_project_id, reporting_week, market, rater_id
+    GROUP BY pipeline_project_id, reporting_week, project_objective_id, rater_id
 ),
 rater_job_side AS (
     SELECT
-        pipeline_project_id, reporting_week, market, rater_id,
+        pipeline_project_id, reporting_week, project_objective_id, rater_id,
         SUM(jobs_total) AS jobs_total,
         SUM(jobs_correct) AS jobs_correct
     FROM fact_job
-    GROUP BY pipeline_project_id, reporting_week, market, rater_id
+    GROUP BY pipeline_project_id, reporting_week, project_objective_id, rater_id
 ),
 -- rater_score follows the same primary-metric selection as the objective-grain `score`
 -- below (pipeline_metric per rater, case-insensitive) - who counts as "above target"
@@ -101,7 +88,7 @@ rater_scores AS (
     SELECT
         l.pipeline_project_id,
         l.reporting_week,
-        l.market,
+        l.project_objective_id,
         l.rater_id,
         CASE LOWER(TRIM(l.pipeline_metric))
             WHEN 'f1' THEN CASE WHEN 2 * l.tp + l.fp + l.fn = 0 THEN NULL ELSE 2 * l.tp / (2 * l.tp + l.fp + l.fn) END
@@ -124,13 +111,13 @@ rater_scores AS (
         END AS rater_score
     FROM rater_label_side l
     LEFT JOIN rater_job_side j
-      USING (pipeline_project_id, reporting_week, market, rater_id)
+      USING (pipeline_project_id, reporting_week, project_objective_id, rater_id)
 ),
 rater_counts AS (
     SELECT
         rs.pipeline_project_id,
         rs.reporting_week,
-        rs.market,
+        rs.project_objective_id,
         COUNT(DISTINCT rs.rater_id) AS raters_evaluated,
         SUM(
             CASE
@@ -141,8 +128,8 @@ rater_counts AS (
         ) AS raters_above_target
     FROM rater_scores rs
     LEFT JOIN target_map tm
-      ON rs.market = tm.market
-    GROUP BY rs.pipeline_project_id, rs.reporting_week, rs.market
+      ON rs.project_objective_id = tm.project_objective_id
+    GROUP BY rs.pipeline_project_id, rs.reporting_week, rs.project_objective_id
 )
 SELECT
     l.mercury_project_id,
@@ -222,9 +209,9 @@ SELECT
     l.pipeline_metric
 FROM label_side l
 LEFT JOIN job_side j
-  USING (pipeline_project_id, reporting_week, market)
+  USING (pipeline_project_id, reporting_week, project_objective_id)
 LEFT JOIN rater_counts rc
-  USING (pipeline_project_id, reporting_week, market)
+  USING (pipeline_project_id, reporting_week, project_objective_id)
 LEFT JOIN target_map tm
-  ON l.market = tm.market
-ORDER BY l.pipeline_project_id, l.reporting_week, l.market
+  ON l.project_objective_id = tm.project_objective_id
+ORDER BY l.pipeline_project_id, l.reporting_week, l.project_objective_id

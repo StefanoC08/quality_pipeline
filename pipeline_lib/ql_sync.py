@@ -28,7 +28,6 @@ import os
 import pandas as pd
 
 import pipeline_lib.config as cfg
-import pipeline_lib.lookups.market_resolution as market_resolution
 import pipeline_lib.lookups.objective_cache as objective_cache
 import pipeline_lib.pipeline_utils as pu
 from pipeline_lib.queues import TransformationQueueManager
@@ -180,18 +179,17 @@ def write_ql_table(df: pd.DataFrame, owner_id: str, week_str: str, level: str, d
 
 def project_grain_objective_targets(project_id: str, segment_ids) -> dict | None:
     """DSL `objective_targets` for the cross-segment project grain: the union of every
-    segment's per-market targets (normalised by market_resolution.normalize_objective_targets:
-    {MARKET or "*": target 0-1}). On a market
+    segment's fallback (segments share the Mercury project's objectives). On a market
     defined with different values by two segments, `project_id`'s own value wins, with
     a warning: ql-project is rewritten by every segment's item, so conflicting segment
     configs would make its target depend on which item ran last - keep them aligned."""
-    own = market_resolution.normalize_objective_targets(
+    own = objective_cache.normalize_objective_targets(
         pu.get_project_objective_targets(project_id, project_list_df)) or {}
     merged = {}
     for pid in segment_ids:
         if pid == project_id:
             continue
-        for key, value in (market_resolution.normalize_objective_targets(
+        for key, value in (objective_cache.normalize_objective_targets(
                 pu.get_project_objective_targets(pid, project_list_df)) or {}).items():
             merged.setdefault(key, value)
     for key, value in own.items():
@@ -257,7 +255,6 @@ def process_ql_item(project_id: str, reporting_week) -> str:
         input_globs=[runner.eval_glob(pid, week_str) for pid in same_base],
         consensus_rule=consensus_rule, agreement_unit=agreement_unit,
         objective_targets=project_grain_objective_targets(project_id, same_base),
-        target_project_ids=same_base,
     )
     if project_results is not None:
         owner = mercury_id_of(project_id)

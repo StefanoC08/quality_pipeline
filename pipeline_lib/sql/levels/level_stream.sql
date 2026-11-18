@@ -1,9 +1,6 @@
 -- QL level 'stream' (parallel to level_objective.sql, NOT part of the numbered 1-6
 -- ladder and NOT in cfg.QL_LEVELS - see cfg.QL_SQL_ONLY_LEVELS): one row per (project,
--- week, rating_queue_name, market). MARKET is the key here since 2026-11 (Mercury is
--- deprecated: contributors resolve SRT id -> market); project_objective_id/_name are
--- INFORMATIONAL only (the group's single distinct non-UNMAPPED PO, else NULL). The "PO"
--- wording in the historical notes below now reads "market" for the key.
+-- week, rating_queue_name, project_objective_id). PO IS a key here.
 --
 -- WHY THIS EXISTS: project_objective (PO) and rating_queue have no fixed hierarchy - a
 -- queue can serve several POs and a PO can be fed by several queues (verified on the
@@ -22,22 +19,22 @@
 -- purpose - e.g. Chive's assignment catalog has 90 distinct (queue, PO) pairs for one
 -- project alone, even though most don't carry real rated activity in any given week.
 --
--- market is the grouping key; market_overridden is carried as an informational column
--- (BOOL_OR).
+-- market/market_overridden are carried as informational columns (MAX/BOOL_OR) - safe
+-- here because PO->market is a clean n:1 function (verified: no PO maps to more than
+-- one market), so they never re-split a (queue, PO) group; they're just along for the
+-- ride, same as project_objective_name.
 --
 -- rating_queue_name is the grouping KEY (not rating_queue_id: not reliably populated by
 -- every transformer). rating_queue_id is still surfaced as a best-effort informational
 -- column (MAX).
 --
--- Target panel (targets are per (project, market): target_map from
--- pipeline_lib/lookups/market_resolution.target_map_df, {fallback_target} last): market
--- IS a key here, so - unlike level_workflow.sql, which has to MAX/SUM
+-- Target panel: PO IS a key here, so - unlike level_workflow.sql, which has to MAX/SUM
 -- across several POs in scope - there is exactly one target per row, computed directly
 -- (no rollup step needed), same shape as level_objective.sql's own target panel, just
 -- additionally scoped to this one queue.
 --
 -- NULL-safe joins: rating_queue_name has no 'UNMAPPED' sentinel the way
--- market does (fact_*.sql resolves market to 'UNMAPPED' but passes rating_queue_name
+-- project_objective_id does (fact_*.sql resolves objective_id but passes rating_queue_name
 -- through as-is), so it can be a genuine NULL (e.g. a source with no queue column at all).
 -- A plain USING()/= join drops those rows silently (NULL <> NULL in ANSI join semantics)
 -- even though a matching NULL-keyed group exists on both sides - every join on
@@ -62,16 +59,10 @@ WITH label_side AS (
         pipeline_project_id,
         reporting_week,
         rating_queue_name,
-        market,
+        project_objective_id,
         MAX(rating_queue_id) AS rating_queue_id,
-        -- project_objective_id/_name: INFORMATIONAL only (market is the key): the group's
-        -- single distinct non-'UNMAPPED' PO, else NULL; the name comes from the same rows.
-        CASE WHEN COUNT(DISTINCT NULLIF(project_objective_id, 'UNMAPPED')) = 1
-             THEN MAX(NULLIF(project_objective_id, 'UNMAPPED')) END AS project_objective_id,
-        CASE WHEN COUNT(DISTINCT NULLIF(project_objective_id, 'UNMAPPED')) = 1
-             THEN MAX(CASE WHEN NULLIF(project_objective_id, 'UNMAPPED') IS NOT NULL
-                           THEN NULLIF(project_objective_name, 'UNMAPPED') END)
-        END AS project_objective_name,
+        MAX(project_objective_name) AS project_objective_name,
+        MAX(market) AS market,
         BOOL_OR(market_overridden) AS market_overridden,
 
         COUNT(DISTINCT rater_id) AS contributors_active,
@@ -93,24 +84,24 @@ WITH label_side AS (
         ANY_VALUE(pipeline_base) AS pipeline_base,
         ANY_VALUE(pipeline_metric) AS pipeline_metric
     FROM fact
-    GROUP BY pipeline_project_id, reporting_week, rating_queue_name, market
+    GROUP BY pipeline_project_id, reporting_week, rating_queue_name, project_objective_id
 ),
 job_side AS (
     SELECT
         pipeline_project_id,
         reporting_week,
         rating_queue_name,
-        market,
+        project_objective_id,
         SUM(jobs_total) AS jobs_total,
         SUM(jobs_correct) AS jobs_correct
     FROM fact_job
-    GROUP BY pipeline_project_id, reporting_week, rating_queue_name, market
+    GROUP BY pipeline_project_id, reporting_week, rating_queue_name, project_objective_id
 ),
 -- rater-grain scores, recomputed here from the fact (a level is never derived from
 -- another level, so these are NOT read back from ql-objective).
 rater_label_side AS (
     SELECT
-        pipeline_project_id, reporting_week, market, rating_queue_name, rater_id,
+        pipeline_project_id, reporting_week, project_objective_id, rating_queue_name, rater_id,
         SUM(weight_total) AS weight_total,
         SUM(weight_correct) AS weight_correct,
         SUM(tp) AS tp,
@@ -122,15 +113,15 @@ rater_label_side AS (
         SUM(labels_relative) AS labels_relative,
         ANY_VALUE(pipeline_metric) AS pipeline_metric
     FROM fact
-    GROUP BY pipeline_project_id, reporting_week, market, rating_queue_name, rater_id
+    GROUP BY pipeline_project_id, reporting_week, project_objective_id, rating_queue_name, rater_id
 ),
 rater_job_side AS (
     SELECT
-        pipeline_project_id, reporting_week, market, rating_queue_name, rater_id,
+        pipeline_project_id, reporting_week, project_objective_id, rating_queue_name, rater_id,
         SUM(jobs_total) AS jobs_total,
         SUM(jobs_correct) AS jobs_correct
     FROM fact_job
-    GROUP BY pipeline_project_id, reporting_week, market, rating_queue_name, rater_id
+    GROUP BY pipeline_project_id, reporting_week, project_objective_id, rating_queue_name, rater_id
 ),
 -- rater_score follows the same primary-metric selection as `score` below (pipeline_metric
 -- per rater, case-insensitive) - who counts as "above target" must be judged on the same
@@ -139,7 +130,7 @@ rater_scores AS (
     SELECT
         l.pipeline_project_id,
         l.reporting_week,
-        l.market,
+        l.project_objective_id,
         l.rating_queue_name,
         l.rater_id,
         CASE LOWER(TRIM(l.pipeline_metric))
@@ -165,7 +156,7 @@ rater_scores AS (
     LEFT JOIN rater_job_side j
       ON l.pipeline_project_id = j.pipeline_project_id
      AND l.reporting_week = j.reporting_week
-     AND l.market = j.market
+     AND l.project_objective_id = j.project_objective_id
      AND l.rating_queue_name IS NOT DISTINCT FROM j.rating_queue_name
      AND l.rater_id = j.rater_id
 ),
@@ -176,7 +167,7 @@ rater_counts AS (
     SELECT
         rs.pipeline_project_id,
         rs.reporting_week,
-        rs.market,
+        rs.project_objective_id,
         rs.rating_queue_name,
         ANY_VALUE(COALESCE(tm.target, {fallback_target})) AS project_objective_target,
         COUNT(DISTINCT rs.rater_id) AS raters_evaluated,
@@ -189,8 +180,8 @@ rater_counts AS (
         ) AS raters_above_target
     FROM rater_scores rs
     LEFT JOIN target_map tm
-      ON rs.market = tm.market
-    GROUP BY rs.pipeline_project_id, rs.reporting_week, rs.market, rs.rating_queue_name
+      ON rs.project_objective_id = tm.project_objective_id
+    GROUP BY rs.pipeline_project_id, rs.reporting_week, rs.project_objective_id, rs.rating_queue_name
 )
 SELECT
     l.mercury_project_id,
@@ -273,10 +264,10 @@ LEFT JOIN job_side j
   ON l.pipeline_project_id = j.pipeline_project_id
  AND l.reporting_week = j.reporting_week
  AND l.rating_queue_name IS NOT DISTINCT FROM j.rating_queue_name
- AND l.market = j.market
+ AND l.project_objective_id = j.project_objective_id
 LEFT JOIN rater_counts rc
   ON l.pipeline_project_id = rc.pipeline_project_id
  AND l.reporting_week = rc.reporting_week
  AND l.rating_queue_name IS NOT DISTINCT FROM rc.rating_queue_name
- AND l.market = rc.market
-ORDER BY l.pipeline_project_id, l.reporting_week, l.rating_queue_name, l.market
+ AND l.project_objective_id = rc.project_objective_id
+ORDER BY l.pipeline_project_id, l.reporting_week, l.rating_queue_name, l.project_objective_id
