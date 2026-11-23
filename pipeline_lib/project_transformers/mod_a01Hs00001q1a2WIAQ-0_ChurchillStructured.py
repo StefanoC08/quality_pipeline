@@ -3,7 +3,7 @@
 Methodology revision 2026-10: ALL four declared source grains (contributor,
 contributor_label, project, project_label) now read the SAME single file - the
 lexicographically last annotation_structured_description_rater_stats_last_7_days_2*.csv
-of the week folder (`file_select: "latest"`; the week-ending/Friday-dated file, whose
+of the week folder (`file_select: "week_ending"`; the file dated as the reporting week = week folder date, whose
 rolling 7-day window IS the reporting week). The trailing "2" in the DSL glob anchors
 the date and deliberately excludes the ..._last_7_days_train_*.csv variant, which would
 otherwise ALWAYS win the lexicographic "latest" pick ('t' sorts after '2') - it did

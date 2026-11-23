@@ -8,13 +8,13 @@ own already-filtered `combined_df` (no re-globbing needed here - see the note at
 bottom of each function):
 
   - "contributor": media_appen_rater_stats_prod_daily_*.csv - one row per (day,
-    reviewer_id), with total_jobs_reviewed/double_reviews and 9
+    reviewer_id), with total_jobs_reviewed/double_reviews_under_12_hours and 9
     "question_<name>_agreement" columns (a 0-1 double-review agreement rate per question;
     the two "by_url" ones are excluded since 2026-11-18, see EXCLUDED_QUESTION_COLUMNS).
   - "project": media_appen_overall_stats_prod_weekly_*.csv (WEEKLY, not daily - the
     weekly file is already the correctly reviews-weighted total for the closed week) -
     one row of project-wide totals with the same 9 question_*_agreement columns plus
-    total_reviews/double_reviews.
+    total_reviews/double_reviews_under_12_hours.
 
 The "objective"/"workflow" QL levels (and their label twins, and stream) take their
 MEASURES from the weekly overall_stats file, not from the raters: single-market project
@@ -155,10 +155,10 @@ def _label_counters(row_like, jobs_total):
 
     Every question answered on a double-reviewed job is one "label": each
     `question_<name>_agreement` rate is a per-label accuracy, and its denominator is
-    ASSUMED to be double_reviews (the source has no per-question count; the real one
-    differs per question - see _mean_of_questions), so labels_total = double_reviews x number of questions that carry
+    ASSUMED to be double_reviews_under_12_hours (the source has no per-question count; the real one
+    differs per question - see _mean_of_questions), so labels_total = double_reviews_under_12_hours x number of questions that carry
     an agreement rate, and labels_correct = sum over those questions of
-    (agreement x double_reviews), rounded. These are derived counts, not raw ones - the
+    (agreement x double_reviews_under_12_hours), rounded. These are derived counts, not raw ones - the
     source has no per-question counters - and with every question present
     labels_correct / labels_total == score exactly (the unweighted question mean).
     `weight_total`/`weight_correct` deliberately stay NA: populating them would make the
@@ -181,7 +181,7 @@ def _aggregate_rater_stats(daily_df):
     """daily rater_stats has no weekly counterpart, so per reviewer: sum the daily
     review counts and take a jobs-weighted average of each day's agreement rate per
     question."""
-    columns = ["reviewer_id", "total_jobs_reviewed", "double_reviews", *QUESTION_AGREEMENT_COLUMNS]
+    columns = ["reviewer_id", "total_jobs_reviewed", "double_reviews_under_12_hours", *QUESTION_AGREEMENT_COLUMNS]
     if daily_df.empty:
         return pd.DataFrame(columns=columns)
 
@@ -190,7 +190,7 @@ def _aggregate_rater_stats(daily_df):
         row = {
             "reviewer_id": reviewer_id,
             "total_jobs_reviewed": pd.to_numeric(g["total_jobs_reviewed"], errors="coerce").sum(),
-            "double_reviews": pd.to_numeric(g["double_reviews"], errors="coerce").sum(),
+            "double_reviews_under_12_hours": pd.to_numeric(g["double_reviews_under_12_hours"], errors="coerce").sum(),
         }
         weights = g["total_jobs_reviewed"]
         for col in QUESTION_AGREEMENT_COLUMNS:
@@ -234,11 +234,11 @@ def _generate_contributor(combined_df, weekdatestr, project_metadata):
     rows = []
     for _, r in rater_stats_agg.iterrows():
         rater_id = str(r["reviewer_id"])
-        # jobs_total: double_reviews is the real denominator behind the agreement rate
+        # jobs_total: double_reviews_under_12_hours is the real denominator behind the agreement rate
         # (a job only has an "agreement" once a second reviewer has looked at it) -
         # total_jobs_reviewed is a larger, looser count that includes single-reviewed
         # jobs and is not the basis for `score` below.
-        jobs_total = r["double_reviews"]
+        jobs_total = r["double_reviews_under_12_hours"]
         score = _mean_of_questions(r)
         jobs_correct = (
             round(score * jobs_total) if pd.notna(score) and pd.notna(jobs_total) else np.nan
@@ -315,7 +315,7 @@ def _generate_project(combined_df, weekdatestr, project_metadata):
     # (last row wins on the rare chance of a duplicate/rerun weekly file).
     row = combined_df.iloc[-1]
     score = _mean_of_questions(row)
-    jobs_total = pd.to_numeric(row.get("double_reviews"), errors="coerce")
+    jobs_total = pd.to_numeric(row.get("double_reviews_under_12_hours"), errors="coerce")
     jobs_correct = (
         round(score * jobs_total) if pd.notna(score) and pd.notna(jobs_total) else np.nan
     )
@@ -389,8 +389,8 @@ def _label_name(question_column):
 
 def _label_rows(row_like, jobs_total):
     """One dict per question with an agreement rate on `row_like`: the reconstructed
-    per-label counters (labels_total = double_reviews, labels_correct = round(agreement x
-    double_reviews), weight_* identical) plus score == accuracy == the agreement rate
+    per-label counters (labels_total = double_reviews_under_12_hours, labels_correct = round(agreement x
+    double_reviews_under_12_hours), weight_* identical) plus score == accuracy == the agreement rate
     itself (the source truth; the counters are its integer reconstruction)."""
     jobs_total = pd.to_numeric(jobs_total, errors="coerce")
     rows = []
@@ -431,7 +431,7 @@ def _generate_contributor_label(combined_df, weekdatestr, project_metadata):
     for _, r in rater_stats_agg.iterrows():
         rater_id = str(r["reviewer_id"])
         obj_id, obj_name, _rule = resolver.resolve(rater_id, rating_queue_name=None)
-        for lr in _label_rows(r, r["double_reviews"]):
+        for lr in _label_rows(r, r["double_reviews_under_12_hours"]):
             row = dict(identity)
             row.update({
                 "rater_id": rater_id,
@@ -471,7 +471,7 @@ def _generate_project_label(combined_df, weekdatestr, project_metadata):
 
     row = combined_df.iloc[-1]
     rows = []
-    for lr in _label_rows(row, row.get("double_reviews")):
+    for lr in _label_rows(row, row.get("double_reviews_under_12_hours")):
         result = {
             "mercury_project_id": project_metadata["mercury_project_id"],
             "reporting_week": weekdatestr,

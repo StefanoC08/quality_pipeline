@@ -846,10 +846,10 @@ Used for projects that receive **no granular data** — only metrics already pre
   "module":        "PREAGGREGATED",
   "module_config": {
     "source_grains": {
-      "contributor":       { "file_pattern": "annotation_structured_description_rater_stats_last_7_days_2*.csv", "file_select": "latest" },
-      "contributor_label": { "file_pattern": "annotation_structured_description_rater_stats_last_7_days_2*.csv", "file_select": "latest" },
-      "project":           { "file_pattern": "annotation_structured_description_rater_stats_last_7_days_2*.csv", "file_select": "latest" },
-      "project_label":     { "file_pattern": "annotation_structured_description_rater_stats_last_7_days_2*.csv", "file_select": "latest" }
+      "contributor":       { "file_pattern": "annotation_structured_description_rater_stats_last_7_days_2*.csv", "file_select": "week_ending" },
+      "contributor_label": { "file_pattern": "annotation_structured_description_rater_stats_last_7_days_2*.csv", "file_select": "week_ending" },
+      "project":           { "file_pattern": "annotation_structured_description_rater_stats_last_7_days_2*.csv", "file_select": "week_ending" },
+      "project_label":     { "file_pattern": "annotation_structured_description_rater_stats_last_7_days_2*.csv", "file_select": "week_ending" }
     }
   }
 }

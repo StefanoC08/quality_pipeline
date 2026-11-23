@@ -6,7 +6,8 @@ process_item()). These projects never produce eval parquet: for each source grai
 declared in module_config.source_grains (fallback: the legacy key aggregation_levels,
 same shape - a per-level {"file_pattern": ...} mapping, optional per-level
 `"file_select": "latest"` to hand the module ONLY the lexicographically last matching
-file instead of the concatenation of all of them - for rolling-window exports that land
+file (or `"file_select": "week_ending"` for ONLY the file whose name carries the reporting
+week's own date, i.e. the date of the week folder) instead of the concatenation of all of them - for rolling-window exports that land
 once per day where only the week-ending-dated one represents the reporting week, e.g.
 Churchill Structured's annotation_*_rater_stats_last_7_days_<ISO date>.csv; any other
 file_select value is a loud, item-failing ValueError), this module re-globs whatever
@@ -561,6 +562,11 @@ def process_preaggregated_item(item, project_metadata):
                 # sort above is chronological: keep only the newest file of the family
                 # for the week (e.g. the Friday-dated rolling last-7-days export).
                 matches = matches[-1:]
+            elif file_select == "week_ending":
+                # Only the file dated as the reporting week itself (= the week folder's
+                # date, ISO in the filename), never a later/earlier one that landed in
+                # the same folder. No such file -> empty, reported as no_source_rows.
+                matches = [m for m in matches if data_week_str in os.path.basename(m)]
             daily_dfs = []
             files_read = []
             for match in matches:
@@ -598,12 +604,12 @@ def process_preaggregated_item(item, project_metadata):
                 continue
 
             file_select = level_config.get("file_select")
-            if file_select not in (None, "latest"):
+            if file_select not in (None, "latest", "week_ending"):
                 # Same loudness contract as an unknown source_grains level: a typo here
                 # silently concatenating 7 rolling-window files would corrupt the level.
                 raise ValueError(
                     f"Unknown file_select '{file_select}' for level '{level}' in project "
-                    f"{project_id} - the only supported value is 'latest'"
+                    f"{project_id} - supported values are 'latest' and 'week_ending'"
                 )
 
             combined_df, files_read = get_combined_df(file_pattern, file_select)
