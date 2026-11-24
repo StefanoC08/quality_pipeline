@@ -42,11 +42,13 @@ di audit che rende raters_evaluated (dal qa_report) e jobs_total/jobs_correct
 
 Il market NON e' presente come colonna nei dati - va ricavato dal nome file: il token tra
 il prefisso fisso "Search_Component_Page_Quality_" e il primo spazio, con '_' sostituito
-da '-' (es. "...Quality_EN_IN - Audit Data 07_17_2026 - 07_24_2026.xlsx" -> "EN-IN"). Il
-market pilota poi la risoluzione project_objective_id/name via objective_cache
-(market_objective, risolta con lookup_objective_for_market: se piu' objective condividono
-lo stesso market, vince il piu' recentemente modificato); l'obiettivo irrisolto usa
-objective_cache.UNMAPPED mantenendo comunque il market della riga.
+da '-' (es. "...Quality_EN_IN - Audit Data 07_17_2026 - 07_24_2026.xlsx" -> "EN-IN").
+Dal 2026-11 (Mercury deprecato) il grano objective e' keyed per MARKET: il market del
+filename E' la chiave, senza alcuna risoluzione. project_objective_id/name sono solo
+INFORMATIVI: il PO delle righe roster Falcon dei rater in quel market
+(market_resolution.roster_objective), se univoco; altrimenti 'UNMAPPED'. Il target e'
+quello del market (market_resolution.lookup_market_targets: Falcon -> DSL
+objective_targets -> backup Mercury), con fallback al project_target del masterfile.
 
 Poiche' preaggregated_engine (ex aggregate_engine) concatena tutti i file di un livello in
 un unico DataFrame perdendo il filename, questo modulo ri-globba da se' la cartella
@@ -68,6 +70,7 @@ import pandas as pd
 
 import pipeline_lib.config as cfg
 import pipeline_lib.pipeline_utils as pu
+from pipeline_lib.lookups import market_resolution
 
 RAWDATA_BASE_DIR = cfg.RAWDATA_ROOT_PATH
 
@@ -220,25 +223,35 @@ def _iter_market_files(weekdatestr, project_metadata, level):
         yield path, market
 
 
-def _resolve_objective(project_id, market):
-    """(objective_id, objective_name) for a market via the market->objective cache,
-    case-insensitive on the market key. Unresolved -> objective_cache.UNMAPPED for both."""
-    import pipeline_lib.lookups.objective_cache as objective_cache
+def _informational_po(project_id, rater_ids, market):
+    """INFORMATIONAL (project_objective_id, project_objective_name) for `rater_ids` in
+    `market`: the single PO of their Falcon roster rows in that market
+    (market_resolution.roster_objective), 'UNMAPPED' for both when none or several. A PO
+    seen under more than one name (renamed in Mercury) keeps its id with name NA.
+    Never a key - the objective grain is keyed by market (2026-11)."""
+    resolver = market_resolution.get_resolver(project_id)
+    key = market_resolution.norm_market(market)
+    names = {}
+    for r in rater_ids:
+        po_id, po_name = resolver.roster_objective(str(r), key)
+        if po_id:
+            names.setdefault(po_id, set()).add(po_name)
+    if len(names) != 1:
+        return market_resolution.UNMAPPED, market_resolution.UNMAPPED
+    po_id, po_names = next(iter(names.items()))
+    po_names.discard(None)
+    return po_id, next(iter(po_names)) if len(po_names) == 1 else pd.NA
 
-    obj_id, obj_name = objective_cache.lookup_objective_for_market(project_id, market)
-    if obj_id is None:
-        return objective_cache.UNMAPPED, objective_cache.UNMAPPED
-    return obj_id, obj_name
 
-
-def _resolve_target(project_id, objective_id, project_metadata):
-    """Objective target (0-1) via objective_cache, falling back to the masterfile's
-    project_target, else NA."""
-    import pipeline_lib.lookups.objective_cache as objective_cache
-
-    targets = objective_cache.lookup_objective_targets(
-        project_id, (project_metadata.get("project_config") or {}).get("objective_targets"))
-    target = targets.get(objective_id)
+def _resolve_target(project_id, market, project_metadata, weekdatestr=None):
+    """Market target (0-1) via market_resolution.lookup_market_targets (Falcon -> DSL
+    objective_targets -> Mercury backup), as of the reporting week, falling back to the
+    masterfile's project_target, else NA."""
+    targets, _sources = market_resolution.lookup_market_targets(
+        [project_id], (project_metadata.get("project_config") or {}).get("objective_targets"),
+        markets=[market],
+        as_of=pd.to_datetime(weekdatestr, errors="coerce") if weekdatestr else None)
+    target = targets.get(market_resolution.norm_market(market))
     if target is None:
         target = project_metadata.get("project_target")
     return target if target is not None else pd.NA
@@ -315,14 +328,14 @@ def _generate_contributor(weekdatestr, project_metadata):
 
     rows = []
     for path, market in _iter_market_files(weekdatestr, project_metadata, "contributor"):
-        obj_id, obj_name = _resolve_objective(project_id, market)
-        target = _resolve_target(project_id, obj_id, project_metadata)
+        target = _resolve_target(project_id, market, project_metadata, weekdatestr)
 
         rater_rows = _rater_grouped_stats(path, project_id, target)
         if rater_rows is None:
             continue
 
         for r in rater_rows:
+            obj_id, obj_name = _informational_po(project_id, [r["annotator_id"]], market)
             row = dict(identity)
             row.update({
                 "rater_id": str(r["annotator_id"]),
@@ -388,8 +401,7 @@ def _generate_objective(weekdatestr, project_metadata):
             print(f"[WARN] {project_id}: nessuna riga facebook in {os.path.basename(path)}")
             continue
 
-        obj_id, obj_name = _resolve_objective(project_id, market)
-        target = _resolve_target(project_id, obj_id, project_metadata)
+        target = _resolve_target(project_id, market, project_metadata, weekdatestr)
         score = stats["pass_rate"]
 
         # raters_above_target/raters_evaluated/pct_raters_above_target: no contributor
@@ -419,6 +431,10 @@ def _generate_objective(weekdatestr, project_metadata):
                 if pd.notna(raters_above_target) and raters_evaluated
                 else pd.NA
             )
+        # Informational PO of the market row: the single roster PO of this file's
+        # raters, else UNMAPPED (also when qa_report is unavailable).
+        obj_id, obj_name = _informational_po(
+            project_id, [r["annotator_id"] for r in (rater_rows or [])], market)
 
         row = dict(identity)
         row.update({

@@ -282,13 +282,20 @@ EVAL_DTYPES = {
     "pipeline_methodology": "string",
     "pipeline_metric": "string",
     "pipeline_project_target": "float64",
-    # Frozen at transform time from the objective cache (project-objective-plan.md §3.1).
-    # UNMAPPED when the cache does not resolve; historical parquet lacking these columns
-    # reads as NULL via union_by_name. For projects that ship a roster list map with the
-    # raw data (workflow_map), the roster's per-rater market OVERRIDES the cache-derived
-    # one and market_overridden flags the rows where that happened.
+    # Frozen at transform time. Since the Mercury cutover (2026-11-16) `market` is resolved
+    # SRT id -> market on the Falcon roster (pipeline_lib/lookups/market_resolution.py;
+    # 'UNMAPPED' when it does not resolve) and is the key of the objective grain;
+    # project_objective_id/name are INFORMATIONAL only (the Mercury PO of the rater's roster
+    # row, 'UNMAPPED' when absent/ambiguous). Older parquet carries the Mercury-resolved
+    # values; parquet lacking the columns reads as NULL via the runner's input view.
+    # market_overridden: the market did not come from the roster (DSL market_signal won, the
+    # rater was resolved from the signal, or a workflow_map roster CSV overrode it).
+    # market_signal: the raw per-row market declared by the DSL `market_signal` (as read);
+    # market_rule: the resolver rule that decided the row's market.
     "project_objective_id": "string",
     "project_objective_name": "string",
     "market": "string",
     "market_overridden": "boolean",
+    "market_signal": "string",
+    "market_rule": "string",
 }

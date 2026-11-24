@@ -84,8 +84,7 @@ def run(root: Path, since: str, include_deprecated: bool = False) -> list:
             results.append({"project_id": pid, "week": week, "file": item["filename"], "module": module,
                             "result": "ok" if ok else "failed",
                             "error": ((info or {}).get("transform_info") or {}).get("transform_error"),
-                            "rules": json.dumps({k: v for k, v in etl.items()
-                                                 if k.startswith(("market_rule_", "objective_rule_"))})})
+                            "rules": json.dumps({k: v for k, v in etl.items() if k.startswith("market_rule_")})})
         except Exception as e:  # keep going, report it
             traceback.print_exc()
             results.append({"project_id": pid, "week": week, "file": item["filename"], "module": module,

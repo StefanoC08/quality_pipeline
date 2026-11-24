@@ -217,12 +217,6 @@ def main():
             # CSVs first (the runtime can be an ephemeral container): the Falcon market cache
             # (verified against its manifest) and the static Mercury objective-cache mirror
             # (project names, old-parquet fallback).
-            # TEMPORARY MERCURY ROLLBACK (2026-11-18, branch rollback/mercury-we1120): the
-            # transform/QL path resolves contributor -> project objective on the FROZEN
-            # Mercury objective cache (2026-11-16 snapshot, never refreshed from Mode), the
-            # Falcon market cache is kept in sync only so the return to Falcon is a revert.
-            logger.warning("MERCURY ROLLBACK MODE: objectives resolved on the frozen Mercury "
-                           "objective cache; Falcon market resolution is NOT used")
             stage = "cache sync" if args.refresh_cache else "ensure local cache"
             ensure_objective_cache()
             if args.refresh_cache:
