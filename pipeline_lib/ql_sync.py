@@ -115,13 +115,29 @@ def ql_table_basename(owner_id: str, week_str: str, level: str) -> str:
     return f"{owner_id}_{week_str}_{level_tag(level)}"
 
 
+def add_max_bill_column(df: pd.DataFrame, owner_id: str, level: str) -> pd.DataFrame:
+    """Informational max_bill_id right after `market`, on pipeline-grain tables only (the
+    mercury-grain ones span segments, and a frame without `market` has nothing to key on):
+    (pipeline project, market) -> Falcon max-bill is 1:1, read from the CURRENT Falcon cache
+    at write time - never frozen into the eval. An existing column is replaced. Shared by
+    write_ql_table and utils/ql_backfill_max_bill.py."""
+    if level in cfg.QL_PROJECT_GRAIN_LEVELS or "market" not in df.columns:
+        return df
+    if "max_bill_id" in df.columns:
+        df = df.drop(columns=["max_bill_id"])
+    df.insert(df.columns.get_loc("market") + 1, "max_bill_id",
+              pd.array(market_resolution.max_bill_ids(owner_id, df["market"].tolist()), dtype="string"))
+    return df
+
+
 def write_ql_table(df: pd.DataFrame, owner_id: str, week_str: str, level: str, data_origin: str = "eval") -> None:
     """Dual write: Data_Tables/parquet/... and Data_Tables/csv/... with identical names.
 
     Also injects project_name (and, for every level except the mercury-grain ones in
     cfg.QL_PROJECT_GRAIN_LEVELS - "project"/"project_label" - segment_name) right after
     the id column - resolved at QL time from the registry/Mode cache, never frozen into
-    the eval rows (see module docstring).
+    the eval rows (see module docstring) - and, on pipeline-grain tables with a `market`
+    column, an informational max_bill_id right after it (Falcon cache, QL time).
 
     `data_origin` (levels 1-6 only) is appended as the LAST column, after
     pipeline_metric: "eval" for the SQL/DuckDB derivation path (the default - the sole
@@ -166,6 +182,8 @@ def write_ql_table(df: pd.DataFrame, owner_id: str, week_str: str, level: str, d
     insert_at = df.columns.get_loc(id_col) + 1 if id_col in df.columns else 0
     for offset, (col, value) in enumerate(extra_cols.items()):
         df.insert(insert_at + offset, col, value)
+
+    df = add_max_bill_column(df, owner_id, level)
 
     filename = ql_table_basename(owner_id, week_str, level)
 

@@ -365,6 +365,8 @@ class FalconMarketResolver:
         self.unmapped_max_bills: set = set()
         self.queue_mb_by_id: dict = {}    # queue id   -> {(max_bill_id, market)}: report only
         self.queue_mb_by_name: dict = {}  # queue name -> {(max_bill_id, market)}: report only
+        self.market_max_bills: dict = {}  # market -> {max_bill_id}: informational QL column
+        self.max_bill_by_market: dict = {}  # market -> chosen max_bill_id (see _load)
         self._known = known_markets(tables)
         if identity is not None and not identity.is_empty:
             self._load(tables)
@@ -405,11 +407,38 @@ class FalconMarketResolver:
             if market is None:
                 self.unmapped_max_bills.add(mb)
                 continue
+            if _clean(mb):
+                self.market_max_bills.setdefault(market, set()).add(_clean(mb))
             self.project_markets.add(market)
             if qid:
                 self.queue_by_id.setdefault(qid, set()).add(market)
             if qname:
                 self.queue_by_name.setdefault(qname, set()).add(market)
+
+        # max_bill_id per market (informational). Usually one max-bill per market; some
+        # projects carry two (Stonecoal v4 3PD: one with queues, one "PG637" without, the
+        # quality target sitting on either). Tie-break: the max-bill with an ACTIVE quality
+        # target (so the column matches the row's target), then any target, then the one
+        # with queues; still tied -> no value.
+        with_queue = {mb for (mb, _m) in set().union(*self.queue_mb_by_id.values(), *self.queue_mb_by_name.values())}             if (self.queue_mb_by_id or self.queue_mb_by_name) else set()
+        tg = t.get("targets")
+        active, any_target = set(), set()
+        if tg is not None and len(tg):
+            mine = tg[tg["max_bill_id"].isin(self.max_bill_ids)]
+            any_target = set(mine["max_bill_id"])
+            active = set(mine.loc[mine["is_active"].fillna("").astype(str).str.strip().str.lower()
+                                  .isin(("true", "1", "yes")), "max_bill_id"])
+        self.max_bill_by_market = {}
+        for market, mbs in self.market_max_bills.items():
+            pick = mbs
+            for pref in (active, any_target, with_queue):
+                if len(pick) <= 1:
+                    break
+                narrowed = pick & pref
+                if narrowed:
+                    pick = narrowed
+            if len(pick) == 1:
+                self.max_bill_by_market[market] = next(iter(pick))
 
     # -- lookups -------------------------------------------------------------
 
@@ -429,6 +458,12 @@ class FalconMarketResolver:
         qid, qname = norm_id(queue_id), norm_queue(queue_name)
         pairs = self.queue_mb_by_id.get(qid) if qid and qid in self.queue_mb_by_id else self.queue_mb_by_name.get(qname)
         return sorted(pairs or (), key=lambda p: (p[1] or "", p[0] or ""))
+
+    def max_bill_of(self, market) -> str | None:
+        """INFORMATIONAL: the project's Falcon max-bill for `market` (a max-bill is one
+        market of one project; see the tie-break in _load for markets with two). None when
+        the market has no max-bill, is UNMAPPED, or stays ambiguous."""
+        return self.max_bill_by_market.get(norm_market(market)) if market else None
 
     def rater_detail(self, rater_id) -> _RosterEntry | None:
         return self.roster.get(norm_id(rater_id))
@@ -799,7 +834,7 @@ def resolution_detail_frame(resolver: FalconMarketResolver, df: pd.DataFrame, so
         out.append({
             "schema_version": RESOLUTION_SCHEMA_VERSION,
             "rater_id": rater, "rating_queue_id": qid, "rating_queue_name": qname, "market_signal": signal,
-            "market": market, "rule": rule,
+            "market": market, "rule": rule, "max_bill_id": resolver.max_bill_of(market),
             "reason": explain_rule(rule, market, entry.markets if entry else (),
                                    entry.active_markets if entry else (), q_markets, signal),
             "needs_review": needs_review(rule),
@@ -813,6 +848,20 @@ def resolution_detail_frame(resolver: FalconMarketResolver, df: pd.DataFrame, so
             "detail_source": source,
         })
     out.sort(key=lambda e: (e["market"] or "", e["rater_id"] or "", e["rating_queue_name"] or ""))
+    return out
+
+
+def max_bill_ids(pipeline_project_id, markets) -> list:
+    """QL-time informational column: max_bill_id per market (None where unknown) from the
+    CURRENT Falcon cache - not frozen into the eval, unlike the market itself."""
+    resolver = get_resolver(pipeline_project_id)
+    memo = {}
+    out = []
+    for m in markets:
+        key = None if m is None or (not isinstance(m, str) and pd.isna(m)) else m
+        if key not in memo:
+            memo[key] = resolver.max_bill_of(key) if key and key != UNMAPPED else None
+        out.append(memo[key])
     return out
 
 

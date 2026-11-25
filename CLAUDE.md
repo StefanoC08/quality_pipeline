@@ -443,7 +443,15 @@ carry the per-row market through **`market_signal`** (`pipeline_lib/market_signa
 column before the transformer runs, a module must keep that column). Uolo declares
 `{"column": "source.market", "mode": "source"}` until its roster is fixed (then `disambiguate`).
 Informational PO: `roster_objective()` (the roster row's `project_objective_id_for_reports`, blank when
-the market has several POs — Chive V3/V4). **Traceability (2026-11-25)**: `*_market-resolution_<ts>.jsonl`
+the market has several POs — Chive V3/V4). **`max_bill_id` (2026-11-25)**: informational QL column
+right after `market` on every pipeline-grain table that has `market` (not workflow/project), injected by
+`ql_sync.write_ql_table` → `add_max_bill_column` (both SQL and PREAGGREGATED paths) from the CURRENT
+Falcon cache, NOT frozen into the eval: (project, market) → max-bill (`FalconMarketResolver.max_bill_of`).
+Almost always 1:1; where a market has two max-bills (Stonecoal v4 3PD: one with queues, one "PG637"
+without) the tie-break is active quality target → any target → has queues, else NULL (Stonecoal
+HI-IN/NL-NL/ZH-TW). NULL also where Falcon has no max-bill for the market (Uolo AR-EG/EN-PH, Bay) and
+for UNMAPPED. `utils/ql_backfill_max_bill.py` added it to the QL files of weeks ≥ 2026-10-02 without
+recomputing (zip backup in `C:\quality_backup\`). **Traceability (2026-11-25)**: `*_market-resolution_<ts>.jsonl`
 next to each raw file (replaced the Mercury-era `*_po-resolution_*`, all removed — zip in
 `C:\quality_backup\`), one entry per (rater, queue, signal) built from the FINAL frozen eval columns
 (`resolution_detail_frame`; workflow_map overrides included): market, rule, plain `reason`,
