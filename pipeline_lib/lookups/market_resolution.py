@@ -44,6 +44,7 @@ objective targets mapped to markets). Static - never refreshed.
 from __future__ import annotations
 
 import csv
+import glob
 import hashlib
 import json
 import logging
@@ -108,6 +109,14 @@ def _norm_name(value) -> str | None:
     if value is None or (not isinstance(value, str) and pd.isna(value)):
         return None
     s = " ".join(str(value).split()).lower()
+    return s or None
+
+
+def _clean(value) -> str | None:
+    """Display string (stripped, None for blanks/NA) - report fields only."""
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return None
+    s = " ".join(str(value).split())
     return s or None
 
 
@@ -337,6 +346,7 @@ class _RosterEntry:
     markets: set = field(default_factory=set)
     active_markets: set = field(default_factory=set)
     pos: dict = field(default_factory=dict)  # market -> {(po_id, po_name)}: informational only
+    rows: list = field(default_factory=list)  # (market, roster_status, roster_project_name): report only
 
 
 class FalconMarketResolver:
@@ -353,6 +363,8 @@ class FalconMarketResolver:
         self.project_markets: set = set()
         self.max_bill_ids: set = set()
         self.unmapped_max_bills: set = set()
+        self.queue_mb_by_id: dict = {}    # queue id   -> {(max_bill_id, market)}: report only
+        self.queue_mb_by_name: dict = {}  # queue name -> {(max_bill_id, market)}: report only
         self._known = known_markets(tables)
         if identity is not None and not identity.is_empty:
             self._load(tables)
@@ -364,12 +376,14 @@ class FalconMarketResolver:
               | r["roster_project_name"].map(_norm_name).isin(ident.roster_project_names)]
         po_ids = r["roster_po_id"] if "roster_po_id" in r.columns else pd.Series(pd.NA, index=r.index)
         po_names = r["roster_po_name"] if "roster_po_name" in r.columns else pd.Series(pd.NA, index=r.index)
-        for srt, market, status, po_id, po_name in zip(r["srt_id"], r["market"], r["roster_status"], po_ids, po_names):
+        for srt, market, status, po_id, po_name, rp_name in zip(r["srt_id"], r["market"], r["roster_status"],
+                                                                po_ids, po_names, r["roster_project_name"]):
             srt, market = norm_id(srt), norm_market(market)
             if not srt or not market:
                 continue
             entry = self.roster.setdefault(srt, _RosterEntry())
             entry.markets.add(market)
+            entry.rows.append((market, _clean(status), _clean(rp_name)))
             if not is_inactive_roster_status(status):
                 entry.active_markets.add(market)
             if isinstance(po_id, str) and po_id.strip():
@@ -383,11 +397,15 @@ class FalconMarketResolver:
         self.max_bill_ids = set(q["max_bill_id"].dropna())
         for mb, market, qid, qname in zip(q["max_bill_id"], q["market"], q["queue_id"], q["queue_name"]):
             market = norm_market(market)
+            qid, qname = norm_id(qid), norm_queue(qname)
+            if qid:
+                self.queue_mb_by_id.setdefault(qid, set()).add((_clean(mb), market))
+            if qname:
+                self.queue_mb_by_name.setdefault(qname, set()).add((_clean(mb), market))
             if market is None:
                 self.unmapped_max_bills.add(mb)
                 continue
             self.project_markets.add(market)
-            qid, qname = norm_id(qid), norm_queue(qname)
             if qid:
                 self.queue_by_id.setdefault(qid, set()).add(market)
             if qname:
@@ -404,6 +422,13 @@ class FalconMarketResolver:
         if qid or qname:
             return None, "unknown"
         return None, "absent"
+
+    def queue_max_bills(self, queue_id=None, queue_name=None) -> list:
+        """REPORT ONLY: the (max_bill_id, market) pairs behind the queue (id first, name
+        fallback - same precedence as queue_markets); market None = max-bill without one."""
+        qid, qname = norm_id(queue_id), norm_queue(queue_name)
+        pairs = self.queue_mb_by_id.get(qid) if qid and qid in self.queue_mb_by_id else self.queue_mb_by_name.get(qname)
+        return sorted(pairs or (), key=lambda p: (p[1] or "", p[0] or ""))
 
     def rater_detail(self, rater_id) -> _RosterEntry | None:
         return self.roster.get(norm_id(rater_id))
@@ -671,15 +696,156 @@ def build_mercury_target_backup(backup_dir) -> int:
 
 # ── Transform-time freezing ─────────────────────────────────────────────────
 
-def resolution_detail(resolver: FalconMarketResolver, resolved: dict) -> list:
-    """One traceability entry per distinct (rater, queue_id, queue_name, signal) resolved."""
+# ── Market-resolution traceability report ──────────────────────────────────
+#
+# *_market-resolution_<ts>.jsonl, written next to each raw file by
+# transform_rawdata.generate_report() (it replaced the Mercury-era *_po-resolution_*.jsonl on
+# 2026-11-25). One entry per distinct (rater, queue id, queue name, signal) of the item, built
+# from the FINAL frozen values (market/market_rule as written to the eval, workflow_map
+# overrides included) plus the Falcon facts the resolver had in front of it. Report only:
+# nothing here is ever read back by the resolution.
+
+RESOLUTION_SCHEMA_VERSION = 2
+RESOLUTION_FILE_TAG = "market-resolution"
+LEGACY_RESOLUTION_FILE_TAG = "po-resolution"
+# Key of the detail list in the transformer's etl stats (stripped before the queue CSV).
+DETAIL_KEY = "market_resolution_detail"
+
+
+def resolution_file_name(rawfilename: str, timestamp: str) -> str:
+    return f"{rawfilename}_{RESOLUTION_FILE_TAG}_{timestamp}.jsonl"
+
+
+def resolution_files(folder, rawfilename: str) -> list:
+    """Existing resolution sidecars of a raw file: current tag and the Mercury-era one."""
+    base = os.path.join(glob.escape(str(folder)), glob.escape(rawfilename))
+    return sorted(set(glob.glob(f"{base}_{RESOLUTION_FILE_TAG}_*.jsonl"))
+                  | set(glob.glob(f"{base}_{LEGACY_RESOLUTION_FILE_TAG}_*.jsonl")))
+
+
+def write_resolution_file(path, detail: list) -> None:
+    """JSON lines, written to a .tmp then swapped in."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for entry in detail:
+            f.write(json.dumps(entry, default=str, ensure_ascii=False) + "\n")
+    os.replace(tmp, path)
+
+# Rules worth a human look: the roster disagrees with the queue/signal, or nothing resolved.
+REVIEW_RULES = frozenset({"contributor_queue_mismatch", "contributor_signal_mismatch", "signal_override"})
+
+
+def needs_review(rule) -> bool:
+    rule = rule or ""
+    return rule in REVIEW_RULES or rule.startswith("unmapped")
+
+
+def _fmt(markets) -> str:
+    return "/".join(sorted(m for m in markets if m)) or "-"
+
+
+def explain_rule(rule, market=None, roster=(), active=(), queue=None, signal=None) -> str:
+    """Plain-language reason for a (market, rule) outcome, for the report."""
+    r, q = _fmt(roster), _fmt(queue or ())
+    return {
+        "contributor": f"single roster market {market}",
+        "contributor_queue_mismatch": f"single roster market {market} kept; the rating queue maps to {q}",
+        "contributor_signal_mismatch": f"single roster market {market} kept; the market signal says {signal}",
+        "contributor_signal": f"roster markets {r}; the market signal picked {market}",
+        "contributor_queue": f"roster markets {r}; the rating queue ({q}) left {market}",
+        "contributor_queue_active": f"roster markets {r}; queue ({q}) + non-Termed roster rows left {market}",
+        "contributor_active": f"roster markets {r}; {market} is the only non-Termed one",
+        "signal": f"not on the roster; market {market} from the market signal",
+        "signal_override": f"market signal {market} overrides the roster ({r})",
+        "queue": f"not on the roster; the rating queue maps to {market} only",
+        "single_market": f"not on the roster, no usable queue; the project has one market ({market})",
+        "workflow_map": f"market {market} from the workflow_map roster column (overrides the resolver)",
+        "source_market": f"market {market} given by the source file (no resolver call)",
+        "unmapped_no_falcon_project": "segment missing from falcon_project_map.csv (no Falcon identity)",
+        "unmapped_ambiguous": f"roster markets {r} ({_fmt(active)} non-Termed); queue/signal could not pick one",
+        "unmapped_ambiguous_queue": f"not on the roster; the rating queue maps to several markets ({q})",
+        "unmapped_unknown_rater": "not on the roster; queue absent/unknown and the project has several markets",
+    }.get(rule or "", f"rule {rule}")
+
+
+def _scalar(row, name):
+    v = row.get(name)
+    return None if v is None or (not isinstance(v, str) and pd.isna(v)) else v
+
+
+def resolution_detail_frame(resolver: FalconMarketResolver, df: pd.DataFrame, source: str = "transform") -> list:
+    """Traceability entries from a frame carrying the frozen outcome: rater_id, market,
+    market_rule and (when present) rating_queue_id, rating_queue_name, market_signal,
+    project_objective_id/_name. One entry per distinct (rater, queue id, queue name, signal).
+    `source` = "transform" (written at transform time) or "backfill" (rebuilt later from the
+    frozen eval: the Falcon facts are then the CURRENT cache's, not those of the run)."""
+    cols = ["rater_id", "rating_queue_id", "rating_queue_name", "market_signal", "market", "market_rule",
+            "project_objective_id", "project_objective_name"]
+    if df is None or df.empty or "rater_id" not in df.columns:
+        return []
+    d = df.reindex(columns=cols).astype(object)
+    d = d.where(d.notna(), None).drop_duplicates(["rater_id", "rating_queue_id", "rating_queue_name", "market_signal"])
     out = []
-    for (rater, qid, qname, sig), (market, rule) in resolved.items():
+    for row in d.to_dict("records"):
+        rater = norm_id(row["rater_id"])
+        qid, qname = norm_id(_scalar(row, "rating_queue_id")), _clean(_scalar(row, "rating_queue_name"))
+        market, rule = _clean(_scalar(row, "market")), _clean(_scalar(row, "market_rule"))
+        signal = _clean(_scalar(row, "market_signal"))
         entry = resolver.rater_detail(rater)
+        q_markets, q_lookup = resolver.queue_markets(qid, qname)
+        po_id, po_name = _clean(_scalar(row, "project_objective_id")), _clean(_scalar(row, "project_objective_name"))
+        if po_id == UNMAPPED:
+            po_id = po_name = None
         out.append({
-            "rater_id": norm_id(rater), "rating_queue_id": norm_id(qid), "rating_queue_name": qname,
-            "market_signal": None if sig is None or (not isinstance(sig, str) and pd.isna(sig)) else sig,
+            "schema_version": RESOLUTION_SCHEMA_VERSION,
+            "rater_id": rater, "rating_queue_id": qid, "rating_queue_name": qname, "market_signal": signal,
             "market": market, "rule": rule,
-            "roster_markets": sorted(entry.markets) if entry else [],
+            "reason": explain_rule(rule, market, entry.markets if entry else (),
+                                   entry.active_markets if entry else (), q_markets, signal),
+            "needs_review": needs_review(rule),
+            "project_objective_id": po_id, "project_objective_name": po_name,
+            "roster": [{"market": m, "status": st, "project": pn}
+                       for m, st, pn in sorted(set(entry.rows), key=lambda x: tuple(v or "" for v in x))]
+                      if entry else [],
+            "queue_lookup": q_lookup,
+            "queue_markets": sorted(q_markets) if q_markets else [],
+            "queue_max_bills": [{"max_bill_id": mb, "market": m} for mb, m in resolver.queue_max_bills(qid, qname)],
+            "detail_source": source,
         })
+    out.sort(key=lambda e: (e["market"] or "", e["rater_id"] or "", e["rating_queue_name"] or ""))
     return out
+
+
+def resolution_detail(resolver: FalconMarketResolver, resolved: dict, source: str = "transform") -> list:
+    """Same entries from a {(rater, queue_id, queue_name, signal): (market, rule)} capture
+    (PREAGGREGATED path, preaggregated_engine._ResolutionRecorder)."""
+    rows = []
+    for (rater, qid, qname, sig), (market, rule) in resolved.items():
+        po_id, po_name = resolver.roster_objective(rater, market)
+        rows.append({"rater_id": rater, "rating_queue_id": qid, "rating_queue_name": qname, "market_signal": sig,
+                     "market": market, "market_rule": rule,
+                     "project_objective_id": po_id, "project_objective_name": po_name})
+    return resolution_detail_frame(resolver, pd.DataFrame(rows), source)
+
+
+def resolution_summary(detail: list, max_review: int = 25) -> str:
+    """Text block for the ingestion report: distinct raters per market and per rule, then
+    the entries that need a look (mismatches, unmapped)."""
+    if not detail:
+        return ""
+    d = pd.DataFrame(detail)
+    lines = [f"{d['rater_id'].nunique():,} raters, {len(d):,} (rater, queue, signal) entries"]
+    lines.append("Raters per market:")
+    for m, n in d.groupby(d["market"].fillna("-"))["rater_id"].nunique().sort_values(ascending=False).items():
+        lines.append(f"  {m:<12} {n:>6,}")
+    lines.append("Raters per rule:")
+    for r, n in d.groupby(d["rule"].fillna("-"))["rater_id"].nunique().sort_values(ascending=False).items():
+        lines.append(f"  {r:<32} {n:>6,}{'   <- review' if needs_review(r) else ''}")
+    rev = d[d["needs_review"]]
+    if len(rev):
+        lines.append(f"To review ({len(rev):,}):")
+        for e in rev.head(max_review).to_dict("records"):
+            lines.append(f"  {e['rater_id']} -> {e['market']} [{e['rule']}]: {e['reason']}")
+        if len(rev) > max_review:
+            lines.append(f"  ... {len(rev) - max_review:,} more in the .jsonl file")
+    return "\n".join(lines) + "\n"

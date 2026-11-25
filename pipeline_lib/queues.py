@@ -215,12 +215,12 @@ class TransformationQueueManager:
             'output_filenames',
             'content_weeks',
             'ql_sync',     # QL table ladder tracking: "" | true | failed | no_parquet | aggregate | skipped_backfill
-            # No ingestion_report / objective_resolution_detail columns here on purpose:
+            # No ingestion_report / market-resolution detail columns here on purpose:
             # both are unbounded freeform text (one grows with row-drop reasons, the other
             # with rater/queue count) and repeatedly broke this CSV when opened in Excel.
             # They're written as files next to the raw file instead - see
             # transform_rawdata.generate_report() (*_report_<ts>.txt and
-            # *_po-resolution_<ts>.jsonl).
+            # *_market-resolution_<ts>.jsonl).
         ]
 
     def _clean_columns(self, df):
@@ -393,7 +393,7 @@ class TransformationQueueManager:
                     # behavior, which quoting does not prevent (a leading =/+/-/@ is still
                     # read as a formula after Excel strips the surrounding quotes) - kept as
                     # a defense-in-depth net even though the two fields that actually hit
-                    # this (ingestion_report, objective_resolution_detail) are no longer
+                    # this (ingestion_report, the market-resolution detail) are no longer
                     # columns here; see transform_rawdata.generate_report().
                     clean_value = str(value).replace('\x00', '')
                     clean_value = _defuse_csv_formula(clean_value)

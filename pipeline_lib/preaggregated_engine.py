@@ -433,7 +433,7 @@ def _source_market_detail(declared, resolver, resolved):
     """Traceability entries for raters whose market came straight from the source (e.g.
     Teapot: market from the workbook filename, no resolver call): one entry per distinct
     (rater, market) pair of the declared levels, for raters the resolver never saw. Same
-    keys as market_resolution.resolution_detail(), rule "source_market"."""
+    entry shape as market_resolution.resolution_detail(), rule "source_market"."""
     seen = {market_resolution.norm_id(key[0]) for key in resolved}
     pairs = set()
     for level_df in declared.values():
@@ -443,23 +443,17 @@ def _source_market_detail(declared, resolver, resolved):
             rater = market_resolution.norm_id(rater)
             if rater and rater not in seen:
                 pairs.add((rater, None if pd.isna(market) else str(market)))
-    out = []
-    for rater, market in sorted(pairs, key=lambda p: (p[0], p[1] or "")):
-        entry = resolver.rater_detail(rater)
-        out.append({
-            "rater_id": rater, "rating_queue_id": None, "rating_queue_name": None,
-            "market_signal": market, "market": market, "rule": "source_market",
-            "roster_markets": sorted(entry.markets) if entry else [],
-        })
-    return out
+    rows = [{"rater_id": rater, "market_signal": market, "market": market, "market_rule": "source_market"}
+            for rater, market in sorted(pairs, key=lambda p: (p[0], p[1] or ""))]
+    return market_resolution.resolution_detail_frame(resolver, pd.DataFrame(rows))
 
 
 def _attach_resolution_detail(transform_info, resolver, resolved, declared=None):
     """Fold the market resolutions recorded during the item (_ResolutionRecorder) into
-    transform_info's own "etl" sub-dict under "objective_resolution_detail" - the key
-    transform_rawdata.generate_report() writes out as the *_po-resolution_<ts>.jsonl
-    traceability file (historical name; since 2026-11 each entry is a rater -> MARKET
-    resolution, market_resolution.resolution_detail() shape). Raters whose market came
+    transform_info's own "etl" sub-dict under market_resolution.DETAIL_KEY - the key
+    transform_rawdata.generate_report() writes out as the *_market-resolution_<ts>.jsonl
+    traceability file (one rater -> MARKET entry per (rater, queue, signal),
+    market_resolution.resolution_detail() shape). Raters whose market came
     from the source itself (no resolver call) are added with rule "source_market" (see
     _source_market_detail). No-op when there is nothing to report."""
     detail = []
@@ -468,7 +462,7 @@ def _attach_resolution_detail(transform_info, resolver, resolved, declared=None)
     if declared:
         detail.extend(_source_market_detail(declared, resolver, resolved or {}))
     if detail:
-        transform_info.setdefault("etl", {})["objective_resolution_detail"] = detail
+        transform_info.setdefault("etl", {})[market_resolution.DETAIL_KEY] = detail
 
 
 def _apply_exclusions_to_declared(declared, exclusions, project_id, data_week_str):

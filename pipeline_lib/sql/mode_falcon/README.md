@@ -59,6 +59,10 @@ roster wins and is flagged (`contributor_signal_mismatch`). In mode `source` the
 whenever valid (`contributor` / `contributor_signal` / `signal_override` / `signal`), with the
 waterfall above as fallback. Uolo runs `source` on `source.market` until its roster is fixed.
 
+**Traceability**: every transformed raw file gets a `*_market-resolution_<ts>.jsonl` next to it
+(one entry per rater/queue/signal: market, rule, `reason`, `needs_review`, roster rows, queue markets
+and max-bills, informational PO) and a MARKET RESOLUTION summary in its ingestion report.
+
 ## Known semantic differences vs production (Mercury)
 
 * **The roster is a current snapshot, not history.** Old weeks resolve with today's

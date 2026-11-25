@@ -57,7 +57,7 @@ from pipeline_lib import market_signal as ms
 from pipeline_lib.lookups import falcon_staging as fs
 from pipeline_lib.project_transformers.dispatcher import load_source_dataframe, process_dataframe
 
-_SKIP_FILE = re.compile(r"(_report_\d+\.txt$|_po-resolution_\d+\.jsonl$|^_?exclusion[^.]*\.(csv|xlsx)$)", re.I)
+_SKIP_FILE = re.compile(r"(_report_\d+\.txt$|_(?:po|market)-resolution_\d+\.jsonl$|^_?exclusion[^.]*\.(csv|xlsx)$)", re.I)
 
 
 def load_eval_keys(projects, since, weeks) -> pd.DataFrame:

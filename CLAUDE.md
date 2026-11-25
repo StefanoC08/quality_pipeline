@@ -443,7 +443,15 @@ carry the per-row market through **`market_signal`** (`pipeline_lib/market_signa
 column before the transformer runs, a module must keep that column). Uolo declares
 `{"column": "source.market", "mode": "source"}` until its roster is fixed (then `disambiguate`).
 Informational PO: `roster_objective()` (the roster row's `project_objective_id_for_reports`, blank when
-the market has several POs — Chive V3/V4). **Targets** (`lookup_market_targets`/`target_map_df`): Falcon
+the market has several POs — Chive V3/V4). **Traceability (2026-11-25)**: `*_market-resolution_<ts>.jsonl`
+next to each raw file (replaced the Mercury-era `*_po-resolution_*`, all removed — zip in
+`C:\quality_backup\`), one entry per (rater, queue, signal) built from the FINAL frozen eval columns
+(`resolution_detail_frame`; workflow_map overrides included): market, rule, plain `reason`,
+`needs_review` (mismatch/override/unmapped), informational PO, the rater's roster rows (market/status/
+project), the queue's markets and max-bills, `schema_version` 2, `detail_source` transform|backfill; the
+ingestion report gets a MARKET RESOLUTION summary (raters per market/rule, cases to review). Report only,
+never read back. `utils/market_resolution_backfill.py` rebuilt weeks ≥ 2026-10-02 from the frozen eval
+(Falcon facts = cache at backfill time). **Targets** (`lookup_market_targets`/`target_map_df`): Falcon
 quality targets — **source `raw_prd.srt_ops.publish__target_export` since 2026-11-25** (was
 `appenlens_prd.falcon.falcon_targets`; a CDC mirror, so `falcon_targets.sql` keeps the latest version
 per `id` and drops deletes; each row carries its own `market`, used as the key, the max-bill's market

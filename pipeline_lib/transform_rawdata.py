@@ -358,7 +358,7 @@ def _exclusion_notes(exclusion):
 
 def _win_long_path(path):
     """Extended-length prefix for paths over the Windows MAX_PATH limit (260). Raw files
-    with long export names (Halo hash-named CSVs) push the `<name>_po-resolution_<ts>.jsonl`
+    with long export names (Halo hash-named CSVs) push the `<name>_market-resolution_<ts>.jsonl`
     sidecar past it, and open() then fails with FileNotFoundError."""
     if os.name != "nt":
         return path
@@ -452,7 +452,7 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
             text += f"  {reason:<36} {count:>10,}  {_fmt_pct(count, rows_in) if rows_in else 'n/a':>7}{marker}\n"
 
     # --- Every remaining transformer stat, verbatim ---
-    # objective_resolution_detail is reported separately (own .jsonl file, see below) -
+    # The market-resolution detail is reported separately (own .jsonl file, see below) -
     # it's unbounded (one entry per distinct rater/queue) and would either blow past
     # _fmt_value's 280-char truncation here or, unbounded, bloat this narrative report
     # into the kind of oversized field that used to break the queue CSV when opened in
@@ -472,22 +472,24 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
         text += _section("PREAGGREGATED SOURCE FILES")
         text += _format_preaggregated_grains(etl_log["preaggregated_grains"], rawfile)
 
-    shown = set(FUNNEL_KEYS) | set(drops) | {"etl_module", "objective_resolution_detail", "preaggregated_grains"}
+    shown = set(FUNNEL_KEYS) | set(drops) | {"etl_module", market_resolution.DETAIL_KEY, "preaggregated_grains"}
     remaining = {k: v for k, v in etl_log.items() if k not in shown}
     if remaining:
         text += _section("TRANSFORMER STATS")
         for key in sorted(remaining):
             text += f"  {key:<32} : {_fmt_value(remaining[key])}\n"
 
-    # --- Objective resolution detail (one entry per distinct rater/queue) ---
-    # Kept out of `text` on purpose: written as its own .jsonl file next to the raw
-    # file/report (see the bottom of this function), never folded into the narrative
-    # report or a queue CSV column - both routes broke Excel once this got large.
-    resolution_detail = etl_log.get("objective_resolution_detail")
-    resolution_filename = f"{rawfilename}_po-resolution_{timestamp_file}.jsonl"
+    # --- Market resolution (one entry per distinct rater/queue/signal) ---
+    # The entries themselves are kept out of `text` on purpose: written as their own .jsonl
+    # file next to the raw file/report (see the bottom of this function), never folded into
+    # the narrative report or a queue CSV column - both routes broke Excel once this got
+    # large. The report carries a bounded summary (per market / per rule / to review).
+    resolution_detail = etl_log.get(market_resolution.DETAIL_KEY)
+    resolution_filename = market_resolution.resolution_file_name(rawfilename, timestamp_file)
     if resolution_detail:
-        text += _section("OBJECTIVE RESOLUTION DETAIL")
-        text += f"{len(resolution_detail)} entries - see {resolution_filename} in this folder\n"
+        text += _section("MARKET RESOLUTION")
+        text += market_resolution.resolution_summary(resolution_detail)
+        text += f"Detail: {resolution_filename} in this folder\n"
 
     exclusion = log.get("rater_exclusion")
     if exclusion:
@@ -529,20 +531,19 @@ def generate_report(folder, rawfile, ingestion_result, project_id, data_week, pr
     with open(report_file_path, "w") as report_file:
         report_file.write(str(text))
 
-    if resolution_detail:
-        # remove older PO-resolution files for the same rawfilename
-        resolution_pattern = os.path.join(folder, f"{rawfilename}_po-resolution_*.jsonl")
-        for old_resolution_file in glob.glob(resolution_pattern):
-            try:
-                os.remove(old_resolution_file)
-                logger.info(f"Removed old PO-resolution file: {old_resolution_file}")
-            except Exception as e:
-                logger.warning(f"Could not remove old PO-resolution file {old_resolution_file}: {e}")
+    # Always drop the previous resolution sidecars of this raw file (the market-resolution
+    # ones and the Mercury-era *_po-resolution_*.jsonl): a re-run without detail (failed,
+    # deduplicated PREAGGREGATED item) must not leave a stale one behind.
+    for old_resolution_file in market_resolution.resolution_files(folder, rawfilename):
+        try:
+            os.remove(_win_long_path(old_resolution_file))
+            logger.info(f"Removed old resolution file: {old_resolution_file}")
+        except Exception as e:
+            logger.warning(f"Could not remove old resolution file {old_resolution_file}: {e}")
 
-        resolution_file_path = _win_long_path(os.path.join(folder, resolution_filename))
-        with open(resolution_file_path, "w", encoding="utf-8") as resolution_file:
-            for entry in resolution_detail:
-                resolution_file.write(json.dumps(entry, default=str) + "\n")
+    if resolution_detail:
+        market_resolution.write_resolution_file(_win_long_path(os.path.join(folder, resolution_filename)),
+                                                resolution_detail)
 
     return text
 
@@ -625,11 +626,12 @@ def apply_objective_mapping(eval_df, project_id, project_config):
     if overridden_rows:
         stats["market_overridden_rows"] = overridden_rows
 
-    # Traceability: one entry per distinct (rater, queue, signal) resolved in this run,
-    # written next to the raw file as *_po-resolution_<ts>.jsonl (historical name).
-    detail = market_resolution.resolution_detail(resolver, resolved)
+    # Traceability: one entry per distinct (rater, queue, signal), from the FINAL frozen
+    # columns (workflow_map overrides included), written next to the raw file as
+    # *_market-resolution_<ts>.jsonl by generate_report().
+    detail = market_resolution.resolution_detail_frame(resolver, eval_df)
     if detail:
-        stats["objective_resolution_detail"] = detail
+        stats[market_resolution.DETAIL_KEY] = detail
     return stats
 
 
@@ -1149,16 +1151,16 @@ def transform_enqueued_items():
             logger.error(f"Failed to process: {enqueued_item['filename']} ({transform_error})")
 
         # Enqueue
-        # transform_info's own "etl" sub-dict still carries objective_resolution_detail
+        # transform_info's own "etl" sub-dict still carries the market-resolution detail
         # verbatim (the raw ETL log). Drop it before serializing into the queue CSV -
         # it's unbounded (one entry per rater/queue) and lives only in the .jsonl file
         # generate_report() writes next to the raw file, never in the queue at all.
         transform_info_for_csv = transform_info
         etl_log = transform_info.get("etl") if isinstance(transform_info, dict) else None
-        if isinstance(etl_log, dict) and "objective_resolution_detail" in etl_log:
+        if isinstance(etl_log, dict) and market_resolution.DETAIL_KEY in etl_log:
             transform_info_for_csv = dict(transform_info)
             transform_info_for_csv["etl"] = {
-                k: v for k, v in etl_log.items() if k != "objective_resolution_detail"
+                k: v for k, v in etl_log.items() if k != market_resolution.DETAIL_KEY
             }
 
         updates = {

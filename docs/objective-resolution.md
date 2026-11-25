@@ -136,9 +136,10 @@ keeps the best-ranked tier. A single survivor resolves under the rule name with 
   re-transform.
 - **Market override.** In `workflow_map` projects, the roster market shipped with the raw data
   overrides the PO-derived market (`market_overridden = true`). The PO itself does not change.
-- **Traceability.** Every `(rater, queue)` pair gets one line in the `*_po-resolution_<ts>.jsonl` file
-  written next to the raw file. Each line records the CTA, the candidate POs and their statuses, and
-  the rule applied. The ingestion report carries `objective_rule_<rule>` counters.
+- **Traceability.** Every `(rater, queue)` pair got one line in the `*_po-resolution_<ts>.jsonl` file
+  written next to the raw file (CTA, candidate POs and statuses, rule). Retired 2026-11-25 with the
+  Mercury resolver: those files were removed (zip in `C:\quality_backup\`) and replaced by the Falcon
+  `*_market-resolution_<ts>.jsonl` (see CLAUDE.md, "Market resolution").
 - **PREAGGREGATED.** Modules with rater and queue identity (Stonecoal V4, Churchill) call the same
   resolver. Sources that only carry a market (Teapot) use `lookup_objective_for_market`:
   1. the only PO with that market;
