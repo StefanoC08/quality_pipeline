@@ -239,7 +239,8 @@ per CP: a DSL change, no code change. Edit DSL keys with `utils/masterfile_set_d
 ## `objective_targets`
 
 > **Since the Mercury cutover (2026-11-16) targets are per MARKET** (the objective grain is keyed by
-> market). Precedence: Falcon `falcon_targets` (quality, last known) → this key (explicit market, then
+> market). Precedence: Falcon quality targets (`raw_prd.srt_ops.publish__target_export` since 2026-11-25,
+> formerly `falcon_targets`; valid for the reporting week) → this key (explicit market, then
 > `"*"`) → the frozen Mercury backup (`mercury_market_targets_frozen.csv`). Implemented by
 > `market_resolution.lookup_market_targets` / `target_map_df`. The text below predates the cutover
 > where it talks about Mercury objectives.

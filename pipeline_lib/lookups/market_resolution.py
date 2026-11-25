@@ -161,7 +161,8 @@ SPEC_PROGRAM = FalconSpec(
 SPEC_TARGETS = FalconSpec(
     "targets", "falcon_targets.sql",
     ("max_bill_id", "target_level", "target_type", "target_value", "is_active",
-     "target_week_starting_date", "target_week_ending_date", "created_date_utc", "sub_project"), 3,
+     "target_week_starting_date", "target_week_ending_date", "created_date_utc", "sub_project",
+     "market", "target_id"), 3,
 )
 SPECS = (SPEC_ROSTER, SPEC_QUEUE_MARKET, SPEC_PROGRAM, SPEC_TARGETS)
 
@@ -525,7 +526,8 @@ def normalize_objective_targets(raw) -> dict | None:
 
 
 def falcon_market_targets(pipeline_project_ids, tables: dict | None = None, as_of=None) -> dict:
-    """{market: target} from falcon_targets for the projects' max-bills, as of `as_of` (the
+    """{market: target} from the Falcon quality targets (srt_ops target export since
+    2026-11-25; formerly falcon_targets) for the projects' max-bills, as of `as_of` (the
     reporting week; today when None). metric_type quality (the query filters it),
     Placeholder rows dropped. Each target row is valid over
     [target_week_starting_date, target_week_ending_date] (a blank bound is open).
@@ -554,11 +556,17 @@ def falcon_market_targets(pipeline_project_ids, tables: dict | None = None, as_o
     if not sgs and not names:
         return {}
     mb = qm[qm["staffing_group"].map(_norm_name).isin(sgs) | qm["maxbill_project_name"].map(_norm_name).isin(names)]
+    # The max-bill scopes a target row to the project; the market is the target row's own
+    # (srt_ops target export, 2026-11-25), the max-bill's market only as a fallback - old
+    # cache CSVs from falcon_targets have no market column, and a max_bill_id is one market
+    # anyway (verified: both agree on every quality row).
     mb = mb[["max_bill_id", "market"]].dropna().drop_duplicates()
     mb["market"] = mb["market"].map(norm_market)
-    df = targets.merge(mb, on="max_bill_id", how="inner")
+    df = targets.merge(mb.rename(columns={"market": "_mb_market"}), on="max_bill_id", how="inner")
     if df.empty:
         return {}
+    own = df["market"].map(norm_market) if "market" in df.columns else pd.Series(pd.NA, index=df.index)
+    df["market"] = own.where(own.notna() & own.astype(str).str.strip().ne(""), df["_mb_market"])
     df = df[df["target_type"].fillna("").str.strip().str.lower() != "placeholder"].copy()
     df["value"] = df["target_value"].map(normalise_target)
     df = df[df["value"].notna() & (df["value"] > 0)]

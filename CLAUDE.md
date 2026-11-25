@@ -16,7 +16,7 @@ project objective: the Falcon roster (`combined_rosters`) is the source of truth
 the DSL `market_signal` disambiguate. The objective grain of the QL ladder (`ql-objective`, `ql-stream`
 and their label twins) is **keyed by market**; `project_objective_id`/`project_objective_name` survive
 only as INFORMATIONAL columns (the Mercury PO of the rater's roster row, NULL/'UNMAPPED' when
-absent/ambiguous). Quality targets are per (project, market): Falcon `falcon_targets` → DSL
+absent/ambiguous). Quality targets are per (project, market): Falcon targets (srt_ops target export) → DSL
 `objective_targets` → frozen Mercury backup. The Mercury objective cache (`objective_cache.py`) is no
 longer refreshed: it stays as a static snapshot for project names and the old-parquet fallback. Stage 0
 (project status sync) is disabled. Wherever a section below still describes the Mercury
@@ -444,7 +444,10 @@ column before the transformer runs, a module must keep that column). Uolo declar
 `{"column": "source.market", "mode": "source"}` until its roster is fixed (then `disambiguate`).
 Informational PO: `roster_objective()` (the roster row's `project_objective_id_for_reports`, blank when
 the market has several POs — Chive V3/V4). **Targets** (`lookup_market_targets`/`target_map_df`): Falcon
-`falcon_targets` (metric quality, Placeholder dropped, market-level before agent-level, then generic
+quality targets — **source `raw_prd.srt_ops.publish__target_export` since 2026-11-25** (was
+`appenlens_prd.falcon.falcon_targets`; a CDC mirror, so `falcon_targets.sql` keeps the latest version
+per `id` and drops deletes; each row carries its own `market`, used as the key, the max-bill's market
+only as fallback; max_bill_id still scopes the row to the project) (metric quality, Placeholder dropped, market-level before agent-level, then generic
 rows (blank `sub_project`) before sub-project-specific ones — e.g. a max-bill's "Community Notes" row,
 not a target of the whole market; **as of the
 reporting week** (2026-11-17): the row whose `[target_week_starting_date, target_week_ending_date]`

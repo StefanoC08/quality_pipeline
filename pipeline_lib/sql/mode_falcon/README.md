@@ -12,7 +12,7 @@ The staging tools (`falcon_staging.py`, which reuses the production resolver on 
 | 0 | `falcon_roster.sql` | `combined_rosters`: SRT id → market, per staffing group / roster project name (+ roster status, no PII) |
 | 1 | `falcon_queue_market.sql` | `maxbill_hours` → `queue_details_db` (queues of each max_bill_id) and `max_bill_id` → billing_language/location → `markets_db` → market |
 | 2 | `falcon_program.sql` | `falcon_program_wb`: program registry (display name, codename alias, staffing group) — reference for the project map |
-| 3 | `falcon_targets.sql` | `falcon_targets`: quality targets per max_bill_id and week → per (project, market) via the max-bill → market join |
+| 3 | `falcon_targets.sql` | `raw_prd.srt_ops.publish__target_export` (since 2026-11-25; formerly `appenlens_prd.falcon.falcon_targets`): quality targets per max_bill_id and week, each row carrying its own `market` (a max_bill_id is one market of one project). CDC mirror: latest version per `id`, deletes dropped. Scoped to a project via max_bill_id → staffing group / max-bill name (`falcon_queue_market`), keyed on the row's market (max-bill market as fallback) |
 
 Same alias contract as `../mode/`: each query returns exactly the lowercase columns in
 its header. Production runs through `MODE_REPORT_TOKEN`, slots 0–3. The staging pull
