@@ -471,6 +471,7 @@ def intake_push():
         ledger = _read_files_ledger()
         if not work and (ledger["final"] == "true").all():
             logger.info("Intake push: nothing changed, no uploaded file to follow up")
+            print("[INFO] Intake push: nothing changed, no uploaded file to follow up")
             return summary
 
         client = IntakeClient(cfg.INTAKE_API_BASE_URL, cfg.INTAKE_API_TOKEN)
@@ -480,7 +481,7 @@ def intake_push():
             if not me.get("is_admin"):
                 logger.warning(f"Intake push: {me.get('email')} is not an Intake admin: source=legacy uploads "
                                f"will be refused")
-            segments = {s["segment_id"] for s in client.projects()}
+            segments = {s["segment_id"] for p in client.projects() for s in p.get("segments") or []}
             ctx = {"snapshot_id": current_id, "mapping": _load_mapping(), "segments": segments,
                    "own_raw_file_ids": set(ledger["raw_file_id"]), "outcomes": summary["outcomes"],
                    "files_sent": 0, "warned_source": False}
@@ -495,14 +496,17 @@ def intake_push():
                     save(remaining)
             summary["files_sent"] = ctx["files_sent"]
             summary["tracked"] = _track(client, deadline + 300)
-        except _Abort as e:
+        except (_Abort, IntakeError) as e:
             logger.error(f"Intake push stopped: {e}")
-        except IntakeError as e:
-            logger.error(f"Intake push stopped: {e}")
+            print(f"[ERROR] Intake push stopped: {e}")
         save(remaining)
         summary["pending"] = len(remaining)
         summary["requests"] = client.requests_made
         logger.info(f"Intake push done in {time.monotonic() - started:.0f}s: {summary}")
-    except Exception:
+        print(f"[INFO] Intake push: {summary['weeks']} segment-week(s), {summary['files_sent']} file(s) sent, "
+              f"outcomes {summary['outcomes']}, {summary['pending']} pending "
+              f"(details: {os.path.basename(cfg.INTAKE_PUSH_ATTEMPTS_FILE_PATH)})")
+    except Exception as e:
         logger.exception("Intake push failed")
+        print(f"[ERROR] Intake push failed: {type(e).__name__}: {e} (traceback in pipeline.log)")
     return summary
