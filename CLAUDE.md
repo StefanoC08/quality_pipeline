@@ -48,7 +48,7 @@ Full technical documentation — **read these before making non-trivial changes*
 ```bash
 pip install -r requirements.txt
 
-python main.py --auto            # full run: status-sync -> snapshot -> enqueue -> transform -> ql -> pbi
+python main.py --auto            # full run: snapshot -> enqueue -> transform -> ql -> pbi -> intake push
 python main.py --auto --refresh-cache   # same, but refresh the lookup caches first
 python main.py --cache-sync      # refresh the Mode-backed lookup caches (objective/target + queue lookup)
 python main.py --snapshot        # scan raw folders, hash contents, record snapshot
@@ -57,6 +57,7 @@ python main.py --transform       # transform all enqueued items (writes the eval
 python main.py --ql              # materialise the QL level tables into Data_Tables (parquet + CSV)
 python main.py --pbi             # trigger Power BI dataset refresh webhook
 python main.py --project-sync    # sync Mercury project statuses -> masterfile (requires Excel + pywin32)
+python main.py --intake-push     # upload the changed segment-weeks' raw files to Quality Intake (v2)
 ```
 Cache refresh is **decoupled from the run** by design: a plain `--auto` works on the cached lookups
 (printing their age) and never calls Mode for them; refresh happens only via `--cache-sync` /
@@ -73,7 +74,8 @@ under `PIPELINE_ROOT_PATH`.
 
 `.env` (resolved relative to the repo root, not the CWD) configures `RAWDATA_ROOT_PATH`,
 `PIPELINE_ROOT_PATH`, and `PBI_REFRESH_WEBHOOK_URL`; optional overrides:
-`PIPELINE_STATE_PATH`, `CACHE_DB_PATH`, `MODE_*` credentials. Treat
+`PIPELINE_STATE_PATH`, `CACHE_DB_PATH`, `MODE_*` credentials, `INTAKE_API_TOKEN` (enables the
+Intake upload stage; `INTAKE_API_BASE_URL`, `INTAKE_PUSH_MAX_SECONDS` optional). Treat
 `PIPELINE_ROOT_PATH` as a live, SharePoint-synced tree (it backs the Power BI dashboard) — don't delete
 or overwrite files under it without confirming with the user.
 
@@ -128,6 +130,23 @@ time.
 6. **Power BI refresh** (`powerbi.powerbi_refresh`) — POSTs to the webhook; skipped in `--auto` only if
    both the QL sync and the transform stage produced zero successes (a successful PREAGGREGATED
    transform writes its QL tables directly, without the `--ql` stage, so it alone triggers the refresh).
+7. **Quality Intake upload** (`pipeline_lib/intake/push.intake_push`, `--intake-push`, last stage of
+   `--auto` before the snapshot cleanup) — only while v1 and v2 run in parallel (v2 ADRs 0050/0053).
+   Best effort: never fails the run; disabled without `INTAKE_API_TOKEN`, which must belong to an
+   Intake admin.
+   - Scope: the segment-weeks whose snapshot folder hash changed since the snapshot it processed
+     last time (`intake_push_state.json`), plus pending retries, for weeks from 2026-10-02.
+     Nothing is sent for the past.
+   - Mapping: v1 id → QPL id via `pipeline_lib/intake/legacy_segment_ids.csv`, a copy of v2's
+     fixed mapping.
+   - Payload: the files Intake lacks under the same name and size, zipped and sent as
+     `source=legacy` with run. There is no v1 filter: zero-byte and no-data files go too, and
+     v2's checks stand on their own.
+   - Left out: v1 artifacts, `notused`, hidden files, subfolders, and what the API refuses
+     outright.
+   - Never: deletions, weeks with a no-data declaration, weeks holding manual Intake uploads.
+   - Tracking: `intake_push_attempts.csv` and `intake_push_files.csv` (v2 state per file) in
+     `Pipeline_State/queues/`. Details are in docs/pipeline.md "Stage 6".
 
 **The QL table ladder** (six levels, each computed independently from the post-consensus fact — never
 from the previous level, because distinct counts are not additive):

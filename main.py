@@ -146,7 +146,7 @@ def main():
 
     group.add_argument('--auto', action='store_true',
                         help='Run a full pipeline iteration: snapshot, enqueue, '
-                             'transform, ql, pbi (in that order). Lookup caches are NOT refreshed '
+                             'transform, ql, pbi, intake push (in that order). Lookup caches are NOT refreshed '
                              'unless --refresh-cache is also given.')
     group.add_argument('--snapshot', action='store_true',
                         help='Only scan the raw data folders, hash their contents and record a snapshot')
@@ -164,6 +164,10 @@ def main():
     group.add_argument('--project-sync', action='store_true',
                         help='Only sync Mercury project statuses into the masterfile (flags closed projects '
                              'Deprecated; requires Excel + pywin32)')
+    group.add_argument('--intake-push', action='store_true',
+                        help='Only upload the raw files of the segment-weeks changed since the last upload '
+                             'to Quality Intake (pipeline v2); also the last stage of --auto. Disabled '
+                             'without INTAKE_API_TOKEN')
     parser.add_argument('--refresh-cache', action='store_true',
                         help='Only meaningful together with --auto: refresh the lookup caches at the start '
                              'of the iteration before snapshot/enqueue/transform/ql run (default: reuse the '
@@ -174,7 +178,8 @@ def main():
     # No stage flag given (bare `python main.py`; `--help`/`-h` is handled by argparse
     # itself, which already prints help and exits 0 before we get here): show the full
     # help and exit cleanly without running any pipeline stage.
-    stage_flags = ('auto', 'snapshot', 'enqueue', 'cache_sync', 'transform', 'ql', 'pbi', 'project_sync')
+    stage_flags = ('auto', 'snapshot', 'enqueue', 'cache_sync', 'transform', 'ql', 'pbi', 'project_sync',
+                   'intake_push')
     if not any(getattr(args, flag) for flag in stage_flags):
         parser.print_help()
         sys.exit(0)
@@ -204,6 +209,7 @@ def main():
         from pipeline_lib.rawdata_fetch import generate_rawdata_snapshot, compare_rawdata_snapshots
         from pipeline_lib.transform_rawdata import transform_enqueued_items
         from pipeline_lib.ql_sync import ql_sync
+        from pipeline_lib.intake.push import intake_push
 
         if args.auto:
             # Step 0 (project status sync from Mercury project_sl) is DISABLED since the
@@ -237,6 +243,9 @@ def main():
             # stage, so transform successes alone also trigger the refresh.
             stage = "pbi"
             powerbi_refresh() if ql_success_count > 0 or transform_success_count > 0 else print("Power BI refresh skipped due to no QL updates.")
+            # Before the cleanup: the snapshot this stage processed last time must still be kept.
+            stage = "intake push"
+            intake_push()
             stage = "cleanup"
             cleanup_snapshot_queue()
         elif args.snapshot:
@@ -260,6 +269,9 @@ def main():
         elif args.project_sync:
             stage = "project status sync"
             sync_project_statuses()
+        elif args.intake_push:
+            stage = "intake push"
+            intake_push()
     except Exception as e:
         elapsed = time.monotonic() - started
         logger.exception(
