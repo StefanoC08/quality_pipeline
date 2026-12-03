@@ -198,6 +198,20 @@ CACHE_DB_PATH = os.getenv("CACHE_DB_PATH") or str(
 PBI_REFRESH_WEBHOOK = os.getenv("PBI_REFRESH_WEBHOOK_URL")
 
 
+# Quality Intake (pipeline v2) upload of the raw files, until the v2 cutover (v2 ADRs 0050
+# and 0053, pipeline_lib/intake/push.py). No INTAKE_API_TOKEN: the stage is disabled. The
+# token's owner must be an Intake admin (source=legacy is refused to uploaders).
+INTAKE_API_BASE_URL = os.getenv("INTAKE_API_BASE_URL", "https://falcon.appen.com/quality-intake/api").rstrip("/")
+INTAKE_API_TOKEN = os.getenv("INTAKE_API_TOKEN")
+# Once exceeded, no new segment-week is started (the remaining ones stay pending).
+INTAKE_PUSH_MAX_SECONDS = int(os.getenv("INTAKE_PUSH_MAX_SECONDS", "1800"))
+# Intake refuses earlier weeks (v2 ADR 0047).
+INTAKE_EARLIEST_WEEK = "2026-10-02"
+INTAKE_PUSH_STATE_FILE_PATH = os.path.join(QUEUES_DIR_PATH, "intake_push_state.json")
+INTAKE_PUSH_ATTEMPTS_FILE_PATH = os.path.join(QUEUES_DIR_PATH, "intake_push_attempts.csv")
+INTAKE_PUSH_FILES_FILE_PATH = os.path.join(QUEUES_DIR_PATH, "intake_push_files.csv")
+
+
 # Dataset Header
 # "ANY" is a reserved sentinel (handled in pipeline_utils.check_dataset_type, not a real
 # entry here) that skips header validation entirely - for AGGREGATE projects whose source

@@ -355,6 +355,56 @@ this stage is skipped only if both the QL sync and the transform stage produced 
 
 ---
 
+### Stage 6 — Quality Intake upload (`--intake-push`)
+
+**Entry point:** `pipeline_lib.intake.push.intake_push()`. Last stage of `--auto`, before the
+snapshot cleanup. It runs only while the v1 and v2 pipelines run in parallel (v2 ADRs 0050 and
+0053), and it is disabled when `INTAKE_API_TOKEN` is not set.
+
+It uploads to Quality Intake (pipeline v2) the raw files v1 picks up. The stage is best effort:
+a failure is logged and tracked, and never fails the v1 run.
+
+- **What it looks at.** The segment-weeks whose v1 folder hash changed between the snapshot
+  this stage processed last time and the current one, from week `2026-10-02` (Intake's earliest
+  week) up to the current week. It also retries the segment-weeks an earlier run left pending.
+  On its first run the base is the previous snapshot, so nothing is sent for the past.
+- **Segment mapping.** The v1 id is mapped to the QPL segment id through
+  `pipeline_lib/intake/legacy_segment_ids.csv`, a copy of v2's fixed mapping (ADR 0035). A
+  segment missing from it is tracked as `unmapped_segment`. A segment Intake doesn't show is
+  tracked as `segment_not_in_intake`.
+- **What it sends.** For each segment-week, the files that Intake doesn't hold under the same
+  name and size. They go in one max-compression zip per call, posted as `source=legacy`: no
+  held preview, and the week runs right away. Files that fail v2's validation stay `ignored`
+  in v2 with their reason.
+- **No v1 filter.** v1 sends what it found, not what it would use: zero-byte files and files
+  with no data row are sent too. v2's checks stand on their own.
+- **What it leaves out.**
+  - v1 artifacts: `_report_`, `_market-resolution_` and `_po-resolution_` files.
+  - `notused` files.
+  - Hidden and system files (`.`, `~$`, `desktop.ini`).
+  - Subfolders.
+  - What the API refuses outright: extensions other than `.csv`/`.xls`/`.xlsx` unless the
+    file is a DSL enrichment file, and invalid file names. A member the API refuses gets the
+    whole zip refused, so these files are listed in `files_left_out` instead.
+- **What it never does.** It never propagates deletions. It skips a week that has a no-data
+  declaration (`declared_no_data`) or that holds files uploaded by hand through Intake
+  (`team_upload`).
+- **Errors.** Network errors, 401, 5xx and an exhausted time budget leave the segment-week
+  pending. A 4xx refusal is recorded and not retried until the folder changes again.
+
+Tracking files, in `Pipeline_State/queues/`:
+
+| File | Content |
+|---|---|
+| `intake_push_attempts.csv` | One row per segment-week handled per run: outcome (`uploaded`, `nothing_to_send`, `skipped`, `refused`, `error`), reason, HTTP status and detail, files sent and left out, and the week's `run.blocked_by` and state. |
+| `intake_push_files.csv` | One row per uploaded file, with its `raw_file_id`. Refreshed at each run from the week status until the file reaches a final v2 state: state, ignored reason, job status and error, preview anomaly codes, and QL state. Tracking stops after 30 days. |
+| `intake_push_state.json` | The last processed snapshot id, and the pending segment-weeks. |
+
+The API token is a personal Intake token (`qpi_…`) belonging to an Intake admin, since
+`source=legacy` is refused to uploaders. It lives in `.env` only.
+
+---
+
 ## Running the Pipeline
 
 ```bash
@@ -367,6 +417,7 @@ python main.py --enqueue
 python main.py --transform
 python main.py --ql
 python main.py --pbi
+python main.py --intake-push
 ```
 
 In `--auto` mode, Power BI refresh is skipped only if both the QL sync and the transform stage
@@ -384,6 +435,10 @@ The canonical name is `.env`, resolved relative to the repo root.
 RAWDATA_ROOT_PATH=C:\rawdata
 PIPELINE_ROOT_PATH=C:\dashboard
 PBI_REFRESH_WEBHOOK_URL=https://...
+# Quality Intake upload (stage 6); no token: the stage is disabled
+INTAKE_API_TOKEN=qpi_...
+# Optional: INTAKE_API_BASE_URL (default https://falcon.appen.com/quality-intake/api),
+# INTAKE_PUSH_MAX_SECONDS (default 1800)
 ```
 
 ### `config.py` — Key Settings
